@@ -9,7 +9,10 @@
 # sibling project `hwaro/src/ext/stb_bindings.cr`.
 #
 # Upstream versions currently vendored:
-#   tree-sitter-python  v0.23.6
+#   tree-sitter-python      v0.23.6
+#   tree-sitter-typescript  v0.23.2
+#   tree-sitter-tsx         v0.23.2
+#   tree-sitter-ruby        v0.23.1
 
 require "../../miniparsers/extraction_result_cache"
 
@@ -17,6 +20,9 @@ class Fiber
   # Descent depth of the tree-sitter walk on this fiber's stack, see
   # `Noir::TreeSitter.each_named_child`.
   property noir_ts_walk_depth = 0
+  # A walk cut short by the depth budget cannot seed a cache for shallower callers.
+  property noir_ts_walk_cutoffs = 0_u64
+  property noir_go_tree : Noir::TreeSitter::ParsedSource?
 end
 
 @[Link(ldflags: "`sh #{__DIR__}/build.sh`")]
@@ -61,7 +67,9 @@ lib LibTreeSitter
   fun ts_node_start_point(node : TSNode) : TSPoint
   fun ts_node_end_point(node : TSNode) : TSPoint
   fun ts_node_is_null(node : TSNode) : Bool
+  fun ts_node_parent(node : TSNode) : TSNode
   fun ts_node_is_named(node : TSNode) : Bool
+  fun ts_node_has_error(node : TSNode) : Bool
 
   # ----- Tree cursor -----
   # Visits children in O(1) amortised per step (goto_next_sibling),
@@ -87,6 +95,9 @@ lib LibTreeSitter
   fun tree_sitter_kotlin : TSLanguage
   fun tree_sitter_javascript : TSLanguage
   fun tree_sitter_rust : TSLanguage
+  fun tree_sitter_typescript : TSLanguage
+  fun tree_sitter_tsx : TSLanguage
+  fun tree_sitter_ruby : TSLanguage
 end
 
 # Thin high-level facade. Keeps tree lifetime tied to an object so callers
@@ -261,9 +272,52 @@ module Noir::TreeSitter
     parse(source, LibTreeSitter.tree_sitter_python) { |root| yield root }
   end
 
+  # Borrowed nodes are valid only inside with_go_tree. The slices in the
+  # declaration index point into the file's existing source buffer.
+  class ParsedSource
+    getter source : String, root : LibTreeSitter::TSNode
+    @declarations : Hash(Bytes, LibTreeSitter::TSNode)?
+
+    def initialize(@source, @root)
+    end
+
+    def top_level_node(text : String) : LibTreeSitter::TSNode?
+      return if TreeSitter.node_has_error?(@root)
+      declarations = @declarations ||= begin
+        table = Hash(Bytes, LibTreeSitter::TSNode).new
+        TreeSitter.each_named_child(@root) do |node|
+          start = LibTreeSitter.ts_node_start_byte(node).to_i
+          size = LibTreeSitter.ts_node_end_byte(node).to_i - start
+          table[@source.to_slice[start, size]] = node
+        end
+        table
+      end
+      declarations[text.to_slice]?
+    end
+  end
+
+  # The Go route, middleware and binding extractors run in the same file
+  # callback. Let them borrow that tree until the worker leaves the file.
+  def self.with_go_tree(source : String, &)
+    fiber = Fiber.current
+    previous = fiber.noir_go_tree
+    parse_go(source) do |root|
+      fiber.noir_go_tree = ParsedSource.new(source, root)
+      begin
+        yield
+      ensure
+        fiber.noir_go_tree = previous
+      end
+    end
+  end
+
   # Parses `source` with the Go grammar and yields the root node.
   def self.parse_go(source : String, &)
-    parse(source, LibTreeSitter.tree_sitter_go) { |root| yield root }
+    if (tree = Fiber.current.noir_go_tree) && tree.source.same?(source)
+      yield tree.root
+    else
+      parse(source, LibTreeSitter.tree_sitter_go) { |root| yield root }
+    end
   end
 
   # Parses `source` with the Java grammar and yields the root node.
@@ -273,15 +327,95 @@ module Noir::TreeSitter
 
   # Parses `source` with the Kotlin grammar and yields the root node.
   def self.parse_kotlin(source : String, &)
-    parse(source, LibTreeSitter.tree_sitter_kotlin) { |root| yield root }
+    parse(kotlin_parse_text(source), LibTreeSitter.tree_sitter_kotlin) { |root| yield root }
   end
 
-  # Parses `source` with the JavaScript grammar and yields the
-  # root node. Covers `.js` / `.mjs` / `.cjs` files; the JSX
-  # superset is recognised too — JSX-bearing TypeScript needs
-  # `parse_typescript` (not yet vendored).
-  def self.parse_javascript(source : String, &)
-    parse(source, LibTreeSitter.tree_sitter_javascript) { |root| yield root }
+  # Kotlin 2.2 multi-dollar strings (`@Value($$"${server.port}")`) are newer
+  # than the vendored grammar, which turns the whole enclosing class into an
+  # ERROR node: every route in it was lost. Parse a copy with the `$` run
+  # before such a literal blanked and each `$` inside it made plain text.
+  # Only `$` bytes change, never their count, so node offsets still index
+  # the caller's `source`.
+  def self.kotlin_parse_text(source : String) : String
+    return source unless source.includes?(%($$"))
+
+    bytes = source.to_slice.dup
+    size = bytes.size
+    i = 0
+    while i < size
+      byte = bytes[i]
+      if byte == '/'.ord && i + 1 < size && bytes[i + 1] == '/'.ord
+        while i < size && bytes[i] != '\n'.ord
+          i += 1
+        end
+      elsif byte == '/'.ord && i + 1 < size && bytes[i + 1] == '*'.ord
+        i += 2
+        while i + 1 < size && !(bytes[i] == '*'.ord && bytes[i + 1] == '/'.ord)
+          i += 1
+        end
+        i += 2
+      elsif byte == '\''.ord
+        i += 1
+        while i < size && bytes[i] != '\''.ord && bytes[i] != '\n'.ord
+          i += 1 if bytes[i] == '\\'.ord
+          i += 1
+        end
+        i += 1
+      elsif byte == '$'.ord || byte == '"'.ord
+        run = 0
+        while i + run < size && bytes[i + run] == '$'.ord
+          run += 1
+        end
+        if run > 0 && (i + run >= size || bytes[i + run] != '"'.ord)
+          i += run
+          next
+        end
+        multi = run >= 2
+        run.times { |offset| bytes[i + offset] = ' '.ord.to_u8 } if multi
+        i = skip_kotlin_string(bytes, i + run, multi)
+      else
+        i += 1
+      end
+    end
+    String.new(bytes)
+  end
+
+  # Past the string literal opening at `i`; with `plain`, each `$` in it is
+  # rewritten to `_`. A `${...}` template is skipped by brace depth.
+  private def self.skip_kotlin_string(bytes : Bytes, i : Int32, plain : Bool) : Int32
+    size = bytes.size
+    raw = i + 2 < size && bytes[i + 1] == '"'.ord && bytes[i + 2] == '"'.ord
+    i += raw ? 3 : 1
+    while i < size
+      byte = bytes[i]
+      if raw && byte == '"'.ord && i + 2 < size && bytes[i + 1] == '"'.ord && bytes[i + 2] == '"'.ord
+        i += 3
+        while i < size && bytes[i] == '"'.ord
+          i += 1
+        end
+        return i
+      elsif !raw && byte == '"'.ord
+        return i + 1
+      elsif !raw && byte == '\\'.ord
+        i += 2
+      elsif byte == '$'.ord && plain
+        bytes[i] = '_'.ord.to_u8
+        i += 1
+      elsif byte == '$'.ord && i + 1 < size && bytes[i + 1] == '{'.ord
+        depth = 0
+        while i < size
+          depth += 1 if bytes[i] == '{'.ord
+          depth -= 1 if bytes[i] == '}'.ord
+          i += 1
+          break if depth == 0 && bytes[i - 1] == '}'.ord
+        end
+      elsif !raw && byte == '\n'.ord
+        return i
+      else
+        i += 1
+      end
+    end
+    i
   end
 
   # Parses `source` with the Rust grammar and yields the root node.
@@ -291,11 +425,56 @@ module Noir::TreeSitter
     parse(source, LibTreeSitter.tree_sitter_rust) { |root| yield root }
   end
 
+  # Parses `source` with the Ruby grammar and yields the root node.
+  # Covers `.rb` files.
+  def self.parse_ruby(source : String, &)
+    parse(source, LibTreeSitter.tree_sitter_ruby) { |root| yield root }
+  end
+
+  # Parses JS-family `source` with the grammar `path`'s extension calls
+  # for: TypeScript for `.ts` / `.mts` / `.cts`, TSX for `.tsx`, and
+  # JavaScript (JSX included) for everything else, `""` among it.
+  def self.parse_js_family(source : String, path : String, &)
+    parse(source, js_family_language(path)) { |root| yield root }
+  end
+
+  def self.js_family_language(path : String) : LibTreeSitter::TSLanguage
+    case File.extname(path).downcase
+    when ".ts", ".mts", ".cts" then LibTreeSitter.tree_sitter_typescript
+    when ".tsx"                then LibTreeSitter.tree_sitter_tsx
+    else                            LibTreeSitter.tree_sitter_javascript
+    end
+  end
+
+  # `(x)`, `x as T`, `x satisfies T`, `x!` and `<T>x` all evaluate to `x`.
+  # Readers of literals, arrays, objects and handlers look through them, so
+  # `'/a' as const` reads as `'/a'` and `(async () => {}) satisfies H` as the
+  # arrow. Bounded: pathological `((((x))))` nesting stops at 32 layers.
+  def self.unwrap_expression(node : LibTreeSitter::TSNode) : LibTreeSitter::TSNode
+    32.times do
+      inner = case node_type(node)
+              when "parenthesized_expression", "as_expression", "satisfies_expression", "non_null_expression"
+                first_named_arg(node)
+              when "type_assertion" # `<T>x`: the type comes first
+                last = nil.as(LibTreeSitter::TSNode?)
+                each_named_arg(node) { |child| last = child }
+                last
+              end
+      break unless inner
+      node = inner
+    end
+    node
+  end
+
   # --- Small helpers used by extractors. Kept here so callers don't
   # have to touch LibTreeSitter directly. ---
 
   def self.node_type(node : LibTreeSitter::TSNode) : String
     String.new(LibTreeSitter.ts_node_type(node))
+  end
+
+  def self.node_has_error?(node : LibTreeSitter::TSNode) : Bool
+    LibTreeSitter.ts_node_has_error(node)
   end
 
   def self.node_text(node : LibTreeSitter::TSNode, source : String) : String
@@ -336,6 +515,11 @@ module Noir::TreeSitter
 
   def self.node_end_row(node : LibTreeSitter::TSNode) : Int32
     LibTreeSitter.ts_node_end_point(node).row.to_i
+  end
+
+  def self.parent(node : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
+    parent = LibTreeSitter.ts_node_parent(node)
+    LibTreeSitter.ts_node_is_null(parent) ? nil : parent
   end
 
   def self.field(node : LibTreeSitter::TSNode, name : String) : LibTreeSitter::TSNode?
@@ -448,7 +632,10 @@ module Noir::TreeSitter
 
     fiber = Fiber.current
     depth = fiber.noir_ts_walk_depth
-    return if depth >= MAX_AST_DEPTH
+    if depth >= MAX_AST_DEPTH
+      fiber.noir_ts_walk_cutoffs &+= 1
+      return
+    end
     fiber.noir_ts_walk_depth = depth + 1
 
     begin
@@ -493,7 +680,10 @@ module Noir::TreeSitter
   def self.descend(&)
     fiber = Fiber.current
     depth = fiber.noir_ts_walk_depth
-    return if depth >= MAX_AST_DEPTH
+    if depth >= MAX_AST_DEPTH
+      fiber.noir_ts_walk_cutoffs &+= 1
+      return
+    end
     fiber.noir_ts_walk_depth = depth + 1
     begin
       yield

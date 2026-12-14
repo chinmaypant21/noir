@@ -1,7 +1,10 @@
 require "../../engines/javascript_engine"
 require "../../../miniparsers/import_graph"
 require "../../../miniparsers/js_callee_extractor"
+require "../../../miniparsers/js_handler_resolver"
 require "../../../miniparsers/js_route_extractor"
+require "../../../miniparsers/ts_dto_resolver"
+require "../../../miniparsers/ts_decorator_extractor"
 require "../../../utils/top_level_split"
 
 module Analyzer::Javascript
@@ -14,12 +17,16 @@ module Analyzer::Javascript
 
     private record GlobalPrefixExclude, path : String, method : String? = nil
 
-    private record GlobalPrefixConfig, prefix : String, excludes : Array(GlobalPrefixExclude)
+    private record GlobalPrefixConfig, prefix : String, excludes : Array(GlobalPrefixExclude), unread : Bool = false
 
     # `app.enableVersioning({...})`: whether the version is a URL segment
     # (URI, the default) or read from the request (HEADER, MEDIA_TYPE,
     # CUSTOM), plus the raw `defaultVersion` and version-header expressions.
-    private record VersioningConfig, uri : Bool, default_version : String?, header : String?
+    # `defaults` is `defaultVersion` read as literal versions (what a
+    # controller with no version of its own serves under URI versioning) and
+    # `prefix` the URI segment's lead (`v` unless `prefix:` says otherwise).
+    private record VersioningConfig, uri : Bool, default_version : String?, header : String?,
+      defaults : Array(String) = [] of String, prefix : String = "v", options_unread : Bool = false, type_unread : Bool = false, prefix_unread : Bool = false, known_defaults : Set(String)? = nil
 
     # Name of the `route_conditions` entry that carries a route's raw version
     # list from the per-file scan to `separate_header_versions`.
@@ -29,35 +36,79 @@ module Analyzer::Javascript
     # Read before the parallel scan: the type decides each route's URL.
     @nest_versioning = [] of Tuple(String, VersioningConfig)
     @nest_app_roots : Array(String)? = nil
+    # Every file that starts an HTTP app (`NestFactory.create(...)`): within
+    # one project root, each config belongs to the app nearest its file.
+    @nest_bootstraps = [] of String
+    # File => the URI version segments (`v1`) its routes were given, so a
+    # `setGlobalPrefix` exclude can match the route without its version.
+    @nest_version_segments = {} of String => Set(String)
+    @nest_version_mutex = Mutex.new
+    # `@Module` classes per file (name => controller names), and the
+    # endpoints `RouterModule` already prefixed (the global prefix must still
+    # apply to those even when the path starts with it).
+    @nest_module_decls = {} of String => Hash(String, Array(String))
+    @router_prefixed = Set(String).new
 
-    # Project-wide `EnumName.Member` / `Object.prop` -> value map, used to
-    # resolve `@Controller(...)` prefix constants imported from another
-    # file. nil until `analyze_with_extensions` seeds it.
-    @nest_global_literals : Hash(String, Array(String))? = nil
+    # Keep the scalar text the parser retained and whether its declaration
+    # continued beyond the literal or interpolated a runtime expression.
+    class LiteralValues < Hash(String, Array(String))
+      getter unread = Set(String).new
+
+      def store_literal(key : String, quote : String, value : String, continued : Bool)
+        self[key] = [value]
+        if continued || (quote == "`" && value.matches?(/(?<!\\)\$\{/))
+          unread << key
+        else
+          unread.delete(key)
+        end
+      end
+    end
+
+    @nest_global_literals : LiteralValues? = nil
+    # Module file => its literal table as an importer reads it
+    # (`export_literals`). Filled from the parallel scan, so locked.
+    @nest_export_literals = {} of String => LiteralValues
+    # {exported name, module file} => where re-exports lead it.
+    @nest_export_origins = {} of Tuple(String, String) => Tuple(String, String)?
+    # Module file => every name it exports itself, literal or not.
+    @nest_export_names = {} of String => Set(String)
+    @nest_export_mutex = Mutex.new
+
+    @nest_dtos : Noir::TsDtoResolver?
 
     # Extensions worth scanning for cross-file enum/object constants —
     # the enum may live in a `.ts` file even when the route-scan pass only
     # walks `.js`, so cast a wide net here.
     GLOBAL_LITERAL_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]
 
+    protected def route_placeholder_pattern : Regex
+      Noir::URLPath::COLON_WORD
+    end
+
     def analyze
       analyze_with_extensions([".js", ".jsx"])
     end
+
+    # `export const routesV1 = {`: imported by controllers without `as const`.
+    EXPORTED_OBJECT_CONST = /\bexport\s+const\s+[\w$]+\s*(?::[^=\n]+)?=\s*(?:Object\.freeze\s*\(\s*)?\{/
 
     # Scan every JS/TS source for `enum Foo { Bar = 'x' }` / `const Obj =
     # { k: 'v' } as const` definitions and keep only the DOTTED keys
     # (`Foo.Bar`, `Obj.k`) — those are the shape used cross-file as a
     # `@Controller`/`@Get` prefix. Bare-identifier consts are file-local
-    # and collision-prone, so they stay per-file. Gated on the cheap
-    # `enum `/`as const` substrings so most files are skipped outright.
-    private def collect_global_literal_values : Hash(String, Array(String))
-      acc = Hash(String, Array(String)).new
+    # and collision-prone, so they stay per-file. Gated on `enum `, `as const`
+    # or an exported object literal so most files are skipped outright.
+    private def collect_global_literal_values : LiteralValues
+      acc = LiteralValues.new
       all_files.each do |path|
         next unless GLOBAL_LITERAL_EXTENSIONS.any? { |ext| path.ends_with?(ext) }
         content = read_file_content(path)
-        next unless content.includes?("enum ") || content.includes?("as const")
-        extract_literal_values(content).each do |key, value|
-          acc[key] = value if key.includes?(".") && !acc.has_key?(key)
+        next unless content.includes?("enum ") || content.includes?("as const") || content.matches?(EXPORTED_OBJECT_CONST)
+        local = extract_literal_values(content)
+        local.each do |key, value|
+          next if !key.includes?(".") || acc.has_key?(key)
+          acc[key] = value
+          acc.unread << key if local.unread.includes?(key)
         end
       rescue
         next
@@ -65,42 +116,343 @@ module Analyzer::Javascript
       acc
     end
 
+    NEST_BOOTSTRAP_CALL = /\bNestFactory\s*\.\s*create\s*[<(]/
+
+    # Every `enableVersioning` in the scan, and (into `@nest_bootstraps`)
+    # every file that bootstraps an HTTP app.
     private def collect_versioning_configs : Array(Tuple(String, VersioningConfig))
       configs = [] of Tuple(String, VersioningConfig)
+      bootstraps = [] of String
       all_files.each do |path|
         next unless GLOBAL_LITERAL_EXTENSIONS.any? { |ext| path.ends_with?(ext) }
         next if ignored_nest_path?(path)
         content = read_file_content(path)
-        next unless content.includes?("enableVersioning")
+        versioning = content.includes?("enableVersioning")
+        next unless versioning || content.includes?("NestFactory")
         code = Noir::JSRouteExtractor.strip_js_comments(content)
+        bootstraps << path if code.matches?(NEST_BOOTSTRAP_CALL)
+        next unless versioning
+        literal_values = nil
         code.scan(/\.enableVersioning\s*\(/) do |match|
           open_paren = match.end(0) - 1
           next unless close_paren = Noir::JSRouteExtractor.find_matching_paren(code, open_paren)
-          configs << {path, parse_versioning_options(code[(open_paren + 1)...close_paren])}
+          literal_values ||= file_literal_values(code, path)
+          configs << {path, parse_versioning_options(code[(open_paren + 1)...close_paren], literal_values)}
         end
       rescue
         next
       end
+      @nest_bootstraps = bootstraps.sort!
       configs.sort_by!(&.[0])
+    end
+
+    # The constants `code` (the file at `path`) can name: its own
+    # declarations, then the plain literals its imports bind, then the
+    # cross-file enum/object table.
+    private def file_literal_values(code : String, path : String) : LiteralValues
+      values = extract_literal_values(code)
+      merge_literals(values, imported_literal_values(code, path), resolved_only: true)
+      @nest_global_literals.try { |global| merge_literals(values, global) }
+      values
+    end
+
+    private def merge_literals(into : LiteralValues, from : LiteralValues, resolved_only : Bool = false)
+      from.each do |key, value|
+        unread = from.unread.includes?(key)
+        next if into.has_key?(key) || (resolved_only && unread)
+        into[key] = value
+        into.unread << key if unread
+      end
+    end
+
+    # Literal values bound by the imports of `code` (the file at `path`),
+    # keyed by the local name: `import { A as B }` binds `B` (and `B.key`
+    # of an object or enum `A`), a default import the module's
+    # `export default`, and `import * as ns` each `ns.A`. Named and default
+    # imports follow re-exports. Scoped to this file, so two modules that
+    # export the same name stay apart. Values a module does not declare as
+    # a plain literal are kept marked unread.
+    private def imported_literal_values(code : String, path : String) : LiteralValues
+      bound = LiteralValues.new
+      Noir::JSHandlerResolver.imports_of(code, path).each do |local, (specifier, exported)|
+        target = Noir::JSHandlerResolver.resolve_specifier(path, specifier) || next
+        if exported.nil? && !code.matches?(/\bimport\s+#{Regex.escape(local)}\s*(?:,|from\b)/)
+          file, name = target, nil
+        else
+          file, name = export_origin(exported || "default", target) || next
+        end
+        table = export_literals(file)
+        table.each do |key, value|
+          local_key = if name.nil?
+                        "#{local}.#{key}" unless key == "default"
+                      elsif key == name
+                        local
+                      elsif key.starts_with?("#{name}.")
+                        local + key[name.size..]
+                      end
+          next unless local_key
+          bound[local_key] = value
+          bound.unread << local_key if table.unread.includes?(key)
+        end
+      end
+      bound
+    rescue
+      LiteralValues.new
+    end
+
+    private def export_origin(name : String, file : String) : Tuple(String, String)?
+      key = {name, file}
+      found, origin = @nest_export_mutex.synchronize { {@nest_export_origins.has_key?(key), @nest_export_origins[key]?} }
+      return origin if found
+      origin = declaring_file(name, file, 0) { |f, n| declares_literal?(f, n) }
+      @nest_export_mutex.synchronize { @nest_export_origins[key] = origin }
+    end
+
+    # Whether `file` itself exports `name`, as a literal or otherwise: its
+    # own export shadows what `export *` would bring in. A declaration the
+    # module does not export answers no import.
+    private def declares_literal?(file : String, name : String) : Bool
+      export_literals(file)
+      @nest_export_mutex.synchronize { @nest_export_names[file]? }.try(&.includes?(name)) || false
+    end
+
+    # The module at `file` without comments and with every function, class
+    # and statement block body blanked (newlines kept), so a declaration
+    # left in it is one the module binds: `function f() { const X = 'b' }`
+    # does not stand for an exported `X`. Object literal and enum bodies stay.
+    private def module_scope_code(file : String) : String
+      code = Noir::JSRouteExtractor.strip_js_comments(read_file_content(file))
+      code_only = Noir::JSLiteralScanner.blank_literals(code).to_slice
+      scoped = code.to_slice.dup
+      blanked = [] of Bool # per open brace: whether its body is blanked
+      hidden = 0
+      code_only.each_with_index do |byte, i|
+        case byte
+        when '{'.ord
+          blank = hidden > 0 || !value_brace?(code_only, i)
+          scoped[i] = 0x20_u8 if hidden > 0
+          blanked << blank
+          hidden += 1 if blank
+        when '}'.ord
+          hidden -= 1 if blanked.pop?
+          scoped[i] = 0x20_u8 if hidden > 0
+        else
+          scoped[i] = 0x20_u8 if hidden > 0 && byte != 0x0a_u8
+        end
+      end
+      String.new(scoped)
+    end
+
+    # Whether the `{` at byte `at` opens a value (an object literal or an
+    # enum body) rather than a block: it follows `=`, `(`, `,`, `[`, `:`,
+    # `?`, `|`, `&`, `export default` or `enum Name`.
+    private def value_brace?(code : Bytes, at : Int32) : Bool
+      last = at - 1
+      while last >= 0 && code[last].unsafe_chr.ascii_whitespace?
+        last -= 1
+      end
+      return false if last < 0
+      return true if "=(,[:?|&".includes?(code[last].unsafe_chr)
+      from = {last - 63, 0}.max
+      String.new(code[from, last - from + 1]).scrub.matches?(/(?:\bdefault|\benum\s+[A-Za-z_$][\w$]*)\z/)
+    end
+
+    # `export default 'x'` or `export default NAME` ending its statement.
+    EXPORT_DEFAULT_VALUE = /\bexport\s+default\s+(?:(['"])([^'"\n]*)\1|([A-Za-z_$][\w$]*))[ \t]*(?:as[ \t]+const[ \t]*)?(?:[;\r\n]|\z)/
+
+    EXPORT_DECLARATION  = /\bexport\s+(?:declare\s+)?(default\s+)?(?:abstract\s+)?(?:async\s+)?(?:const\s+enum|const|let|var|function\s*\*?|class|enum|namespace)\s*([A-Za-z_$][\w$]*)/
+    EXPORT_CLAUSE       = /\bexport\s+(?:type\s+)?\{([^{}]*)\}(?!\s*from\b)/
+    BINDING_DECLARATION = /\b(const\s+enum|const|let|var|enum)\s+([A-Za-z_$][\w$]*)/
+
+    # A module's literal table as an importer reads it: only the names the
+    # module exports (`export const`, `export { a as b }`, `export
+    # default`), each bound to one value for good. A bare name counts as
+    # plain only when its literal ends the declaration, and the default
+    # export is stored under `default`.
+    private def export_literals(file : String) : LiteralValues
+      if cached = @nest_export_mutex.synchronize { @nest_export_literals[file]? }
+        return cached
+      end
+      source = Noir::JSLiteralScanner.blank_literals(Noir::JSRouteExtractor.strip_js_comments(read_file_content(file)))
+      code = module_scope_code(file)
+      bare = Noir::JSLiteralScanner.blank_literals(code)
+      locals = extract_literal_values(code, strict: true)
+      # A name declared twice at module scope is not pinned to one value.
+      kinds = {} of String => String
+      bare.scan(BINDING_DECLARATION) { |m| kinds[m[2]] = kinds.has_key?(m[2]) ? "var" : m[1] }
+
+      names = Set(String).new
+      bindings = [] of Tuple(String, String) # {exported, local}
+      bare.scan(EXPORT_DECLARATION) do |m|
+        next if m[1]?
+        names << m[2]
+        bindings << {m[2], m[2]}
+      end
+      names << "default" if bare.matches?(/\bexport\s+default\b/)
+      bare.scan(EXPORT_CLAUSE) do |m|
+        m[1].split(',').each do |entry|
+          parts = entry.strip.split(/\s+as\s+/)
+          local = parts[0].strip
+          next if local.empty? || local.starts_with?("type ")
+          exported = (parts[1]? || local).strip
+          names << exported
+          bindings << {exported, local} unless exported == "default"
+        end
+      end
+
+      table = LiteralValues.new
+      bindings.each do |exported, local|
+        next unless pinned_binding?(source, local, kinds[local]?)
+        locals.each do |key, value|
+          exported_key = if key == local
+                           exported
+                         elsif key.starts_with?("#{local}.")
+                           exported + key[local.size..]
+                         end
+          next unless exported_key
+          table[exported_key] = value
+          table.unread << exported_key if locals.unread.includes?(key)
+        end
+      end
+      if export_default = code.match(EXPORT_DEFAULT_VALUE)
+        if literal = export_default[2]?
+          table.store_literal("default", "'", literal, false)
+        elsif (local = export_default[3]?) && (value = locals[local]?) && !locals.unread.includes?(local) && pinned_binding?(source, local, kinds[local]?)
+          table["default"] = value
+        end
+      end
+      @nest_export_mutex.synchronize do
+        @nest_export_names[file] = names
+        @nest_export_literals[file] = table
+      end
+    rescue
+      LiteralValues.new
+    end
+
+    ASSIGN_OPERATOR = /\s*(?:\*\*|<<|>>>?|&&|\|\||\?\?|[-+*\/%&|^])?=(?![=>])/
+
+    # Whether the module-scope binding `name`, declared as `kind`, keeps the
+    # one value its declaration gives it: a `const` or `enum`, or a
+    # `let`/`var` that nothing in `source` (the whole module, comments
+    # stripped and literals blanked) assigns again. Its members must not be
+    # written either. Anything unsure counts as not pinned.
+    private def pinned_binding?(source : String, name : String, kind : String?) : Bool
+      return false unless kind
+      id = Regex.escape(name)
+      return false if source.matches?(/(?<![\w$.])#{id}\s*(?:\??\.\s*[\w$]+|\[[^\]]*\])+#{ASSIGN_OPERATOR.source}/)
+      return false if source.matches?(/\b(?:Object\s*\.\s*(?:assign|defineProperty|defineProperties|setPrototypeOf)\s*\(|delete\s+)\s*#{id}(?![\w$])/)
+      return true unless kind == "let" || kind == "var"
+      return false if source.matches?(/(?:\+\+|--)\s*#{id}(?![\w$])|(?<![\w$.])#{id}\s*(?:\+\+|--)/)
+      return false if source.matches?(/\bfor\s*\(\s*#{id}\s+(?:of|in)\b/)
+      source.scan(/(?<![\w$.])#{id}#{ASSIGN_OPERATOR.source}/) do |m|
+        from = {m.begin(0) - 32, 0}.max
+        return false unless source[from...m.begin(0)].matches?(/\b(?:let|var)\s+\z/)
+      end
+      # Destructuring: `[A, B] = pair`, `({ A } = obj)`.
+      source.scan(/[\[{]([^\[\]{}]*)[\]}]\s*=(?![=>])/) do |m|
+        return false if m[1].matches?(/(?<![\w$.])#{id}(?![\w$])/)
+      end
+      true
     end
 
     # `enableVersioning()` defaults to URI. A CUSTOM extractor's header is
     # the `headers[...]` key it reads.
-    private def parse_versioning_options(args : String) : VersioningConfig
-      type = args.match(/\btype\s*:\s*VersioningType\.(\w+)/).try(&.[1]) || "URI"
+    private def parse_versioning_options(args : String, literal_values : LiteralValues) : VersioningConfig
+      declared_type = args.match(/\btype\s*:\s*VersioningType\.(\w+)/).try(&.[1])
+      type = declared_type || "URI"
+      options_unread = (!args.strip.empty? && !args.strip.starts_with?('{')) || args.includes?("...")
+      type_unread = declared_type.nil? && args.matches?(/\btype\s*[:,}]/)
+      prefix_expr = args.match(/\bprefix\s*:\s*([^,}]+)/).try(&.[1].strip)
+      prefix_unread = prefix_expr && prefix_expr != "false" && (!prefix_expr.matches?(/\A(['"`])[^'"`]*\1\z/) || prefix_expr.includes?("${"))
       default_version = args.match(/\bdefaultVersion\s*:\s*(\[[^\]]*\]|[^,\n}]+)/).try(&.[1].strip)
       header = args.match(/\bheader\s*:\s*([^,\n}]+)/) || args.match(/\bheaders\s*\[\s*([^\]]+?)\s*\]/)
-      VersioningConfig.new(type == "URI", default_version, header.try(&.[1].strip))
+      known_defaults = default_version.try { |expr| established_versions(expr, literal_values) }
+      VersioningConfig.new(type == "URI", default_version, header.try(&.[1].strip),
+        default_version.try { |expr| literal_versions(expr, literal_values) } || [] of String, versioning_prefix(args), options_unread, type_unread, !!prefix_unread, known_defaults)
     end
 
-    # The `enableVersioning` governing `path`: the only one, else the one of
-    # its app. Nil (no bootstrap seen) keeps the URI reading.
+    # `defaultVersion: '1'` / `['1', '2']` / `VERSION_NEUTRAL` /
+    # `API_VERSION` (a constant of the bootstrap's file or an imported enum
+    # member): the literal versions. An identifier this scan cannot see the
+    # value of is dropped rather than rendered as `v<IDENT>`.
+    private def literal_versions(expr : String, literal_values : LiteralValues) : Array(String)
+      versions = [] of String
+      expr.scan(/(['"`])([^'"`]+)\1|\b(VERSION_NEUTRAL|\d[\w.]*)\b|([A-Za-z_$][\w$.]*)/) do |match|
+        values = match[4]? ? (literal_values[match[4]]? || [] of String) : [match[2]? || match[3]]
+        values.each { |version| versions << version unless versions.includes?(version) }
+      end
+      versions
+    end
+
+    # `prefix: 'v'` (the default), `prefix: false` (bare version), or a
+    # template whose interpolations are a deployment context path
+    # (`${CONTEXT_PATH}v`): those resolve from the environment, empty unless
+    # configured, so only the literal text is kept.
+    private def versioning_prefix(args : String) : String
+      match = args.match(/\bprefix\s*:\s*(false\b|(['"`])([^'"`]*)\2)/)
+      return "v" unless match
+      return "" if match[1] == "false"
+      match[3].gsub(/\$\{[^}]*\}/, "")
+    end
+
+    # The `enableVersioning` governing `path`: the one of its app (see
+    # `app_config_for`). Nil (no bootstrap seen, or another app's) keeps the
+    # URI reading with no default version: one app's `defaultVersion` does
+    # not move a sibling app's controllers.
     private def versioning_for(path : String) : VersioningConfig?
-      configs = @nest_versioning
-      return configs.first?.try(&.[1]) if configs.size <= 1
-      roots = @nest_app_roots || [] of String
+      app_config_for(path, @nest_versioning)
+    end
+
+    # The config of `entries` (`{file it was read from, config}`) that governs
+    # `path`. Within `path`'s project root the anchors are the app bootstraps
+    # and the config files; the ones sharing the most directories with `path`
+    # are its app, and their config counts only when they agree on one. A
+    # lone config outside every root governs the whole scan.
+    private def app_config_for(path : String, entries : Array(Tuple(String, T))) : T? forall T
+      return if entries.empty?
+      roots = nest_app_roots
       root = nest_app_root_for(path, roots)
-      configs.find { |(bootstrap, _)| nest_app_root_for(bootstrap, roots) == root }.try(&.[1])
+      anchors = (@nest_bootstraps + entries.map(&.[0])).uniq!.select { |anchor| nest_app_root_for(anchor, roots) == root }
+      if anchors.empty?
+        values = entries.map(&.[1]).uniq!
+        return values.first if values.size == 1 && entries.all? { |(file, _)| nest_app_root_for(file, roots).empty? }
+        return
+      end
+      best = anchors.max_of { |anchor| shared_dir_depth(anchor, path) }
+      nearest = anchors.select { |anchor| shared_dir_depth(anchor, path) == best }
+      found = entries.select { |(file, _)| nearest.includes?(file) }.map(&.[1]).uniq!
+      found.size == 1 ? found.first : nil
+    end
+
+    # How many leading directories `a` and `b` share.
+    private def shared_dir_depth(a : String, b : String) : Int32
+      dirs_a = File.dirname(a).split('/')
+      dirs_b = File.dirname(b).split('/')
+      depth = 0
+      while depth < dirs_a.size && depth < dirs_b.size && dirs_a[depth] == dirs_b[depth]
+        depth += 1
+      end
+      depth
+    end
+
+    # Nest's own markers plus Nx application projects (`project.json` with
+    # `"projectType": "application"`, often with no package.json of its own),
+    # and each `-b` base when several are given.
+    private def nest_app_roots : Array(String)
+      @nest_app_roots ||= begin
+        roots = discover_js_project_roots(app_root_markers, NEST_CONFIG_BASENAMES)
+        all_files.each do |file|
+          next unless File.basename(file) == "project.json"
+          next unless read_file_content(file).matches?(/"projectType"\s*:\s*"application"/)
+          add_project_root(roots, File.dirname(file))
+        rescue
+          next
+        end
+        if @normalized_base_paths.size > 1
+          @normalized_base_paths.each { |(_, base)| roots << base unless roots.includes?(base) }
+        end
+        roots
+      end
     end
 
     # Header-style versioning leaves the URL alone, so controllers of
@@ -194,8 +546,8 @@ module Analyzer::Javascript
       # controller via `@Controller(RouteKey.User)` where `RouteKey` lives
       # in `src/enum.ts`). Built once, single-fiber, then read-only.
       @nest_global_literals = collect_global_literal_values
+      @nest_dtos = Noir::TsDtoResolver.new(dto_literal_keys) { |path| read_file_content(path) } if reads_dto?
       @nest_versioning = collect_versioning_configs
-      @nest_app_roots = discover_js_project_roots(app_root_markers, NEST_CONFIG_BASENAMES) if @nest_versioning.size > 1
 
       parallel_file_scan(extensions) do |path|
         next if ignored_nest_path?(path)
@@ -207,11 +559,280 @@ module Analyzer::Javascript
       # Process static directories to create endpoints for static files
       process_js_static_dirs(static_dirs, result)
 
+      # `RouterModule.register([{ path, module }])` mounts a module's
+      # controllers under `path`; the global prefix then goes on top of it.
+      apply_router_module_prefixes(result)
+
       # Apply discovered global prefixes (`app.setGlobalPrefix('api')`)
       # — the bootstrap call mounts every controller under that prefix.
-      apply_global_prefixes(result, global_prefix_holder)
+      # Unknown settings must not change how competing literal settings
+      # are selected. Attribute them using the same bootstrap scope.
+      unread, literal = global_prefix_holder.partition { |_, config| config.unread }
+      unless unread.empty?
+        result.map! do |endpoint|
+          file = endpoint.details.code_paths.first?.try(&.path)
+          config = file && app_config_for(file, global_prefix_holder)
+          endpoint.mark_resolution("prefix") if config && config.unread && !global_prefix_excluded?(endpoint, config.excludes)
+          endpoint
+        end
+      end
+      apply_global_prefixes(result, literal + unread.reject { |_, config| config.prefix.empty? })
 
       result
+    end
+
+    ROUTER_REGISTER_CALL = /\bRouterModule\s*\.\s*register\s*\(/
+    MODULE_DECORATOR     = /@Module\s*\(/
+    MODULE_CLASS         = /\bclass\s+(\w+)/
+    STRING_LITERAL       = /(['"`])(?:(?!\1)[^\\\n]|\\.)*\1/
+
+    # Prefix the controllers of every module `RouterModule.register` mounts.
+    # A controller is identified by (declaring file, class name): two
+    # controllers may share a class name in different modules (hedgedoc's
+    # private and public `NotesController`). Only a module's own
+    # `controllers` array is prefixed, as in Nest; `children` nest paths.
+    # A controller listed by several modules is served once per mount path,
+    # and also at its plain path when a module that lists it is not mounted.
+    private def apply_router_module_prefixes(result : Array(Endpoint))
+      files = all_files.select { |path| GLOBAL_LITERAL_EXTENSIONS.any? { |ext| path.ends_with?(ext) } && !ignored_nest_path?(path) }
+      # {module file, module name} => full mount path
+      mounts = [] of Tuple(String, String, String?, Bool)
+      files.each do |path|
+        content = read_file_content(path)
+        next unless content.includes?("RouterModule")
+        code = Noir::JSRouteExtractor.strip_js_comments(content)
+        masked = code.gsub(STRING_LITERAL) { |lit| " " * lit.size }
+        masked.scan(ROUTER_REGISTER_CALL) do |match|
+          open_paren = match.end(0) - 1
+          close_paren = Noir::JSRouteExtractor.find_matching_paren(masked, open_paren) || next
+          arg = code[(open_paren + 1)...close_paren].strip
+          arg = routes_array_for(arg, path, code) || next if arg.matches?(/\A[A-Za-z_$][\w$]*\z/)
+          collect_router_mounts(arg, "", path, file_literal_values(code, path), code, mounts, 0)
+        end
+      rescue
+        next
+      end
+      return if mounts.empty?
+
+      unread_controllers = Set(Tuple(String, String)).new
+      mounted = Set(Tuple(String, String)).new
+      dynamic_modules = Set(Tuple(String, String)).new
+      paths_by_controller = {} of Tuple(String, String) => Hash(String, Bool)
+      mounts.each do |file, name, prefix, unread|
+        mod = {Noir::PathScope.expand(file), name}
+        keys = module_controller_keys(file, name)
+        if prefix
+          mounted << mod
+          keys.each do |key|
+            paths = (paths_by_controller[key] ||= {} of String => Bool)
+            paths[prefix] = unread && paths.fetch(prefix, true)
+          end
+        else
+          dynamic_modules << mod
+          unread_controllers.concat(keys)
+        end
+      end
+      return if paths_by_controller.empty? && unread_controllers.empty?
+
+      # Controllers a module that is not mounted also lists: still served
+      # at their own path.
+      plain = Set(Tuple(String, String)).new
+      files.each do |path|
+        next unless read_file_content(path).includes?("@Module")
+        module_decls(path).each_key do |name|
+          mod = {Noir::PathScope.expand(path), name}
+          next if mounted.includes?(mod)
+          module_controller_keys(path, name).each do |key|
+            plain << key
+            unread_controllers.delete(key) unless dynamic_modules.includes?(mod)
+          end
+        end
+      end
+
+      extra = [] of Endpoint
+      result.each_with_index do |endpoint, idx|
+        handler = endpoint.handler || next
+        file = Noir::PathScope.expand(handler.path || next)
+        key = {file, handler.name.partition('.')[0]}
+        unless paths = paths_by_controller[key]?
+          result[idx] = endpoint.mark_resolution("prefix") if unread_controllers.includes?(key)
+          next
+        end
+        original = endpoint
+        paths.each_with_index do |(prefix, unread), i|
+          prefixed = original
+          prefixed.mark_resolution("prefix") if unread
+          prefixed.url = join_router_prefix_after_version(prefix, original.url, handler.path)
+          @router_prefixed << router_prefixed_key(prefixed)
+          if i == 0
+            result[idx] = prefixed
+          else
+            extra << prefixed
+          end
+        end
+        if plain.includes?(key)
+          original.mark_resolution("prefix") if unread_controllers.includes?(key)
+          extra << original
+        end
+      end
+      result.concat(extra)
+    end
+
+    private def router_prefixed_key(endpoint : Endpoint) : String
+      cp = endpoint.details.code_paths.first?
+      "#{cp.try(&.path)}:#{cp.try(&.line)}:#{endpoint.method}:#{endpoint.url}"
+    end
+
+    # Nest builds `/{global}/v{n}/{module path}/{controller}`: the module
+    # path goes after a URI version segment.
+    private def join_router_prefix_after_version(prefix : String, url : String, file : String?) : String
+      segments = file && @nest_version_mutex.synchronize { @nest_version_segments[file]? }
+      relative = url.lchop('/')
+      if segments && (segment = segments.find { |seg| relative == seg || relative.starts_with?("#{seg}/") })
+        return "/#{segment}" + join_router_prefix(prefix, relative[segment.size..].presence || "/")
+      end
+      join_router_prefix(prefix, url)
+    end
+
+    # `[{ path, module, children: [...] }, ...]` into (module, full path).
+    private def collect_router_mounts(text : String, parent : String?, file : String,
+                                      literals : LiteralValues, code : String,
+                                      mounts : Array(Tuple(String, String, String?, Bool)), depth : Int32, parent_unread : Bool = false)
+      return if depth > 6 || !text.starts_with?("[") || !text.ends_with?("]")
+      split_top_level(text[1...-1], ',').each do |element|
+        element = element.strip
+        next unless element.starts_with?("{") && element.ends_with?("}")
+        path_expr = module_name = children = nil
+        split_top_level(element[1...-1], ',').each do |prop|
+          key, _, value = prop.partition(':')
+          case key.strip
+          when "path"     then path_expr = value.strip
+          when "module"   then module_name = value.strip
+          when "children" then children = value.strip
+          end
+        end
+        path, unread = (expr = path_expr) ? router_path_literal(expr, file, literals, code) : {"", false}
+        unread ||= parent_unread
+        full = parent && path && join_router_prefix(parent, path)
+        if (name = module_name) && name.matches?(/\A\w+\z/)
+          if declared = module_file_for(name, file, code)
+            mounts << {declared[0], declared[1], full, unread}
+          end
+        end
+        if kids = children
+          collect_router_mounts(kids, full, file, literals, code, mounts, depth + 1, unread)
+        end
+      end
+    end
+
+    # `const routes: Routes = [...]` behind `RouterModule.register(routes)`,
+    # declared in this file.
+    private def routes_array_for(name : String, file : String, code : String) : String?
+      decl = code.match(/\b(?:const|let|var)\s+#{Regex.escape(name)}\s*(?::[^=\n]+)?=\s*\[/) || return
+      open = decl.end(0) - 1
+      close = Noir::JSLiteralScanner.find_matching_bracket(code, open) || return
+      code[open..close]
+    end
+
+    private def router_path_literal(expr : String, file : String, literals : LiteralValues, code : String) : Tuple(String?, Bool)
+      if lit = expr.match(/\A(['"`])([^'"`$]*)\1\z/)
+        return {lit[2], false}
+      end
+      return {nil, true} unless expr.matches?(/\A[\w$.]+\z/)
+      # An imported value that is not a plain literal is kept, marked.
+      table = literals.has_key?(expr) ? literals : imported_literal_values(code, file)
+      value = table[expr]?.try(&.first?)
+      {value, value.nil? || table.unread.includes?(expr)}
+    end
+
+    private def join_router_prefix(prefix : String, url : String) : String
+      base = prefix.empty? ? "" : "/#{prefix.strip('/')}"
+      base = "" if base == "/"
+      rest = url == "/" ? "" : (url.starts_with?("/") ? url : "/#{url}")
+      joined = "#{base}#{rest}"
+      joined.empty? ? "/" : joined
+    end
+
+    # {file, module name} of the `@Module` class `name` in the routes file:
+    # declared there, or imported from a relative module (followed through
+    # re-exports). An alias import or a package import resolves to nothing.
+    private def module_file_for(name : String, routes_file : String, code : String) : Tuple(String, String)?
+      return {routes_file, name} if module_decls(routes_file).has_key?(name)
+      code.scan(NAMED_IMPORT) do |imp|
+        declared = imported_name(imp[1], name) || next
+        next unless imp[2].starts_with?('.')
+        target = Noir::ImportGraph.resolve_relative_import(routes_file, imp[2], boundary: import_boundary_for(routes_file)) || next
+        return declaring_module_file(declared, target, 0)
+      end
+      nil
+    end
+
+    private def declaring_module_file(name : String, file : String, depth : Int32) : Tuple(String, String)?
+      declaring_file(name, file, depth) { |f, n| module_decls(f).has_key?(n) }
+    end
+
+    # {file, name} where `declares` finds `name` exported by `file`,
+    # following `export { a as name } from` and `export * from` (barrel
+    # `index` files) up to four hops.
+    private def declaring_file(name : String, file : String, depth : Int32, &declares : String, String -> Bool) : Tuple(String, String)?
+      return {file, name} if declares.call(file, name)
+      return if depth >= 4
+      content = read_file_content(file)
+      content.scan(NAMED_REEXPORT) do |m|
+        declared = imported_name(m[1], name) || next
+        target = Noir::ImportGraph.resolve_relative_import(file, m[2], boundary: import_boundary_for(file)) || next
+        return declaring_file(declared, target, depth + 1, &declares)
+      end
+      content.scan(STAR_REEXPORT) do |m|
+        target = Noir::ImportGraph.resolve_relative_import(file, m[1], boundary: import_boundary_for(file)) || next
+        if found = declaring_file(name, target, depth + 1, &declares)
+          return found
+        end
+      end
+      nil
+    rescue
+      nil
+    end
+
+    # `@Module({ controllers: [...] })` classes of a file: name => controller
+    # names. Read once per file.
+    private def module_decls(file : String) : Hash(String, Array(String))
+      @nest_module_decls[file]? || (@nest_module_decls[file] = begin
+        found = {} of String => Array(String)
+        content = read_file_content(file)
+        if content.includes?("@Module")
+          code = Noir::JSRouteExtractor.strip_js_comments(content)
+          code.scan(MODULE_DECORATOR) do |match|
+            open_paren = match.end(0) - 1
+            close_paren = Noir::JSRouteExtractor.find_matching_paren(code, open_paren) || next
+            klass = code[(close_paren + 1)..].match(MODULE_CLASS) || next
+            list = code[open_paren...close_paren].match(/\bcontrollers\s*:\s*\[([^\]]*)\]/)
+            found[klass[1]] = list ? list[1].split(',').map(&.strip).select(&.matches?(/\A\w+\z/)) : [] of String
+          end
+        end
+        found
+      rescue
+        {} of String => Array(String)
+      end)
+    end
+
+    # (file, class) of each controller `module_name` lists, `file` being the
+    # file declaring the controller as the module file sees it.
+    private def module_controller_keys(module_file : String, module_name : String) : Array(Tuple(String, String))
+      names = module_decls(module_file)[module_name]? || return [] of Tuple(String, String)
+      code = Noir::JSRouteExtractor.strip_js_comments(read_file_content(module_file))
+      names.map { |name| {Noir::PathScope.expand(controller_file(name, module_file, code)), name} }
+    end
+
+    # The file declaring controller `name` as seen from the module file.
+    private def controller_file(name : String, module_file : String, code : String) : String
+      code.scan(NAMED_IMPORT) do |imp|
+        imported_name(imp[1], name) || next
+        next unless imp[2].starts_with?('.')
+        target = Noir::ImportGraph.resolve_relative_import(module_file, imp[2], boundary: import_boundary_for(module_file)) || next
+        return target
+      end
+      module_file
     end
 
     protected def strip_trailing_slashes(endpoints : Array(Endpoint)) : Array(Endpoint)
@@ -225,7 +846,8 @@ module Analyzer::Javascript
       # Scan-base-relative, never absolute: a `__tests__/` or `test/`
       # directory ABOVE the scan base is not this project's test tree.
       relative = base_relative_path(path)
-      relative.includes?(".test.") || relative.includes?(".spec.") ||
+      # `app.e2e-spec.ts` is the Nest CLI's e2e suite name.
+      relative.includes?(".test.") || relative.includes?(".spec.") || relative.includes?(".e2e-spec.") ||
         relative.includes?("/__tests__/") || relative.includes?("/__mocks__/") ||
         relative.includes?("/test/fixtures/") || relative.includes?("/tests/fixtures/")
     end
@@ -239,19 +861,7 @@ module Analyzer::Javascript
       NEST_PACKAGE_MARKERS
     end
 
-    # Route each discovered `setGlobalPrefix` to the endpoints it actually
-    # governs.
-    #
-    # This used to be `apply_global_prefix(result, holder.first?)` over a
-    # holder that kept only the first prefix found anywhere in the scan. Two
-    # NestJS apps under one scan base — an ordinary monorepo — therefore had
-    # one app's prefix stamped on both: `appB` with `setGlobalPrefix('internal')`
-    # was reported at `/apiv1/appB/ping` because `appA` happened to be read
-    # first. The URL reported did not exist and the real one was missing, so
-    # anything consuming the output (a DAST target list, an OAS export,
-    # `--probe`) was aimed at a 404. Worse, "first" was decided by which
-    # `parallel_file_scan` fiber finished first, so the same input could
-    # report different URLs between runs.
+    # Apply each `setGlobalPrefix` only to the endpoints in its NestJS app.
     private def apply_global_prefixes(result : Array(Endpoint),
                                       entries : Array(Tuple(String, GlobalPrefixConfig)))
       return if entries.empty?
@@ -259,11 +869,7 @@ module Analyzer::Javascript
       # Sort before anything picks a winner: the collection order is fiber
       # completion order, which is not stable across runs.
       sorted = entries.sort_by { |(path, _)| path }
-      roots = discover_js_project_roots(app_root_markers, NEST_CONFIG_BASENAMES)
-      # Separate `-b` bases are separate apps even without a marker.
-      if @normalized_base_paths.size > 1
-        @normalized_base_paths.each { |(_, base)| roots << base unless roots.includes?(base) }
-      end
+      roots = nest_app_roots
 
       by_root = {} of String => GlobalPrefixConfig
       sorted.each do |(path, config)|
@@ -276,7 +882,11 @@ module Analyzer::Javascript
       # for endpoints that carry no source file such as static-directory ones.
       # A single config inside one of several discovered apps is not that
       # case: it governs its own app only, not the apps that set no prefix.
-      if by_root.size <= 1 && (roots.size <= 1 || by_root.has_key?(""))
+      # A second app bootstrapped beside it (an Nx or plain `apps/*` layout
+      # under one package.json) is not that case either.
+      config_files = sorted.map(&.[0])
+      if by_root.size <= 1 && (roots.size <= 1 || by_root.has_key?("")) &&
+         @nest_bootstraps.all? { |file| config_files.includes?(file) }
         apply_global_prefix(result, sorted.first[1])
         return
       end
@@ -284,7 +894,7 @@ module Analyzer::Javascript
       result.each_with_index do |endpoint, idx|
         file = endpoint.details.code_paths.first?.try(&.path)
         next if file.nil?
-        config = by_root[nest_app_root_for(file, roots)]?
+        config = app_config_for(file, sorted)
         next if config.nil?
         prefixed = prefix_endpoint(endpoint, config)
         result[idx] = prefixed if prefixed
@@ -328,9 +938,16 @@ module Analyzer::Javascript
       return if global_prefix_excluded?(endpoint, config.excludes)
       # Controllers that hard-coded `/api/...` are already where the prefix
       # would put them; prefixing again would double it.
-      return if endpoint.url.starts_with?(normalized + "/") || endpoint.url == normalized
+      return if (endpoint.url.starts_with?(normalized + "/") || endpoint.url == normalized) && !@router_prefixed.includes?(router_prefixed_key(endpoint))
 
-      endpoint.url = endpoint.url.starts_with?("/") ? "#{normalized}#{endpoint.url}" : "#{normalized}/#{endpoint.url}"
+      # A root `@Get()` is served at the bare prefix: `/api`, not `/api/`.
+      endpoint.url = if endpoint.url == "/"
+                       normalized
+                     elsif endpoint.url.starts_with?("/")
+                       "#{normalized}#{endpoint.url}"
+                     else
+                       "#{normalized}/#{endpoint.url}"
+                     end
       endpoint
     end
 
@@ -343,30 +960,34 @@ module Analyzer::Javascript
       normalized.empty? ? nil : normalized
     end
 
+    # Nest matches an exclude against the route without its URI version:
+    # `exclude: ['health']` keeps `/v1/health` out of the prefix.
     private def global_prefix_excluded?(endpoint : Endpoint, excludes : Array(GlobalPrefixExclude)) : Bool
+      urls = [endpoint.url]
+      file = endpoint.details.code_paths.first?.try(&.path)
+      segments = file && @nest_version_mutex.synchronize { @nest_version_segments[file]? }
+      if segments
+        segments.each do |segment|
+          # Routes are still relative here (`v1/health`).
+          url = endpoint.url.lchop('/')
+          urls << (url[segment.size..].presence || "/") if url == segment || url.starts_with?("#{segment}/")
+        end
+      end
       excludes.any? do |exclude|
         next false if exclude.method && exclude.method != "ALL" && exclude.method != endpoint.method
-        exclude_path_matches?(endpoint.url, exclude.path)
+        urls.any? { |url| exclude_path_matches?(url, exclude.path) }
       end
     end
 
     private def exclude_path_matches?(url : String, exclude_path : String) : Bool
-      normalized_url = normalize_path_for_prefix_exclude(url)
-      normalized_exclude = normalize_path_for_prefix_exclude(exclude_path)
+      normalized_url = Noir::URLPath.normalize(url.strip, collapse: true, trim: true)
+      normalized_exclude = Noir::URLPath.normalize(exclude_path.strip, collapse: true, trim: true)
 
       if normalized_exclude.ends_with?("*")
         normalized_url.starts_with?(normalized_exclude.rstrip('*'))
       else
         normalized_url == normalized_exclude
       end
-    end
-
-    private def normalize_path_for_prefix_exclude(path : String) : String
-      normalized = path.strip
-      normalized = "/#{normalized}" unless normalized.starts_with?("/")
-      normalized = normalized.squeeze('/')
-      normalized = normalized.chomp("/") unless normalized == "/"
-      normalized
     end
 
     # Midway imports the same `@Controller`/`@Get` vocabulary from
@@ -377,6 +998,20 @@ module Analyzer::Javascript
 
     protected def owns_source?(content : String) : Bool
       true
+    end
+
+    # Whether a file this analyzer does not own may still set the prefix
+    # (`extract_global_prefix_config`); a framework whose prefix is fixed
+    # skips every unowned file before stripping its comments.
+    protected def prefix_outside_owned_sources? : Bool
+      true
+    end
+
+    # Source marker for the framework-specific global prefix reader. Most
+    # Nest apps use setGlobalPrefix; sibling decorator analyzers and Midway
+    # override this when their prefix lives in another config shape.
+    protected def global_prefix_source?(content : String, _path : String) : Bool
+      content.includes?("setGlobalPrefix")
     end
 
     # Class decorators that open a controller and carry its path prefix.
@@ -403,42 +1038,48 @@ module Analyzer::Javascript
       "Sse" => ["GET"],
       "All" => ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
     }
-    ROUTE_DECORATOR_RE = /@(Get|Post|Put|Delete|Del|Patch|Options|Head|QueryMethod|Sse|All)\s*\(/
 
-    # Method decorator name => verbs, and the regex that finds them (group 1
-    # is the name). Overridden together.
+    # Method decorator name => verbs.
     protected def route_decorator_methods : Hash(String, Array(String))
       ROUTE_DECORATOR_METHODS
     end
 
-    protected def route_decorator_re : Regex
-      ROUTE_DECORATOR_RE
-    end
-
     private def analyze_nestjs_file(path : String, result : Array(Endpoint), static_dirs : Array(Hash(String, String)), include_callee : Bool, global_prefix_holder : Array(Tuple(String, GlobalPrefixConfig)), global_prefix_mutex : Mutex)
       content = read_file_content(path)
+      owned = owns_source?(content)
+      has_prefix_source = global_prefix_source?(content, path)
+      return unless owned || (prefix_outside_owned_sources? && has_prefix_source)
 
-      # Strip JS/TS comments so commented-out decorators
-      # (e.g. `// @Get('/old')`) don't generate phantom routes.
-      sanitized = Noir::JSRouteExtractor.strip_js_comments(content)
+      # Comment stripping is needed for prefix parsing, but most source files
+      # never mention a global prefix. Defer the full scan for those files.
+      sanitized = has_prefix_source ? Noir::JSRouteExtractor.strip_js_comments(content) : content
 
       # `app.setGlobalPrefix('api')` in a bootstrap file scopes
       # every controller below it. Record it now; apply once after
       # all files have been parsed. Read before the ownership gate: a
       # Midway config file need not import `@midwayjs/*`.
-      if prefix = extract_global_prefix_config(sanitized, path)
+      if has_prefix_source && (prefix = extract_global_prefix_config(sanitized, path))
         global_prefix_mutex.synchronize do
           global_prefix_holder << {path, prefix}
           nil # Crystal 1.20 can't infer the `<<` result type here
         end
       end
 
-      return unless owns_source?(content)
+      return unless owned
 
-      collect_static_paths(path, content, static_dirs, :nestjs)
-      collect_static_paths(path, content, static_dirs, :express) if nestjs_bootstrap_source?(content)
+      # Providers and DTOs make up most Nest workspaces. Avoid comment
+      # stripping and AST extraction when a file has no route, static mount,
+      # or bootstrap marker.
+      has_bootstrap = nestjs_bootstrap_source?(content)
+      has_static_mount = content.matches?(NESTJS_STATIC_SOURCE_RE)
+      has_controller = controller_source?(content)
+      return unless has_bootstrap || has_static_mount || has_controller
+      sanitized = Noir::JSRouteExtractor.strip_js_comments(content) unless has_prefix_source
 
-      analyze_nestjs_controllers(sanitized, path, result, include_callee)
+      collect_static_paths(path, content, static_dirs, :nestjs) if has_static_mount
+      collect_static_paths(path, content, static_dirs, :express) if has_bootstrap
+
+      analyze_nestjs_controllers(sanitized, path, result, include_callee) if has_controller
     rescue e : Exception
       logger.debug "Error analyzing NestJS file #{path}: #{e.message}"
     end
@@ -453,8 +1094,23 @@ module Analyzer::Javascript
       "require('@nestjs/core')", "require(\"@nestjs/core\")"
     )
 
+    NESTJS_STATIC_SOURCE_RE = Regex.union(
+      ".use(", ".use (", ".register(", ".register (",
+      "ServeStaticModule.forRoot", "serveStatic",
+    )
+
     private def nestjs_bootstrap_source?(content : String) : Bool
       content.matches?(NESTJS_BOOTSTRAP_RE)
+    end
+
+    private def dto_literal_keys : Hash(String, String)
+      result = {} of String => String
+      literals = @nest_global_literals || return result
+      literals.each do |key, values|
+        next if literals.unread.includes?(key)
+        result[key] = values.first unless values.empty?
+      end
+      result
     end
 
     # Detect `app.setGlobalPrefix('api', { exclude: [...] })`.
@@ -462,8 +1118,9 @@ module Analyzer::Javascript
     # prefixing would mis-route every controller. An `exclude` array may be
     # a named const (see `exclude_array_source`).
     private def extract_global_prefix_config(content : String, path : String) : GlobalPrefixConfig?
-      literal_values = extract_literal_values(content)
+      literal_values = file_literal_values(content, path)
 
+      unread = nil
       content.scan(/\.setGlobalPrefix\s*\(/) do |match|
         open_paren = (match.end(0) || 0) - 1
         next if open_paren < 0
@@ -474,17 +1131,20 @@ module Analyzer::Javascript
         args = split_top_level(content[(open_paren + 1)...close_paren], ',')
         next if args.empty?
 
-        prefixes = literal_paths_from_expression(args[0], literal_values)
-        next if prefixes.nil?
-        next if prefixes.size != 1 || prefixes[0].empty?
-
+        partial = Set(String).new
+        prefixes = literal_paths_from_expression(args[0], literal_values, partial)
         excludes = args.size > 1 ? extract_global_prefix_excludes(args[1], literal_values, content, path) : [] of GlobalPrefixExclude
-        return GlobalPrefixConfig.new(prefixes[0], excludes)
+        unless prefixes && prefixes.size == 1
+          unread = GlobalPrefixConfig.new("", excludes, true)
+          next
+        end
+        next if prefixes[0].empty?
+        return GlobalPrefixConfig.new(prefixes[0], excludes, partial.includes?(prefixes[0]))
       end
-      nil
+      unread
     end
 
-    private def extract_global_prefix_excludes(options : String, literal_values : Hash(String, Array(String)), content : String, path : String) : Array(GlobalPrefixExclude)
+    private def extract_global_prefix_excludes(options : String, literal_values : LiteralValues, content : String, path : String) : Array(GlobalPrefixExclude)
       excludes = [] of GlobalPrefixExclude
       match = options.match(/\bexclude\s*:\s*/)
       return excludes unless match
@@ -551,7 +1211,7 @@ module Analyzer::Javascript
       size
     end
 
-    private def parse_global_prefix_exclude_entry(entry : String, literal_values : Hash(String, Array(String))) : Array(GlobalPrefixExclude)
+    private def parse_global_prefix_exclude_entry(entry : String, literal_values : LiteralValues) : Array(GlobalPrefixExclude)
       stripped = entry.strip
       return [] of GlobalPrefixExclude if stripped.empty?
 
@@ -606,130 +1266,125 @@ module Analyzer::Javascript
       nil
     end
 
+    # Any of the framework's class decorators in the file: the cheap gate
+    # before it is parsed.
+    private def controller_source?(content : String) : Bool
+      controller_decorators.any? { |name| content.includes?("@#{name}") }
+    end
+
     private def analyze_nestjs_controllers(content : String, path : String, result : Array(Endpoint), include_callee : Bool)
-      # Split content by controllers and process each separately
-      literal_values = extract_literal_values(content)
-      # Back-fill cross-file enum/object constants (per-file definitions
-      # already in `literal_values` win — they are the more specific source).
-      if global = @nest_global_literals
-        global.each { |key, value| literal_values[key] = value unless literal_values.has_key?(key) }
-      end
-      controllers = extract_controllers(content, literal_values)
+      return unless controller_source?(content)
+      literal_values = file_literal_values(content, path)
       # URI versioning (Nest's default, and the reading when no
       # `enableVersioning` is in the scan) prepends `v<n>`:
       # `@Controller({ path: 'cats', version: '1' })` serves `/v1/cats`.
       # HEADER, MEDIA_TYPE and CUSTOM versioning leave the URL untouched.
-      uri_versioning = versioning_for(path).try(&.uri) != false
+      versioning = versioning_for(path)
+      uri_versioning = versioning.try(&.uri) != false
 
-      controllers.each do |controller_info|
-        process_http_methods(controller_info[:content], controller_info[:base_paths], controller_info[:versions], uri_versioning, path, result, include_callee, controller_info[:start_line], literal_values, controller_info[:class_name])
+      classes = Noir::TsDecoratorExtractor.extract(content, path)
+      classes.each do |klass|
+        controller = klass.decorators.find { |decorator| decorator.called && controller_decorators.includes?(decorator.name) } || next
+        base_paths = controller_base_paths(controller.args.first? || "", literal_values, controller.name)
+        versions = controller.name == "Controller" ? controller_versions(controller.args.first?) : [] of String
+        controller_version_expr = controller.args.first?.try(&.match(/(?:^|[,{])\s*version\s*:\s*(\[[^\]]*\]|[^,}]+)/)).try(&.[1]) if controller.name == "Controller"
+        known_versions = controller_version_expr.try { |expr| established_versions(expr, literal_values) }
+        process_http_methods(content, klass, base_paths, versions, uri_versioning, versioning, path, result, include_callee, literal_values, controller.name, known_versions)
+        # Route metadata is read through the prototype chain: a base class's
+        # decorated methods serve under the subclass's paths, and are
+        # reported at the subclass so its module, app and versioning apply.
+        owner = {klass.name, path, klass.row + 1}
+        inherited_classes(klass, classes, content, path).each do |base, base_content, base_path|
+          base_literals = base_path == path ? literal_values : file_literal_values(base_content, base_path)
+          process_http_methods(base_content, base, base_paths, versions, uri_versioning, versioning, base_path, result, include_callee, base_literals, controller.name, known_versions, owner)
+        end
       end
+    end
+
+    INHERITANCE_DEPTH_LIMIT = 4
+
+    # `klass`'s base classes, nearest first, each with the decorated methods
+    # no nearer class redefines, and the content and path declaring it: the
+    # same file, else the module a named import of the base resolves to.
+    private def inherited_classes(klass : Noir::TsDecoratorExtractor::ClassDecl, classes : Array(Noir::TsDecoratorExtractor::ClassDecl), content : String, path : String) : Array(Tuple(Noir::TsDecoratorExtractor::ClassDecl, String, String))
+      found = [] of Tuple(Noir::TsDecoratorExtractor::ClassDecl, String, String)
+      seen = klass.methods.map(&.name).to_set
+      current = klass
+      INHERITANCE_DEPTH_LIMIT.times do
+        name = current.superclass || break
+        if local = classes.find { |c| c.name == name && c != current }
+          base = local
+        else
+          specifier, exported = Noir::JSHandlerResolver.imports_of(content, path)[name]? || break
+          path = Noir::JSHandlerResolver.resolve_specifier(path, specifier) || break
+          content = Noir::JSRouteExtractor.strip_js_comments(read_file_content(path))
+          classes = Noir::TsDecoratorExtractor.extract(content, path)
+          base = classes.find { |c| c.name == (exported || name) } || break
+        end
+        methods = base.methods.reject { |m| seen.includes?(m.name) }
+        base.methods.each { |m| seen << m.name }
+        found << {base.copy_with(methods: methods), content, path} unless methods.empty?
+        current = base
+      end
+      found
     end
 
     # Combine the controller's base paths with each version into a
     # set of `v<version>/<base>` paths. `'VERSION_NEUTRAL'` (Nest's
     # sentinel) is rendered as no prefix.
-    private def expand_versions(base_paths : Array(String), versions : Array(String), literal_values : Hash(String, Array(String))) : Array(String)
-      expanded = [] of String
+    private def expand_versions(base_paths : Array(Tuple(String, Bool)), versions : Array(String), literal_values : LiteralValues, version_prefix : String, known : Set(String)?, dynamic_prefix : Bool) : Array(Tuple(String, Bool))
+      expanded = [] of Tuple(String, Bool)
       versions.each do |v|
-        prefix = v == "VERSION_NEUTRAL" ? "" : "v#{literal_values[v]?.try(&.first?) || v}"
-        base_paths.each do |bp|
-          if prefix.empty?
-            expanded << bp
-          elsif bp.empty?
-            expanded << prefix
-          else
-            normalized = bp.starts_with?("/") ? bp[1..] : bp
-            expanded << "#{prefix}/#{normalized}"
-          end
+        prefix = v == "VERSION_NEUTRAL" ? "" : "#{version_prefix}#{literal_values[v]?.try(&.first?) || v}"
+        base_paths.each do |bp, unread|
+          path = if prefix.empty?
+                   bp
+                 elsif bp.empty?
+                   prefix
+                 else
+                   normalized = bp.starts_with?("/") ? bp[1..] : bp
+                   "#{prefix}/#{normalized}"
+                 end
+          expanded << {path, unread || !!(known && !known.includes?(v)) || (dynamic_prefix && v != "VERSION_NEUTRAL")}
         end
       end
       expanded.uniq
     end
 
-    private def extract_controllers(content : String, literal_values : Hash(String, Array(String)))
-      controllers = [] of NamedTuple(base_paths: Array(String), versions: Array(String), content: String, start_line: Int32, class_name: String)
-
-      # Find all @Controller decorators and their associated class content
-      lines = content.split("\n")
-      current_base_paths : Array(String)? = nil
-      current_versions : Array(String) = [] of String
-      current_content = [] of String
-      controller_start_line = 1
-      class_name = ""
-      brace_count = 0
-      in_class = false
-      skip_until = -1
-
-      markers = controller_decorators.map { |name| {name, "@#{name}"} }
-
-      lines.each_with_index do |line, index|
-        next if index <= skip_until
-
-        # Detect any of NestJS's `@Controller` shapes. The
-        # decorator header can span multiple lines (e.g.
-        # `@Controller({\n  path: '...',\n  version: ...\n})`),
-        # so coalesce continuation lines until the parens close
-        # before parsing.
-        if decorator = markers.find { |(_, marker)| line.includes?(marker) }
-          joined = join_decorator_header(lines, index)
-          base_paths = parse_controller_decorator(joined[:text], literal_values, decorator[0])
-          unless base_paths.nil?
-            current_base_paths = base_paths
-            current_versions = parse_controller_versions(joined[:text])
-            current_content.clear
-            controller_start_line = 1
-            skip_until = joined[:last_line]
-            next if joined[:last_line] > index
-          end
+    # Nil when every version was established. For a mixed array, retain
+    # the exact alternatives so an unread sibling cannot mark them.
+    private def established_versions(expression : String, literals : LiteralValues) : Set(String)?
+      value = expression.strip
+      parts = value.starts_with?('[') && value.ends_with?(']') ? split_top_level(value[1...-1], ',') : [value]
+      known = Set(String).new
+      missing = false
+      parts.each do |part|
+        part = part.strip
+        next if part.empty?
+        if part == "VERSION_NEUTRAL" || part.matches?(/\A\d+\z/)
+          known << part
+          next
         end
-
-        # Check for class start after @Controller
-        if current_base_paths && (class_match = line.match(/(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+(\w+)/))
-          class_name = class_match[1]
-          in_class = true
-          brace_count = 0
-          controller_start_line = index + 1
-        end
-
-        # Count braces to find class end
-        if in_class && current_base_paths
-          brace_count += line.count('{')
-          brace_count -= line.count('}')
-
-          current_content << line
-
-          # End of class
-          if brace_count == 0 && line.includes?('}')
-            controllers << {
-              base_paths: current_base_paths,
-              versions:   current_versions,
-              content:    current_content.join("\n") + "\n",
-              start_line: controller_start_line,
-              class_name: class_name,
-            }
-            current_base_paths = nil
-            current_versions = [] of String
-            current_content.clear
-            in_class = false
-          end
+        partial = Set(String).new
+        values = literal_paths_from_expression(part, literals, partial)
+        if values && partial.empty?
+          known << part
+          known.concat(values)
+        else
+          missing = true
         end
       end
-
-      controllers
+      known if missing
     end
 
-    # Pull versions out of a `@Controller({ ..., version: ... })`
-    # decorator. Recognized shapes:
+    # The versions in `@Controller({ ..., version: ... })`'s options:
     #   version: '1'                 -> ["1"]
     #   version: 1                   -> ["1"]
     #   version: ['1', '2']          -> ["1", "2"]
     #   version: VERSION_NEUTRAL     -> ["VERSION_NEUTRAL"]
-    # When no `version:` key is present, returns an empty array
-    # (meaning: leave the route URL untouched).
-    private def parse_controller_versions(text : String) : Array(String)
-      inner = decorator_inner(text, "Controller")
-      return [] of String unless inner
+    # None (no `version:` key) leaves the route URL untouched.
+    private def controller_versions(arg : String?) : Array(String)
+      inner = arg.try(&.strip) || return [] of String
       return [] of String unless inner.starts_with?("{")
 
       versions = [] of String
@@ -757,24 +1412,8 @@ module Analyzer::Javascript
       versions
     end
 
-    # Coalesce a multi-line decorator header into a single string.
-    # Starts at `start_idx`, advances until the running open-paren
-    # count returns to zero. Returns the joined text plus the
-    # index of the last consumed line.
-    private def join_decorator_header(lines : Array(String), start_idx : Int32) : NamedTuple(text: String, last_line: Int32)
-      text = lines[start_idx]
-      depth = text.count('(') - text.count(')')
-      idx = start_idx
-      while depth > 0 && idx + 1 < lines.size
-        idx += 1
-        text += "\n" + lines[idx]
-        depth += lines[idx].count('(') - lines[idx].count(')')
-      end
-      {text: text, last_line: idx}
-    end
-
-    # Parse `@Controller(...)` and return the base paths for the
-    # routes it scopes. Recognized shapes:
+    # The base paths a class decorator's first argument scopes its routes
+    # under. Recognized shapes:
     #
     #   @Controller()                              -> [""]
     #   @Controller('users')                       -> ["users"]
@@ -785,50 +1424,42 @@ module Analyzer::Javascript
     #     fallback: register the controller without a prefix rather
     #     than miss every route inside it.)
     #
-    # Returns nil when `text` isn't a `@Controller(...)` decorator.
-    private def parse_controller_decorator(text : String, literal_values : Hash(String, Array(String)), name : String) : Array(String)?
-      # Allow `(...)` to span newlines; the caller (`extract_controllers`)
-      # already joined the multi-line header for us.
-      inner = decorator_inner(text, name)
-      return unless inner
-      literal_paths_from_expression(first_decorator_arg(inner), literal_values) || [""]
-    end
-
     # Midway takes an options object after the path —
-    # `@Controller('/api', { middleware })`, `@Get('/', { summary })` —
-    # so only the first argument is the path. Nest decorators have one.
-    private def first_decorator_arg(inner : String) : String
-      split_top_level(inner, ',').first? || ""
+    # `@Controller('/api', { middleware })` — so only the first argument is
+    # the path.
+    private def controller_base_paths(arg : String, literal_values : LiteralValues, name : String) : Array(Tuple(String, Bool))
+      unread = Set(String).new
+      paths = literal_paths_from_expression(arg, literal_values, unread)
+      return paths.map { |path| {path, unread.includes?(path)} } if paths
+      options_without_path = arg.strip.starts_with?('{') && !arg.matches?(/\bpath\b|\.\.\./)
+      [{"", !options_without_path}]
     end
 
-    private def decorator_inner(text : String, name : String) : String?
-      decorator_idx = text.index("@#{name}")
-      return unless decorator_idx
+    SCALAR_CONST       = /\b(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(['"`])([^'"`]*?)\2(\s*\+)?/
+    TYPED_SCALAR_CONST = /\b(?:export\s+)?(?:const|let|var)\s+(\w+)\s*(?::\s*[\w$.]+\s*)?=\s*(['"`])([^'"`]*?)\2(\s*\+)?/
+    PLAIN_LITERAL_END  = /\G[ \t]*(?:as[ \t]+const\b[ \t]*)?(?:[;,)\]}\r\n]|\z)/
+    # An unescaped `${NAME}` / `${NAME.key}`.
+    TEMPLATE_PLACEHOLDER = Regex.new("(?<!\\\\)" + Noir::JSRouteExtractor::TEMPLATE_PLACEHOLDER_RE.source)
 
-      open_paren = text.index("(", decorator_idx)
-      return unless open_paren
+    # `strict` (a module read by an importer) also takes a typed
+    # declaration, and marks one whose literal does not end the statement
+    # (`'a'.trim()`, `'a' || b`).
+    private def extract_literal_values(content : String, strict : Bool = false) : LiteralValues
+      literal_values = LiteralValues.new
 
-      close_paren = Noir::JSRouteExtractor.find_matching_paren(text, open_paren)
-      return unless close_paren
-
-      text[(open_paren + 1)...close_paren].strip
-    end
-
-    private def extract_literal_values(content : String) : Hash(String, Array(String))
-      literal_values = Hash(String, Array(String)).new
-
-      content.scan(/\b(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*(['"`])([^'"`]*?)\2/) do |match|
+      content.scan(strict ? TYPED_SCALAR_CONST : SCALAR_CONST) do |match|
         next unless match.size >= 4
-        literal_values[match[1]] = [match[3]]
+        continued = !!match[4]? || (strict && !content.match(PLAIN_LITERAL_END, match.end(0)))
+        literal_values.store_literal(match[1], match[2], match[3], continued)
       end
 
       content.scan(/\benum\s+(\w+)\s*\{([\s\S]*?)\}/m) do |match|
         next unless match.size >= 3
         enum_name = match[1]
         body = match[2]
-        body.scan(/(\w+)\s*=\s*(['"`])([^'"`]*?)\2/) do |member|
+        body.scan(/(\w+)\s*=\s*(['"`])([^'"`]*?)\2(\s*\+)?/) do |member|
           next unless member.size >= 4
-          literal_values["#{enum_name}.#{member[1]}"] = [member[3]]
+          literal_values.store_literal("#{enum_name}.#{member[1]}", member[2], member[3], !!member[4]?)
         end
       end
 
@@ -836,16 +1467,22 @@ module Analyzer::Javascript
         next unless match.size >= 3
         object_name = match[1]
         body = match[2]
-        body.scan(/(?:['"`]?(\w+)['"`]?)\s*:\s*(['"`])([^'"`]*?)\2/) do |property|
+        body.scan(/(?:['"`]?(\w+)['"`]?)\s*:\s*(['"`])([^'"`]*?)\2(\s*\+)?/) do |property|
           next unless property.size >= 4
-          literal_values["#{object_name}.#{property[1]}"] = [property[3]]
+          literal_values.store_literal("#{object_name}.#{property[1]}", property[2], property[3], !!property[4]?)
         end
+      end
+
+      # Nested objects (`routes.user.root`) and members whose value is another
+      # const (`version: v1`, `` remove: `/${usersRoot}/:id` ``).
+      Noir::JSRouteExtractor.string_constants(content).each do |key, value|
+        literal_values.store_literal(key, "'", value, false) if key.includes?('.')
       end
 
       literal_values
     end
 
-    private def literal_paths_from_expression(expression : String, literal_values : Hash(String, Array(String))) : Array(String)?
+    private def literal_paths_from_expression(expression : String, literal_values : LiteralValues, unread : Set(String)? = nil) : Array(String)?
       # A last object key keeps its trailing comma: `{ path: "/v2/x", }`.
       expr = expression.strip.chomp(',').strip
       return [""] if expr.empty?
@@ -853,13 +1490,21 @@ module Analyzer::Javascript
       expr = expr.sub(/\s+as\s+const\s*$/, "").strip
 
       if str = expr.match(/^(['"`])([^'"`]*)\1$/)
-        return [str[2]]
+        text = str[2]
+        if str[1] == "`" && text.matches?(/(?<!\\)\$\{/)
+          # `${NAME}` placeholders the table resolves are filled in.
+          text = text.gsub(TEMPLATE_PLACEHOLDER) do |whole, m|
+            (literal_values[m[1]]?.try(&.first?) unless literal_values.unread.includes?(m[1])) || whole
+          end
+          unread.try &.add(text) if text.matches?(/(?<!\\)\$\{/)
+        end
+        return [text]
       end
 
       if expr.starts_with?("[") && expr.ends_with?("]")
         paths = [] of String
         split_top_level(expr[1...-1], ',').each do |part|
-          resolved = literal_paths_from_expression(part, literal_values)
+          resolved = literal_paths_from_expression(part, literal_values, unread)
           resolved.try { |values| paths.concat(values) }
         end
         return paths unless paths.empty?
@@ -870,7 +1515,7 @@ module Analyzer::Javascript
         if path_match = expr.match(/(?:^|[,{]\s*)path\s*:\s*([\s\S]*?)(?:,\s*\w+\s*:|\}\s*$)/m)
           path_expr = path_match[1].strip
           path_expr = path_expr[0...-1].strip if path_expr.ends_with?("}")
-          return literal_paths_from_expression(path_expr, literal_values)
+          return literal_paths_from_expression(path_expr, literal_values, unread)
         end
         return
       end
@@ -878,164 +1523,125 @@ module Analyzer::Javascript
       plus_parts = split_top_level(expr, '+')
       if plus_parts.size > 1
         pieces = [] of String
+        unread_parts = Set(String).new if unread
         plus_parts.each do |part|
-          values = literal_paths_from_expression(part, literal_values)
+          values = literal_paths_from_expression(part, literal_values, unread_parts)
           return unless values && values.size == 1
           pieces << values[0]
         end
-        return [pieces.join]
+        joined = pieces.join
+        unread.try &.add(joined) if unread_parts.try(&.present?)
+        return [joined]
       end
 
-      literal_values[expr]?
+      values = literal_values[expr]?
+      unread.concat(values) if unread && values && literal_values.unread.includes?(expr)
+      values
     end
 
     private def split_top_level(text : String, delimiter : Char) : Array(String)
       Noir::TopLevelSplit.split(text, delimiter, Noir::TopLevelSplit::Rules::JS)
     end
 
-    private def process_http_methods(class_content : String, base_paths : Array(String), controller_versions : Array(String), uri_versioning : Bool, file_path : String, result : Array(Endpoint), include_callee : Bool, controller_start_line : Int32, literal_values : Hash(String, Array(String)), class_name : String)
+    # `owner` (class name, file, line) is the controller an inherited
+    # `klass` serves under; its routes are reported there.
+    private def process_http_methods(content : String, klass : Noir::TsDecoratorExtractor::ClassDecl, base_paths : Array(Tuple(String, Bool)), controller_versions : Array(String), uri_versioning : Bool, versioning : VersioningConfig?, file_path : String, result : Array(Endpoint), include_callee : Bool, literal_values : LiteralValues, controller_decorator : String, controller_known_versions : Set(String)?, owner : Tuple(String, String, Int32)? = nil)
       method_map = route_decorator_methods
+      custom_decorator_cache = {} of String => CustomDecoratorDefinition?
 
-      # Materialised once per class: the back-walk and line count below index
-      # it per route decorator, which `class_content[i]` would make O(n) each
-      # on non-ASCII source.
-      chars = class_content.chars
-      previous_body_end = 0
-      previous_signature_start = -1
-      decorator_block_start = 0
-      line_pos = 0
-      line_count = 0
-      # `MatchData#begin` re-counts chars from the start of the class on
-      # non-ASCII source; matches arrive in order, so count from the last.
-      cursor_byte = 0
-      cursor_char = 0
-      class_content.scan(route_decorator_re) do |match|
-        cursor_char += class_content.byte_slice(cursor_byte, match.byte_begin(0) - cursor_byte).size
-        cursor_byte = match.byte_begin(0)
-        decorator_start = cursor_char
+      klass.methods.each do |method|
+        routes = method.decorators.select { |decorator| decorator.called && method_map.has_key?(decorator.name) }
+        next if routes.empty?
 
-        method_name = match[1]
-        methods = method_map[method_name]? || [] of String
-        next if methods.empty?
-
-        open_paren = decorator_start + match[0].size - 1
-
-        close_paren = Noir::JSLiteralScanner.find_matching_paren(chars, open_paren)
-        next unless close_paren
-
-        route_paths = literal_paths_from_expression(first_decorator_arg(chars[(open_paren + 1)...close_paren].join), literal_values)
-        next unless route_paths
-        signature = method_signature_after_decorators(class_content, close_paren + 1, chars: chars)
-        next unless signature
-
-        # Route decorators stacked on one method share its decorator block.
-        # Walking back again from a later one would start with no floor (the
-        # body end just recorded lies past it), leaking an earlier one-line
-        # member's `@Version`, and rescans the stack per decorator.
-        if signature[:start_pos] != previous_signature_start
-          floor = previous_body_end < decorator_start ? previous_body_end : 0
-          decorator_block_start = method_decorator_block_start(chars, decorator_start, floor)
-          previous_signature_start = signature[:start_pos]
-        end
-        signature[:close_brace].try { |close_brace| previous_body_end = close_brace + 1 }
-        decorator_block = chars[decorator_block_start...signature[:start_pos]].join
+        decorator_block = method.decorators.join("\n", &.text)
         # A member's `@Version` overrides, rather than stacks on, the
         # controller's.
-        versions = parse_method_versions(decorator_block)
+        versions = method_versions(method.decorators)
         versions = controller_versions if versions.empty?
-        effective_base_paths = uri_versioning && !versions.empty? ? expand_versions(base_paths, versions, literal_values) : base_paths
-
-        # Resolve the decorator's line number inside the original
-        # file: count newlines from the previous decorator (they arrive in
-        # order) up to the `class_content` offset where this one matched.
-        while line_pos < decorator_start
-          line_count += 1 if chars.unsafe_fetch(line_pos) == '\n'
-          line_pos += 1
+        # Under URI versioning a route with no version of its own serves
+        # `defaultVersion` (`/v1/auth/login` for `@Controller('auth')`).
+        effective_versions = versions.empty? && uri_versioning && versioning ? versioning.defaults : versions
+        version_prefix = versioning.try(&.prefix) || "v"
+        known = controller_known_versions
+        if explicit = method.decorators.find { |dec| dec.called && dec.name == "Version" }.try(&.args.first?)
+          known = established_versions(explicit, literal_values)
         end
-        decorator_line = controller_start_line + line_count
-        callees = include_callee ? method_callees(class_content, signature, file_path, controller_start_line, chars, line_pos, line_count) : nil
-        handler = Handler.new("#{class_name}.#{signature[:name]}", file_path, method_declaration_line(chars, signature[:start_pos], line_pos, decorator_line))
+        # An omitted declaration can use the bootstrap's exact defaults.
+        # A declaration we failed to read instead makes that fallback uncertain.
+        missing_declaration = versions.empty? && !known.nil?
+        known ||= versioning.try(&.known_defaults) if versions.empty?
+        dynamic_prefix = versioning && (versioning.options_unread || versioning.type_unread || versioning.prefix_unread)
+        effective_base_paths = if uri_versioning && !effective_versions.empty?
+                                 expand_versions(base_paths, effective_versions, literal_values, version_prefix, known, !!dynamic_prefix)
+                               else
+                                 base_paths
+                               end
+        unread = uri_versioning && (missing_declaration || (effective_versions.empty? && (!known.nil? || !!versioning.try(&.options_unread))))
 
-        effective_base_paths.each do |base_path|
-          route_paths.each do |route_path|
-            full_path = combine_paths(base_path, route_path)
-            methods.each do |method|
-              endpoint = Endpoint.new(full_path, method)
-              endpoint.details = Details.new(PathInfo.new(file_path, decorator_line))
-              endpoint.handler = handler
-              endpoint.route_conditions = [Param.new(VERSION_CONDITION, versions.join(","), "header")] unless uri_versioning || versions.empty?
+        body = method_body(content, method)
+        # Once per method: every version × path × verb endpoint shares them.
+        callees = nil
+        dto_fields = dto_params(method.params, file_path)
+        # `export default class { ... }` has no name to qualify the method with.
+        handler_name = klass.name.empty? ? method.name : "#{klass.name}.#{method.name}"
+        handler = owner ? Handler.new("#{owner[0]}.#{method.name}", owner[1], owner[2]) : Handler.new(handler_name, file_path, method.row + 1)
+        report_path = owner.try(&.[1]) || file_path
 
-              extract_path_parameters(full_path, endpoint)
-              extract_decorator_parameters(signature[:params], endpoint)
-              extract_interceptor_parameters(decorator_block, endpoint)
-              extract_request_object_params(class_content, signature, endpoint)
-              callees.try &.each do |name, callee_path, line|
-                endpoint.push_callee(Callee.new(name, path: callee_path, line: line))
+        routes.each do |route|
+          partial_routes = Set(String).new
+          route_paths = literal_paths_from_expression(route.args.first? || "", literal_values, partial_routes) || next
+          record_version_segments(report_path, effective_versions, literal_values, version_prefix) if uri_versioning
+          if include_callee && body && callees.nil?
+            callees = Noir::JSCalleeExtractor.callees_for_function_body(body, file_path, method.body_row + 1)
+          end
+          decorator_line = owner.try(&.[2]) || route.row + 1
+          methods = method_map[route.name]
+
+          effective_base_paths.each do |base_path, template_unread|
+            route_paths.each do |route_path|
+              full_path = combine_paths(base_path, route_path)
+              methods.each do |verb|
+                endpoint = Endpoint.new(full_path, verb)
+                endpoint.mark_resolution("prefix") if unread || template_unread || partial_routes.includes?(route_path)
+                endpoint.details = Details.new(PathInfo.new(report_path, decorator_line))
+                endpoint.handler = handler
+                endpoint.route_conditions = [Param.new(VERSION_CONDITION, versions.join(","), "header")] unless uri_versioning || versions.empty?
+
+                Noir::URLPath.add_params(endpoint, full_path, route_placeholder_pattern)
+                uploaded_fields = extract_interceptor_parameters(decorator_block, endpoint, literal_values, content, file_path)
+                extract_decorator_parameters(method.params, endpoint, dto_fields, uploaded_fields)
+                extract_api_parameters(method.decorators, content, file_path, endpoint, literal_values, custom_decorator_cache)
+                route_decorated(endpoint, method, route, controller_decorator)
+                extract_request_object_params(body, method.params, endpoint)
+                callees.try &.each do |name, callee_path, line|
+                  endpoint.push_callee(Callee.new(name, path: callee_path, line: line))
+                end
+
+                result << endpoint
               end
-
-              result << endpoint
             end
           end
         end
       end
     end
 
-    # Line of the method declaration itself (its first modifier or its name),
-    # not of the decorator above it: `signature_start` sits right after the
-    # last decorator, so skip the whitespace and count the newlines from
-    # `from`, a point at or before it that lies on `from_line`.
-    private def method_declaration_line(chars : Array(Char), signature_start : Int32, from : Int32, from_line : Int32) : Int32
-      pos = signature_start
-      while pos < chars.size && chars.unsafe_fetch(pos).whitespace?
-        pos += 1
+    private def record_version_segments(file_path : String, versions : Array(String), literal_values : LiteralValues, version_prefix : String)
+      segments = versions.compact_map do |version|
+        "#{version_prefix}#{literal_values[version]?.try(&.first?) || version}" unless version == "VERSION_NEUTRAL"
       end
-      line = from_line
-      (from...pos).each { |idx| line += 1 if chars.unsafe_fetch(idx) == '\n' }
-      line
+      return if segments.empty?
+      @nest_version_mutex.synchronize do
+        set = @nest_version_segments[file_path] ||= Set(String).new
+        segments.each { |segment| set << segment }
+      end
     end
 
-    # Start of the decorator block above a route decorator: walk back line
-    # by line until a blank line, a `}` / `;` line, or `floor` — the end of
-    # the previous route method's body. Without the floor, compact one-line
-    # members (`@Version('2') @Get('a') a() { return 1 }`) never present a
-    # bare `}` line, so the walk ran into earlier methods and leaked their
-    # `@Version`. `chars` is the class content materialised once per class:
-    # `content[i]` / `content.chars` per step made this cubic on non-ASCII.
-    private def method_decorator_block_start(chars : Array(Char), route_decorator_start : Int32, floor : Int32) : Int32
-      idx = line_start_for_index(chars, route_decorator_start)
-      block_start = idx
-
-      while idx > floor
-        previous_end = idx - 1
-        while previous_end >= 0 && chars[previous_end] == '\n'
-          previous_end -= 1
-        end
-        break if previous_end < 0
-
-        previous_start = line_start_for_index(chars, previous_end)
-        break if previous_start < floor
-        line = chars[previous_start..previous_end].join.strip
-        break if line.empty? || line == "}" || line.ends_with?(";")
-
-        block_start = previous_start
-        idx = previous_start
-      end
-
-      Math.max(block_start, floor)
-    end
-
-    private def line_start_for_index(chars : Array(Char), index : Int32) : Int32
-      pos = index
-      while pos > 0 && chars[pos - 1] != '\n'
-        pos -= 1
-      end
-      pos
-    end
-
-    private def parse_method_versions(text : String) : Array(String)
+    # `@Version('2')`, `@Version(['1', '2'])`, `@Version(V2)`.
+    private def method_versions(decorators : Array(Noir::TsDecoratorExtractor::Decorator)) : Array(String)
       versions = [] of String
-      text.scan(/@Version\s*\(([\s\S]*?)\)/m) do |match|
-        expr = match[1].strip
+      decorators.each do |decorator|
+        next unless decorator.called && decorator.name == "Version"
+        expr = decorator.args.first?.try(&.strip) || next
         if expr.starts_with?("[") && expr.ends_with?("]")
           expr.scan(/['"]([^'"]+)['"]|([A-Za-z_][\w.]*|\d+)/) do |m|
             version = m[1]? || m[2]
@@ -1050,112 +1656,397 @@ module Analyzer::Javascript
       versions
     end
 
-    private def extract_method_body(content : String, start_pos : Int32) : Tuple(String, Int32)?
-      signature = method_signature_after_decorators(content, start_pos)
-      return unless signature
-      body_from_signature(content, signature)
+    # The text inside a method's braces.
+    private def method_body(content : String, method : Noir::TsDecoratorExtractor::Method) : String?
+      start = method.body_start || return
+      stop = method.body_end || return
+      content.byte_slice(start, stop - start) if stop >= start
     end
 
-    # The handler's 1-hop callees, once per signature: every version × path ×
-    # verb endpoint it produces shares them. `newlines` is the count of
-    # newlines in `chars` before `from`, a point at or before the body (the
-    # caller's running decorator line count), so only the signature is
-    # counted here rather than the class up to every route.
-    private def method_callees(content : String, signature, file_path : String, controller_start_line : Int32,
-                               chars : Array(Char), from : Int32, newlines : Int32) : Array(Noir::JSCalleeExtractor::Entry)
-      body_info = body_from_signature(content, signature)
-      return [] of Noir::JSCalleeExtractor::Entry unless body_info
+    STRING_ARG = /\A(['"`])([^'"`]+)\1\z/
 
-      body, open_brace_idx = body_info
-      (from...open_brace_idx).each { |idx| newlines += 1 if chars.unsafe_fetch(idx) == '\n' }
-      open_brace_line = controller_start_line + newlines
-      language = file_path.ends_with?(".ts") || file_path.ends_with?(".tsx") ? :typescript : :javascript
-      Noir::JSCalleeExtractor.callees_for_function_body(body, file_path, open_brace_line, language: language)
+    # The value of a decorator argument that is one plain string literal.
+    private def string_arg(arg : String?) : String?
+      arg.try(&.strip.match(STRING_ARG)).try(&.[2])
     end
 
-    private def extract_method_parameters(content : String, start_pos : Int32, endpoint : Endpoint)
-      signature = method_signature_after_decorators(content, start_pos)
-      extract_decorator_parameters(signature[:params], endpoint) if signature
+    # Whether an argument decorator counts: NestJS's are factories, so only
+    # a called one (`@Body()`, never a bare `@Body`).
+    private def param_decorator?(decorator : Noir::TsDecoratorExtractor::Decorator) : Bool
+      decorator.called
     end
 
-    private def extract_decorator_parameters(method_params : String, endpoint : Endpoint)
-      # Extract @Query parameters
-      method_params.scan(/@Query\s*\(\s*['"`]([^'"`]+)['"`][\s\S]*?\)/) do |param_match|
-        param_name = param_match[1]
-        endpoint.push_param(Param.new(param_name, "", "query"))
-      end
-      if method_params =~ /@Query\s*\(\s*+(?:\)|[^'"`][\s\S]*?\))/
-        endpoint.push_param(Param.new("query", "", "query"))
-      end
-
-      # Extract @Param parameters (path parameters)
-      method_params.scan(/@Param\s*\(\s*['"`]([^'"`]+)['"`][\s\S]*?\)/) do |param_match|
-        param_name = param_match[1]
-        endpoint.push_param(Param.new(param_name, "", "path"))
-      end
-
-      # Extract @Body('field') and @Body() / @Body(pipe)
-      method_params.scan(/@Body\s*\(\s*['"`]([^'"`]+)['"`][\s\S]*?\)/) do |body_match|
-        endpoint.push_param(Param.new(body_match[1], "", "body"))
-      end
-
-      if method_params =~ /@Body\s*\(\s*+(?:\)|[^'"`][\s\S]*?\))/
-        endpoint.push_param(Param.new("body", "", "body"))
-      end
-
-      # Extract @Headers parameters
-      method_params.scan(/@Headers\s*\(\s*['"`]([^'"`]+)['"`][\s\S]*?\)/) do |param_match|
-        param_name = param_match[1]
-        endpoint.push_param(Param.new(param_name, "", "header"))
-      end
-      if method_params =~ /@Headers\s*\(\s*+(?:\)|[^'"`][\s\S]*?\))/
-        endpoint.push_param(Param.new("headers", "", "header"))
-      end
-
+    # NestJS's argument decorators in the order their params are added: the
+    # decorator, the param type, and the param one without a string argument
+    # stands for (nil: none). `@Query('q')` is the query param `q`;
+    # `@Query()` / `@Query(pipe)` the whole query.
+    NEST_PARAM_DECORATORS = [
+      {"Query", "query", "query"},
+      {"Param", "path", nil},
+      {"Body", "body", "body"},
+      {"Headers", "header", "headers"},
       # `@HostParam('account')` — subdomain capture when the controller
       # uses `@Controller({ host: ':account.example.com' })`.
-      method_params.scan(/@HostParam\s*\(\s*['"`]([^'"`]+)['"`][\s\S]*?\)/) do |param_match|
-        endpoint.push_param(Param.new(param_match[1], "", "path"))
-      end
+      {"HostParam", "path", nil},
+      # `@UploadedFile('field')` / `@UploadedFiles()` — multer integration.
+      {"UploadedFile", "body", "file"},
+      {"UploadedFiles", "body", "files"},
+    ] of Tuple(String, String, String?)
 
-      # `@UploadedFile('field')` / `@UploadedFiles('field')` — multer
-      # integration. Unnamed forms get a generic 'file' / 'files' body
-      # param so consumers still see the upload surface.
-      method_params.scan(/@UploadedFile\s*\(\s*['"`]([^'"`]+)['"`][\s\S]*?\)/) do |param_match|
-        endpoint.push_param(Param.new(param_match[1], "", "body"))
-      end
-      if method_params =~ /@UploadedFile\s*\(\s*\)/
-        endpoint.push_param(Param.new("file", "", "body"))
-      end
+    # Each argument can have its own fallback even when two arguments read
+    # the same part of the request. Key by decorator too, since decorators
+    # can be stacked on one argument.
+    alias DtoFields = Hash(Tuple(Int32, String), Array(Param))
 
-      method_params.scan(/@UploadedFiles\s*\(\s*['"`]([^'"`]+)['"`][\s\S]*?\)/) do |param_match|
-        endpoint.push_param(Param.new(param_match[1], "", "body"))
-      end
-      if method_params =~ /@UploadedFiles\s*\(\s*\)/
-        endpoint.push_param(Param.new("files", "", "body"))
-      end
-    end
-
-    private def extract_interceptor_parameters(decorator_block : String, endpoint : Endpoint)
-      decorator_block.scan(/(?:FileInterceptor|FilesInterceptor)\s*\(\s*['"`]([^'"`]+)['"`]/) do |match|
-        endpoint.push_param(Param.new(match[1], "", "body"))
-      end
-
-      decorator_block.scan(/FileFieldsInterceptor\s*\(\s*\[([\s\S]*?)\]/m) do |match|
-        match[1].scan(/\bname\s*:\s*['"`]([^'"`]+)['"`]/) do |field|
-          endpoint.push_param(Param.new(field[1], "", "body"))
+    private def extract_decorator_parameters(params : Array(Noir::TsDecoratorExtractor::Parameter), endpoint : Endpoint,
+                                             dto_fields : DtoFields, uploaded_fields : Set(String))
+      NEST_PARAM_DECORATORS.each do |decorator_name, param_type, whole_name|
+        params.each_with_index do |param, index|
+          param.decorators.each do |decorator|
+            next unless decorator.called && decorator.name == decorator_name
+            if name = string_arg(decorator.args.first?)
+              endpoint.push_param(Param.new(name, "", param_type))
+            elsif {"UploadedFile", "UploadedFiles"}.includes?(decorator_name) && !uploaded_fields.empty?
+              next
+            elsif fields = dto_fields[{index, decorator_name}]?
+              fields.each do |field|
+                typed = field
+                typed.param_type = param_type
+                endpoint.push_param(typed)
+              end
+            elsif whole_name
+              type = param.type_text
+              # Preserve the whole-query placeholder for unstructured query
+              # bags. An unresolved DTO gives us no concrete query keys.
+              next if decorator_name == "Query" && decorator.args.empty? && type && !type.matches?(/\A(?:any|unknown|object|Object|Record\s*<[\s\S]*>)\z/)
+              fallback = Param.new(whole_name, "", param_type)
+              if type && decorator_name == "Body" && decorator.args.empty?
+                fallback.add_tag(Tag.new("unresolved", "Could not determine body fields from #{type}", "analyzer"))
+              end
+              endpoint.push_param(fallback)
+            end
+          end
         end
       end
     end
 
-    private def extract_request_object_params(content : String, signature, endpoint : Endpoint)
-      body_info = body_from_signature(content, signature)
-      return unless body_info
+    private def extract_api_parameters(decorators : Array(Noir::TsDecoratorExtractor::Decorator), content : String,
+                                       file_path : String, endpoint : Endpoint, literal_values : LiteralValues,
+                                       custom_decorator_cache : Hash(String, CustomDecoratorDefinition?))
+      decorators.each do |decorator|
+        case decorator.name
+        when "ApiQuery", "ApiHeader"
+          add_api_parameter(decorator.name, decorator.args.first?, endpoint, literal_values)
+        else
+          definition = if custom_decorator_cache.has_key?(decorator.name)
+                         custom_decorator_cache[decorator.name]?
+                       else
+                         custom_decorator_cache[decorator.name] = custom_decorator_definition(decorator, content, file_path)
+                       end || next
+          api_calls = definition.body
+          api_calls.scan(/\bApi(Query|Header)\s*\(/) do |match|
+            open_paren = match.end(0) - 1
+            close_paren = Noir::JSRouteExtractor.find_matching_paren(api_calls, open_paren) || next
+            args = split_top_level(api_calls[(open_paren + 1)...close_paren], ',')
+            next if args.empty?
+            call_offset = match.begin(0)
+            next unless custom_decorator_api_call_applied?(api_calls, call_offset, close_paren)
+            next unless custom_decorator_guards_allow?(api_calls, call_offset, definition.parameter, decorator.args.first?)
+            add_api_parameter("Api#{match[1]}", args.first?, endpoint, literal_values)
+          end
+        end
+      end
+    end
 
-      body, _ = body_info
+    private record CustomDecoratorDefinition, parameter : String, body : String
+
+    private def custom_decorator_definition(decorator : Noir::TsDecoratorExtractor::Decorator, content : String,
+                                            file_path : String) : CustomDecoratorDefinition?
+      name = decorator.name
+      source = content
+      symbol = name
+      if imported = Noir::JSHandlerResolver.imports_of(content, file_path)[name]?
+        target = Noir::JSHandlerResolver.resolve_specifier(file_path, imported[0]) || return
+        source = read_file_content(target)
+        symbol = imported[1] || "default"
+      end
+      definition = Noir::JSRouteExtractor.strip_js_comments(source)
+      escaped = Regex.escape(symbol)
+      declaration = if symbol == "default"
+                      definition.match(/\bexport\s+default\s+(?:(?:async\s+)?function(?:\s+[\w$]+)?\s*\(|(?:async\s*)?\()/) || return
+                    else
+                      definition.match(/\b(?:const|let|var)\s+#{escaped}\b/) ||
+                        definition.match(/\bfunction\s+#{escaped}\s*\(/) || return
+                    end
+      open_paren = definition.index('(', declaration.begin(0)) || return
+      close_paren = Noir::JSRouteExtractor.find_matching_paren(definition, open_paren) || return
+      params = definition[(open_paren + 1)...close_paren]
+      parameter = params.match(/\A\s*([A-Za-z_$][\w$]*)/).try(&.[1]) || ""
+      function_expression = declaration[0].includes?("function") ||
+                            definition[declaration.end(0)...open_paren].includes?("function")
+      arrow = definition.index("=>", close_paren + 1) unless function_expression
+      body = if arrow
+               rest = definition[(arrow + 2)..].lstrip
+               body_start = definition.size - rest.size
+               if rest.starts_with?('{')
+                 body_open = body_start
+                 body_close = Noir::JSRouteExtractor.find_matching_brace(definition, body_open) || return
+                 definition[(body_open + 1)...body_close]
+               else
+                 expression = Noir::TopLevelSplit.split(rest, ';', Noir::TopLevelSplit::Rules::JS).first? || return
+                 Noir::TopLevelSplit.split(expression, '\n', Noir::TopLevelSplit::Rules::JS).first? || return
+               end
+             else
+               body_open = definition.index('{', close_paren + 1) || return
+               body_close = Noir::JSRouteExtractor.find_matching_brace(definition, body_open) || return
+               definition[(body_open + 1)...body_close]
+             end
+      CustomDecoratorDefinition.new(parameter, body)
+    rescue
+      nil
+    end
+
+    private def custom_decorator_api_call_applied?(body : String, call_offset : Int32, call_end : Int32) : Bool
+      body.scan(/\bapplyDecorators\s*\(/) do |match|
+        open_paren = match.end(0) - 1
+        close_paren = Noir::JSRouteExtractor.find_matching_paren(body, open_paren) || next
+        return true if call_offset > open_paren && call_end < close_paren
+      end
+
+      # A helper may build multiple decorator arrays. Only a push into an
+      # array spread into applyDecorators contributes metadata to this route.
+      body.scan(/\b([A-Za-z_$][\w$]*)\.push\s*\(/) do |match|
+        open_paren = match.end(0) - 1
+        close_paren = Noir::JSRouteExtractor.find_matching_paren(body, open_paren) || next
+        next unless call_offset > open_paren && call_end < close_paren
+        receiver = Regex.escape(match[1])
+        body.scan(/\bapplyDecorators\s*\(/) do |apply|
+          apply_open = apply.end(0) - 1
+          apply_close = Noir::JSRouteExtractor.find_matching_paren(body, apply_open) || next
+          args = split_top_level(body[(apply_open + 1)...apply_close], ',')
+          return true if args.any? { |arg| arg.strip.matches?(/\A\.\.\.\s*#{receiver}\s*\z/) }
+        end
+      end
+
+      start = statement_start(body, call_offset)
+      body[(start + 1)...call_offset].strip.ends_with?("return")
+    end
+
+    private def custom_decorator_guards_allow?(body : String, call_offset : Int32, parameter : String, options : String?) : Bool
+      prefix = body[(statement_start(body, call_offset) + 1)...call_offset].gsub(/\?\./, "")
+      return false if prefix.includes?("&&") || prefix.includes?("||") || prefix.includes?("??") || prefix.includes?('?')
+
+      body.scan(/\bif\s*\(/) do |match|
+        open_paren = match.end(0) - 1
+        close_paren = Noir::JSRouteExtractor.find_matching_paren(body, open_paren) || next
+        cursor = close_paren + 1
+        while cursor < body.size && body.byte_at(cursor).unsafe_chr.whitespace?
+          cursor += 1
+        end
+        unless cursor < body.size && body.byte_at(cursor).unsafe_chr == '{'
+          return false if call_offset >= cursor && statement_before(body, cursor, call_offset)
+          next
+        end
+        close_brace = Noir::JSRouteExtractor.find_matching_brace(body, cursor) || next
+        next unless call_offset > cursor && call_offset < close_brace
+        condition = body[(open_paren + 1)...close_paren].gsub(/\s+as\s+[\w.$<>|]+/, "").strip
+        return false unless options && decorator_option_matches?(condition, parameter, options, true)
+      end
+
+      body.scan(/\belse\s*\{/) do |match|
+        open_brace = match.end(0) - 1
+        close_brace = Noir::JSRouteExtractor.find_matching_brace(body, open_brace) || next
+        next unless call_offset > open_brace && call_offset < close_brace
+        condition = preceding_if_condition(body, match.begin(0)) || return false
+        return false unless options && decorator_option_matches?(condition, parameter, options, false)
+      end
+
+      body.scan(/\belse\b(?!\s*if)\s*/) do |match|
+        cursor = match.end(0)
+        while cursor < body.size && body.byte_at(cursor).unsafe_chr.whitespace?
+          cursor += 1
+        end
+        next if cursor < body.size && body.byte_at(cursor).unsafe_chr == '{'
+        return false if call_offset >= cursor && statement_before(body, cursor, call_offset)
+      end
+
+      # An else-if adds another condition whose truth cannot be established
+      # from the outer decorator option alone.
+      body.scan(/\belse\s+if\s*\(/) do |match|
+        open_paren = match.end(0) - 1
+        close_paren = Noir::JSRouteExtractor.find_matching_paren(body, open_paren) || next
+        cursor = close_paren + 1
+        while cursor < body.size && body.byte_at(cursor).unsafe_chr.whitespace?
+          cursor += 1
+        end
+        next unless cursor < body.size && body.byte_at(cursor).unsafe_chr == '{'
+        close_brace = Noir::JSRouteExtractor.find_matching_brace(body, cursor) || next
+        return false if call_offset > cursor && call_offset < close_brace
+      end
+      true
+    end
+
+    private def preceding_if_condition(body : String, else_start : Int32) : String?
+      found = nil.as(String?)
+      body.scan(/\bif\s*\(/) do |match|
+        open_paren = match.end(0) - 1
+        close_paren = Noir::JSRouteExtractor.find_matching_paren(body, open_paren) || next
+        cursor = close_paren + 1
+        while cursor < body.size && body.byte_at(cursor).unsafe_chr.whitespace?
+          cursor += 1
+        end
+        next unless cursor < body.size && body.byte_at(cursor).unsafe_chr == '{'
+        close_brace = Noir::JSRouteExtractor.find_matching_brace(body, cursor) || next
+        cursor = close_brace + 1
+        while cursor < body.size && body.byte_at(cursor).unsafe_chr.whitespace?
+          cursor += 1
+        end
+        found = body[(open_paren + 1)...close_paren].gsub(/\s+as\s+[\w.$<>|]+/, "").strip if cursor == else_start
+      end
+      found
+    end
+
+    private def statement_start(body : String, offset : Int32) : Int32
+      start = -1
+      [';', '{', '}', '\n'].each do |delimiter|
+        if index = body.rindex(delimiter, offset)
+          start = index if index > start
+        end
+      end
+      start
+    end
+
+    private def statement_before(body : String, start : Int32, offset : Int32) : Bool
+      semicolon = body.index(';', start)
+      newline = body.index('\n', start)
+      ending = [semicolon, newline].compact.min? || body.size
+      offset < ending
+    end
+
+    private def decorator_option_matches?(condition : String, parameter : String, options : String, branch_true : Bool) : Bool
+      return false if condition.includes?('!') || condition.includes?("&&") || condition.includes?("||")
+      escaped = Regex.escape(parameter)
+      match = condition.match(/\A\(*\s*#{escaped}\s*\)?\s*\??\.\s*([A-Za-z_$][\w$]*)\s*(?:===?\s*(true|false))?\s*\)*\z/) || return false
+      property = match[1]
+      condition_value = match[2]? != "false"
+      expected_option = branch_true ? condition_value : !condition_value
+      option = Regex.new("(?:\\A|[,{])\\s*#{Regex.escape(property)}\\s*:\\s*(true|false)\\s*(?:[,}]|\\z)").match(options) || return false
+      option[1] == expected_option.to_s
+    end
+
+    private def add_api_parameter(decorator_name : String, options : String?, endpoint : Endpoint, literal_values : LiteralValues)
+      return unless options
+      object = options.strip
+      return unless object.starts_with?('{') && object.ends_with?('}')
+      name_expr = split_top_level(object[1...-1], ',').compact_map do |property|
+        key, delimiter, value = property.partition(':')
+        value.strip if !delimiter.empty? && key.strip == "name"
+      end.first? || return
+      param_type = decorator_name == "ApiQuery" ? "query" : "header"
+      literal_paths_from_expression(name_expr, literal_values).try do |names|
+        names.each do |name|
+          unless endpoint.params.any? { |param| param.name == name && param.param_type == param_type }
+            endpoint.push_param(Param.new(name, "", param_type))
+          end
+        end
+      end
+    end
+
+    protected def reads_dto? : Bool
+      true
+    end
+
+    private def dto_params(params : Array(Noir::TsDecoratorExtractor::Parameter), file_path : String) : DtoFields
+      result = DtoFields.new
+      resolver = @nest_dtos || return result
+      params.each_with_index do |param, index|
+        type = param.type_text || next
+        param.decorators.each do |decorator|
+          next unless {"Body", "Query", "Param", "Headers", "UploadedFiles"}.includes?(decorator.name) && param_decorator?(decorator)
+          # Nest also accepts pipes on whole-object decorators. Only a
+          # string key selects an individual field.
+          next if string_arg(decorator.args.first?)
+          if fields = resolver.fields(type, file_path)
+            metadata = resolver.field_metadata(type, file_path)
+            result[{index, decorator.name}] = fields.map do |name|
+              field = Param.new(name, "", "body")
+              if entry = metadata[name]?
+                field.schema, field.required = entry
+              end
+              field
+            end
+          end
+        end
+      end
+      result
+    end
+
+    NAMED_IMPORT   = /\bimport\s+(?:type\s+)?\{([^}]*)\}\s*from\s*['"]([^'"]+)['"]/
+    STAR_REEXPORT  = /\bexport\s+\*\s+from\s*['"](\.[^'"]+)['"]/
+    NAMED_REEXPORT = /\bexport\s+(?:type\s+)?\{([^}]*)\}\s*from\s*['"](\.[^'"]+)['"]/
+
+    # The exported name behind local `name` in an `{ A, B as name }` list.
+    private def imported_name(list : String, name : String) : String?
+      list.split(',').each do |spec|
+        declared, _, local = spec.strip.lchop("type ").partition(/\s+as\s+/)
+        return declared.strip if (local.presence || declared).strip == name
+      end
+      nil
+    end
+
+    # Per-endpoint hook for a decorator-controller framework that reads
+    # more off the method's decorators, the route decorator this endpoint
+    # came from, and the class decorator that opened its controller.
+    # `Endpoint` is a struct: only its arrays (params, tags) are shared.
+    protected def route_decorated(endpoint : Endpoint, method : Noir::TsDecoratorExtractor::Method,
+                                  route : Noir::TsDecoratorExtractor::Decorator, controller_decorator : String) : Nil
+    end
+
+    private def extract_interceptor_parameters(decorator_block : String, endpoint : Endpoint, literal_values : LiteralValues,
+                                               content : String, file_path : String) : Set(String)
+      fields = Set(String).new
+      decorator_block.scan(/\b(?:FileInterceptor|FilesInterceptor)\s*\(/) do |match|
+        open_paren = match.end(0) - 1
+        close_paren = Noir::JSRouteExtractor.find_matching_paren(decorator_block, open_paren) || next
+        expression = split_top_level(decorator_block[(open_paren + 1)...close_paren], ',').first? || next
+        interceptor_literal_paths(expression, literal_values, content, file_path).try do |names|
+          names.each { |name| fields << name }
+        end
+      end
+
+      decorator_block.scan(/FileFieldsInterceptor\s*\(\s*\[([\s\S]*?)\]/m) do |match|
+        match[1].scan(/\bname\s*:\s*(['"`])([^'"`]+)\1/) do |field|
+          fields << field[2]
+        end
+      end
+
+      fields.each do |name|
+        unless endpoint.params.any? { |param| param.name == name && param.param_type == "body" }
+          endpoint.push_param(Param.new(name, "", "body"))
+        end
+      end
+      fields
+    end
+
+    private def interceptor_literal_paths(expression : String, literal_values : LiteralValues, content : String,
+                                          file_path : String) : Array(String)?
+      partial = Set(String).new
+      names = literal_paths_from_expression(expression, literal_values, partial)
+      return names if names && partial.empty?
+
+      local = expression.strip.match(/\A([A-Za-z_$][\w$]*)\z/).try(&.[1]) || return
+      imported_literal_values(content, file_path)[local]?
+    end
+
+    REQUEST_DECORATORS = {"Req", "Request"}
+
+    private def extract_request_object_params(body : String?, params : Array(Noir::TsDecoratorExtractor::Parameter), endpoint : Endpoint)
+      return unless body
       request_names = [] of String
-      signature[:params].scan(/@(Req|Request)\s*\(\s*\)\s*([A-Za-z_$][\w$]*)/) do |match|
-        request_names << match[2] unless request_names.includes?(match[2])
+      params.each do |param|
+        name = param.name || next
+        next unless param.decorators.any? { |d| d.called && d.args.empty? && REQUEST_DECORATORS.includes?(d.name) }
+        request_names << name unless request_names.includes?(name)
       end
       request_names << "req" if request_names.empty?
 
@@ -1186,15 +2077,6 @@ module Analyzer::Javascript
                "#{base.chomp("/")}#{route.starts_with?("/") ? route : "/#{route}"}"
              end
       path.size > 1 && path.ends_with?('/') ? (path.rstrip('/').presence || "/") : path
-    end
-
-    private def extract_path_parameters(url : String, endpoint : Endpoint)
-      # Extract path parameters from URL patterns like :id
-      url.scan(/:(\w+)/) do |match|
-        param_name = match[1]
-        # push_param skips one already added by a @Param decorator
-        endpoint.push_param(Param.new(param_name, "", "path"))
-      end
     end
   end
 end

@@ -1,8 +1,10 @@
 require "../../engines/python_engine"
 require "../../../utils/top_level_split"
+require "./starlette_endpoint_support"
 
 module Analyzer::Python
   class Starlette < PythonEngine
+    include StarletteEndpointSupport
     analyzer_for "python_starlette"
 
     # Route('/path', handler, methods=[...]) — captures path, and the tail
@@ -23,14 +25,11 @@ module Analyzer::Python
     # mounted app's name. A call (`app=StaticFiles(...)`) or a keyword in
     # the second slot (`routes=[...]`) is not an app name.
     MOUNT_APP_RE = /Mount\s*\(\s*[rf]?['"]([^'"]*)['"](?:[^)]*\bapp\s*=\s*|\s*,\s*)([a-zA-Z_][a-zA-Z0-9_]*)\b(?!\s*[(.=])/m
+    # `Mount('/p', routes=[` up to the bracket opening its inline list.
+    MOUNT_INLINE_HEAD_RE = /\bMount\s*\([^()\[\]]*?\broutes\s*=\s*\[/
     # `X = Starlette(` / `X = Router(` whose `routes=[...]` list is inline.
     INLINE_APP_RE        = /^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(?:Starlette|Router)\s*\(/
     INLINE_ROUTES_SUFFIX = ".routes"
-    # Path param in a route pattern: {name} or {name:type}. Starlette uses
-    # the :type suffix as a converter hint (int, str, float, uuid, path);
-    # it is stripped before the param is exposed as a path param.
-    PATH_PARAM_REGEX       = /\{([a-zA-Z_][a-zA-Z0-9_]*)(?::[a-zA-Z_][a-zA-Z0-9_]*)?\}/
-    TYPED_PATH_PARAM_REGEX = /\{([a-zA-Z_][a-zA-Z0-9_]*):[a-zA-Z_][a-zA-Z0-9_]*\}/
 
     # Hoisted out of the analyze loops: an interpolated regex literal
     # recompiles (PCRE2 JIT) on every evaluation, and these interpolate
@@ -39,34 +38,19 @@ module Analyzer::Python
     ADD_ROUTE_RE        = /(#{DOT_NATION})\.add_(websocket_)?route\s*\((.*)\)/m
     CLASS_METHOD_DEF_RE = /^\s*(?:async\s+)?def\s+(get|post|put|patch|delete|head|options)\s*\(([^)]*)\)/
 
-    # Request-access matchers interpolate a discovered request-var name
-    # (`request`, `self.request`, ...) so they can't be class constants,
-    # but a handler set only uses a handful of distinct names — memoize
-    # the compiled set per name instead of rebuilding it on every line
-    # of every handler body.
-    private record AwaitBodyRegexes,
-      json_await : Regex,
-      form_await : Regex,
-      json_assign : Regex,
-      form_assign : Regex
+    # `Mount('/p', routes=users.routes)` / `routes=imported_list` and
+    # `Mount('/p', app=imported_app)`: the prefix and the reference.
+    CROSS_ROUTES_MOUNT_RE = /Mount\s*\(\s*[rf]?['"]([^'"]*)['"][^()\[\]]*?\broutes\s*=\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\b(?![\w.]|\s*[(\[])/m
+    CROSS_APP_MOUNT_RE    = /Mount\s*\(\s*[rf]?['"]([^'"]*)['"](?:[^()\[\]]*?\bapp\s*=\s*|\s*,\s*)([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\b(?![\w.]|\s*[(=])/m
 
-    @await_body_regex_cache = Hash(::String, AwaitBodyRegexes).new
-    @attr_regex_cache = Hash(Tuple(::String, ::String), Tuple(Regex, Regex)).new
-    @body_var_regex_cache = Hash(::String, Tuple(Regex, Regex)).new
-
-    private def await_body_regexes(request_name : ::String) : AwaitBodyRegexes
-      @await_body_regex_cache[request_name] ||= begin
-        rp = Regex.escape(request_name)
-        AwaitBodyRegexes.new(
-          json_await: /await\s+#{rp}\.json\s*\(/,
-          form_await: /await\s+#{rp}\.form\s*\(/,
-          json_assign: /([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*await\s+#{rp}\.json\s*\(/,
-          form_assign: /([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*await\s+#{rp}\.form\s*\(/,
-        )
-      end
-    end
+    # Prefixes another module mounts a file's route lists and apps under:
+    # {file => {list name => prefixes}} and {file => {app name => prefixes}}.
+    @cross_list_prefixes = Hash(::String, Hash(::String, Array(::String))).new
+    @cross_app_prefixes = Hash(::String, Hash(::String, Array(::String))).new
 
     def analyze
+      collect_cross_module_mounts
+
       parallel_python_sources do |path, current_base_path|
         source = read_file_content(path)
         next unless source.includes?("starlette")
@@ -87,17 +71,19 @@ module Analyzer::Python
       external_handler_cache = {} of ::String => Tuple(Array(Param), Array(Callee))
       class_handler_cache = {} of ::String => Hash(::String, Tuple(Array(Param), Array(Callee)))
       websocket_class_handler_cache = {} of ::String => Tuple(Array(Param), Array(Callee))
-      app_prefixes = build_app_prefixes(lines)
+      app_prefixes = build_app_prefixes(lines, @cross_app_prefixes[path]?)
       inline_route_lists = build_inline_route_list_ranges(lines)
-      mounted_route_list_prefixes = build_mounted_route_list_prefixes(lines, app_prefixes, inline_route_lists)
+      mounted_route_list_prefixes = build_mounted_route_list_prefixes(lines, app_prefixes, inline_route_lists, @cross_list_prefixes[path]?)
       mounted_route_list_ranges = build_mounted_route_list_ranges(lines, mounted_route_list_prefixes, inline_route_lists)
       # Stack of active Mount prefixes. Each entry stores the paren depth
       # at which the Mount was opened; when the running depth drops below
       # that value the mount has closed and its prefix must be popped.
       mount_stack = [] of Tuple(::String, Int32)
       paren_depth = 0
+      in_docstring = Helper.docstring_line_flags(lines)
 
       lines.each_with_index do |line, line_index|
+        next if in_docstring[line_index] || line.lstrip.starts_with?("#")
         # Route(...) and Mount(...) calls commonly span multiple
         # lines in real Starlette code. The line-level scan above
         # captures only the call header (`Route(`) on the first
@@ -110,15 +96,29 @@ module Analyzer::Python
                          else
                            line
                          end
+        # A Mount opening an inline `routes=[` list keeps only its head: the
+        # nested Routes and Mounts are read on their own lines, under the
+        # mount stack, so they must not be emitted here as well.
+        if effective_line != line && (head = effective_line.match(MOUNT_INLINE_HEAD_RE)) && head.begin(0) == effective_line.index("Mount")
+          effective_line = line.matches?(MOUNT_INLINE_HEAD_RE) ? line : head[0]
+        end
         # Lift `path=` keyword to the first positional slot so the
         # existing ROUTE_REGEX (which expects a string right after
         # `Route(`) matches `Route(path="/x", endpoint=h)`.
         effective_line = effective_line.gsub(/((?:WebSocketRoute|Route)\s*\()\s*path\s*=\s*([rf]?['"][^'"]*['"])/, "\\1\\2,")
 
-        if effective_line.includes?(".add_route(") || effective_line.includes?(".add_websocket_route(")
-          effective_line.scan(ADD_ROUTE_RE) do |programmatic_match|
+        if line.includes?(".add_route(") || line.includes?(".add_websocket_route(")
+          programmatic_line = join_until_python_call_closes(lines, line_index, line)
+          programmatic_line.scan(ADD_ROUTE_RE) do |programmatic_match|
             next if programmatic_match.size < 4
-            receiver = normalize_receiver(programmatic_match[1])
+            receiver = programmatic_match[1]
+            if programmatic_line == line
+              receiver = normalize_receiver(receiver)
+            else
+              # Restrict newly joined calls to known apps or routers.
+              receiver = receiver.rchop(".router")
+              next unless app_prefixes.has_key?(receiver)
+            end
             websocket_route = !(programmatic_match[2]?).to_s.empty?
             args = split_python_arguments(programmatic_match[3])
             route_path = extract_python_keyword_string(args, "path") || args[0]?.try { |arg| Helper.extract_python_string(arg) }
@@ -333,12 +333,6 @@ module Analyzer::Python
       end
     end
 
-    private def normalize_route_url(prefix : ::String, route_path : ::String) : ::String
-      full_url = "#{prefix}#{route_path}"
-      full_url = "/#{full_url}".gsub(/\/+/, "/")
-      full_url.gsub(TYPED_PATH_PARAM_REGEX) { |_| "{#{$~[1]}}" }
-    end
-
     private def parse_staticfiles_mount_path(line : ::String) : ::String?
       return unless line.includes?("Mount") && line.includes?("StaticFiles")
 
@@ -349,19 +343,14 @@ module Analyzer::Python
       nil
     end
 
-    private def static_route_path(path : ::String) : ::String
-      normalized = path.gsub(/\/+/, "/")
-      normalized = "/#{normalized}" unless normalized.starts_with?("/")
-      normalized = normalized[0...-1] if normalized.ends_with?("/") && normalized != "/"
-      normalized == "/" ? "/*" : "#{normalized}/*"
-    end
-
     private def build_mounted_route_list_prefixes(lines : Array(::String),
                                                   app_prefixes : Hash(::String, Array(::String)),
-                                                  inline_route_lists : Hash(::String, Tuple(Int32, Int32))) : Hash(::String, Array(::String))
+                                                  inline_route_lists : Hash(::String, Tuple(Int32, Int32)),
+                                                  seeds : Hash(::String, Array(::String))? = nil) : Hash(::String, Array(::String))
       prefixes = Hash(::String, Array(::String)).new do |hash, key|
         hash[key] = [] of ::String
       end
+      seeds.try &.each { |list, list_prefixes| prefixes[list] = list_prefixes.dup }
       app_route_lists = build_app_route_lists(lines)
       inline_route_lists.each_key { |list| app_route_lists[list.rchop(INLINE_ROUTES_SUFFIX)] << list }
       route_list_ranges = build_route_list_ranges(lines).merge(inline_route_lists)
@@ -421,6 +410,111 @@ module Analyzer::Python
       prefixes
     end
 
+    # Resolve every `Mount(...)` whose `routes=` / `app=` names a list or an
+    # app imported from another module into `@cross_list_prefixes` and
+    # `@cross_app_prefixes`. Nodes are `"file\0list"` and `"file\0@app"`;
+    # an app node mounts its own route lists with no prefix of its own.
+    # Nested inline mounts miss the outer prefix. A module list reached only through another local
+    # list starts at the root.
+    private def collect_cross_module_mounts : Nil
+      edges = [] of Tuple(::String, ::String, ::String)
+      seeds = Hash(::String, Array(::String)).new { |hash, key| hash[key] = [] of ::String }
+      parents = Set(Tuple(::String, ::String)).new
+      children = Set(::String).new
+      app_lists = Hash(::String, Hash(::String, Array(::String))).new
+
+      each_python_source do |path, base_path|
+        source = read_file_content(path)
+        next unless source.includes?("Mount") && source.includes?("starlette")
+        lines = source.split("\n")
+        ranges = build_route_list_ranges(lines).merge(build_inline_route_list_ranges(lines))
+        local_apps = build_app_route_lists(lines)
+        symbols = nil
+
+        lines.each_with_index do |line, line_index|
+          next unless line.includes?("Mount")
+          call = python_paren_delta(line) > 0 ? join_until_python_call_closes(lines, line_index, line) : line
+          parent = route_list_parent_for_line(line_index, ranges)
+          { {CROSS_ROUTES_MOUNT_RE, false}, {CROSS_APP_MOUNT_RE, true} }.each do |regex, app_mount|
+            call.scan(regex) do |match|
+              # A joined call also holds the Mounts nested in it; those are
+              # read on their own lines.
+              next if call != line && match.begin(0) != call.index("Mount")
+              prefix, reference = match[1], match[2]
+              next if !reference.includes?('.') && (ranges.has_key?(reference) || local_apps.has_key?(reference))
+              symbols ||= Noir::ImportGraph::Python.find_imported_symbols(base_path, path, source)
+              target = imported_symbol(symbols, reference) || next
+              child = if app_mount
+                        app_node = "#{target[0]}\0@#{target[1]}"
+                        lists = app_lists[target[0]] ||= starlette_app_route_lists(target[0])
+                        lists[target[1]]?.try &.each { |list| edges << {app_node, "", "#{target[0]}\0#{list}"} }
+                        app_node
+                      else
+                        "#{target[0]}\0#{target[1]}"
+                      end
+              children << child
+              if parent
+                edges << {"#{path}\0#{parent}", prefix, child}
+                parents << {path, parent}
+              else
+                add_route_list_prefix(seeds, child, prefix)
+              end
+            end
+          end
+        end
+      end
+      return if children.empty?
+
+      cross_apps = Hash(::String, Hash(::String, Array(::String))).new
+      children.each do |node|
+        file, _, name = node.partition('\0')
+        (cross_apps[file] ||= Hash(::String, Array(::String)).new)[name.lchop('@')] = [] of ::String if name.starts_with?('@')
+      end
+      parents.each do |file, list|
+        node = "#{file}\0#{list}"
+        lines = read_file_content(file).split("\n")
+        local = build_mounted_route_list_prefixes(lines, build_app_prefixes(lines, cross_apps[file]?), build_inline_route_list_ranges(lines))[list]?
+        if local && !local.empty?
+          local.each { |prefix| add_route_list_prefix(seeds, node, prefix) }
+        elsif !children.includes?(node)
+          add_route_list_prefix(seeds, node, "")
+        end
+      end
+
+      propagate_mount_prefixes(seeds, edges) { |parent_prefix, mount_prefix| normalize_route_prefix(parent_prefix, mount_prefix) }
+
+      children.each do |node|
+        node_prefixes = seeds[node]?
+        next if node_prefixes.nil? || node_prefixes.empty?
+        file, _, name = node.partition('\0')
+        target = name.starts_with?('@') ? @cross_app_prefixes : @cross_list_prefixes
+        (target[file] ||= Hash(::String, Array(::String)).new)[name.lchop('@')] = node_prefixes
+      end
+    end
+
+    # `{declaring file, declared name}` of `reference` (`name` imported by
+    # name, or `module.name` through an imported module).
+    private def imported_symbol(symbols : Hash(::String, Tuple(::String, ::String)), reference : ::String) : Tuple(::String, ::String)?
+      if dot = reference.rindex('.')
+        target = symbols[reference[0, dot]]? || return
+        target[1].empty? ? {target[0], reference[(dot + 1)..]} : nil
+      else
+        target = symbols[reference]? || return
+        target[1].empty? ? nil : target
+      end
+    end
+
+    # App name -> its route lists (named, or the inline `X.routes`) in `file`.
+    private def starlette_app_route_lists(file : ::String) : Hash(::String, Array(::String))
+      lines = read_file_content(file).split("\n")
+      lists = Hash(::String, Array(::String)).new
+      build_app_route_lists(lines).each { |app, app_route_lists| lists[app] = app_route_lists.dup }
+      build_inline_route_list_ranges(lines).each_key do |list|
+        (lists[list.rchop(INLINE_ROUTES_SUFFIX)] ||= [] of ::String) << list
+      end
+      lists
+    end
+
     private def add_route_list_prefix(prefixes : Hash(::String, Array(::String)), route_list : ::String, prefix : ::String)
       normalized = prefix.empty? ? "" : normalize_route_prefix("", prefix)
       prefixes[route_list] << normalized unless prefixes[route_list].includes?(normalized)
@@ -464,7 +558,7 @@ module Analyzer::Python
       ranges
     end
 
-    private def build_app_prefixes(lines : Array(::String)) : Hash(::String, Array(::String))
+    private def build_app_prefixes(lines : Array(::String), cross_prefixes : Hash(::String, Array(::String))? = nil) : Hash(::String, Array(::String))
       prefixes = Hash(::String, Array(::String)).new do |hash, key|
         hash[key] = [] of ::String
       end
@@ -494,12 +588,16 @@ module Analyzer::Python
 
       mounted_apps = Set(::String).new
       mounts.each { |_, app_name| mounted_apps << app_name }
+      cross_prefixes.try &.each_key { |app_name| mounted_apps << app_name }
       mounted_apps.each do |app_name|
         prefixes[app_name].try(&.delete(""))
       end
 
       mounts.each do |mount_prefix, app_name|
         prefixes[app_name] << mount_prefix unless prefixes[app_name].includes?(mount_prefix)
+      end
+      cross_prefixes.try &.each do |app_name, app_mount_prefixes|
+        app_mount_prefixes.each { |prefix| prefixes[app_name] << prefix unless prefixes[app_name].includes?(prefix) }
       end
 
       prefixes
@@ -618,16 +716,6 @@ module Analyzer::Python
       else
         [mount_prefix]
       end
-    end
-
-    private def extract_path_params(route_path : ::String) : Array(Param)
-      params = [] of Param
-      route_path.scan(PATH_PARAM_REGEX) do |match|
-        name = match[1]
-        next if params.any? { |p| p.name == name }
-        params << Param.new(name, "", "path")
-      end
-      params
     end
 
     private def extract_programmatic_methods(args : Array(::String)) : Array(::String)
@@ -789,13 +877,6 @@ module Analyzer::Python
       cache[handler_name]
     end
 
-    private def extract_request_arg_name(args : ::String) : ::String?
-      names = args.split(",").map do |arg|
-        arg.split("=", 2)[0].split(":", 2)[0].strip
-      end.reject(&.empty?)
-      names.find { |name| name != "self" && name != "cls" }
-    end
-
     private def handler_context_for(lines : Array(::String),
                                     function_index : Hash(::String, Tuple(Int32, ::String)),
                                     handler_name : ::String,
@@ -807,39 +888,15 @@ module Analyzer::Python
       cached = cache[handler_name]?
       return cached if cached
 
-      params = [] of Param
-      callees = [] of Callee
-
       entry = function_index[handler_name]?
       unless entry
-        cache[handler_name] = {params, callees}
+        cache[handler_name] = {[] of Param, [] of Callee}
         return cache[handler_name]
       end
       idx, request_name = entry
 
-      codeblock = parse_code_block(lines[idx..])
-      if codeblock.nil?
-        cache[handler_name] = {params, callees}
-        return cache[handler_name]
-      end
-
-      request_body_res = await_body_regexes(request_name)
-      fold_python_continuations(codeblock.split("\n")).each do |cl|
-        collect_websocket_params(cl, request_name, params)
-
-        if cl.matches?(request_body_res.json_await)
-          add_unique(params, Param.new("body", "", "json"))
-        end
-        if cl.matches?(request_body_res.form_await)
-          add_unique(params, Param.new("body", "", "form"))
-        end
-      end
-      collect_request_body_params(codeblock, request_name, params)
-
-      callees = build_callees_from(codeblock, idx, path,
+      cache[handler_name] = starlette_handler_context(lines, idx, request_name, path,
         definition_base_path: definition_base_path, source: source)
-      cache[handler_name] = {params, callees}
-      cache[handler_name]
     end
 
     private def handler_context_for_reference(handler_ref : ::String,
@@ -879,72 +936,6 @@ module Analyzer::Python
         definition_base_path: definition_base_path, source: handler_source)
       external_cache[cache_key] = context
       context
-    end
-
-    private def collect_websocket_params(source : ::String, request_name : ::String, params : Array(Param))
-      fold_python_continuations(source.lines).each do |line|
-        collect_request_attr_params(line, request_name, "path_params", "path", params)
-        collect_request_attr_params(line, request_name, "query_params", "query", params)
-        collect_request_attr_params(line, request_name, "headers", "header", params)
-        collect_request_attr_params(line, request_name, "cookies", "cookie", params)
-      end
-    end
-
-    private def request_attr_regexes(request_name : ::String, attr : ::String) : Tuple(Regex, Regex)
-      @attr_regex_cache[{request_name, attr}] ||= begin
-        rp = Regex.escape(request_name)
-        # `.get(` and `.getlist(`: Starlette's QueryParams / Headers are
-        # multidicts exposing `getlist("key")` for repeated keys, reading
-        # the same first-arg key as `get`.
-        {/#{rp}\.#{attr}\[\s*[rf]?['"]([^'"]+)['"]\s*\]/,
-         /#{rp}\.#{attr}\.get(?:list)?\(\s*[rf]?['"]([^'"]+)['"]/}
-      end
-    end
-
-    private def collect_request_attr_params(line : ::String, request_name : ::String, attr : ::String, noir_type : ::String, params : Array(Param))
-      # The attr substring is a necessary condition for either pattern,
-      # so most lines skip the regex matches entirely.
-      return unless line.includes?(attr)
-      bracket_re, get_re = request_attr_regexes(request_name, attr)
-      line.scan(bracket_re) do |m|
-        add_unique(params, Param.new(m[1], "", noir_type))
-      end
-      line.scan(get_re) do |m|
-        add_unique(params, Param.new(m[1], "", noir_type))
-      end
-    end
-
-    private def body_var_regexes(var : ::String) : Tuple(Regex, Regex)
-      @body_var_regex_cache[var] ||= begin
-        v = Regex.escape(var)
-        {/(?:^|[^a-zA-Z0-9_])#{v}\s*\[\s*[rf]?['"]([^'"]+)['"]\s*\]/,
-         /(?:^|[^a-zA-Z0-9_])#{v}\.get\(\s*[rf]?['"]([^'"]+)['"]/}
-      end
-    end
-
-    private def collect_request_body_params(codeblock : ::String, request_name : ::String, params : Array(Param))
-      request_body_res = await_body_regexes(request_name)
-      { {"json", request_body_res.json_assign}, {"form", request_body_res.form_assign} }.each do |noir_type, assign_re|
-        body_vars = [] of ::String
-        codeblock.scan(assign_re) do |m|
-          body_vars << m[1]
-        end
-
-        body_vars.each do |var|
-          bracket_re, get_re = body_var_regexes(var)
-          codeblock.scan(bracket_re) do |m|
-            add_unique(params, Param.new(m[1], "", noir_type))
-          end
-          codeblock.scan(get_re) do |m|
-            add_unique(params, Param.new(m[1], "", noir_type))
-          end
-        end
-      end
-    end
-
-    private def add_unique(params : Array(Param), param : Param)
-      return if params.any? { |p| p.name == param.name && p.param_type == param.param_type }
-      params << param
     end
   end
 end

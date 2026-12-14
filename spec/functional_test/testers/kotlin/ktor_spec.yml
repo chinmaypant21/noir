@@ -1,0 +1,103 @@
+fixture: fixtures/kotlin/ktor/
+counts: {techs: 1, endpoints: 27}
+endpoints:
+  - url: "/extension"
+    method: "GET"
+  - url: "/extension/method"
+    method: "POST"
+  - url: "/extension/query-method"
+    method: "QUERY"
+  - url: "/"
+    method: "GET"
+  - url: "/users/{id}"
+    method: "GET"
+    params:
+      - {name: "id", type: "path"}
+  - url: "/users"
+    method: "POST"
+    params:
+      - {name: "name", type: "json"}
+      - {name: "email", type: "json"}
+  - url: "/users/{id}"
+    method: "PUT"
+    params:
+      - {name: "id", type: "path"}
+      - {name: "X-API-Key", type: "header"}
+  - url: "/users/{id}"
+    method: "DELETE"
+    params:
+      - {name: "id", type: "path"}
+  - url: "/search"
+    method: "QUERY"
+    params:
+      - {name: "query", type: "json"}
+      - {name: "filter", type: "query"}
+  - url: "/items"
+    method: "QUERY"
+  - url: "/api/status"
+    method: "GET"
+  - url: "/api/search"
+    method: "QUERY"
+  - url: "/api/v1/health"
+    method: "GET"
+  - url: "/api/v1/submit"
+    method: "POST"
+    params:
+      - {name: "content", type: "json"}
+  - url: "/api/v1/items/{itemId}"
+    method: "GET"
+    params:
+      - {name: "itemId", type: "path"}
+      - {name: "category", type: "query"}
+  - url: "/partial/{resourceId}"
+    method: "PATCH"
+    params:
+      - {name: "resourceId", type: "path"}
+      - {name: "Authorization", type: "header"}
+  - url: "/check/{id}"
+    method: "HEAD"
+    params:
+      - {name: "id", type: "path"}
+  - url: "/settings"
+    method: "OPTIONS"
+  # `call.receive<Hook>()`: the JSON keys are Hook's properties.
+  - url: "/webhook"
+    method: "POST"
+    params:
+      - {name: "secret", type: "json"}
+      - {name: "orderId", type: "json"}
+  - url: "/events"
+    method: "POST"
+    params:
+      - {name: "body", type: "json", value: "ExternalEvent"}
+  - url: "/ambiguous-event"
+    method: "POST"
+    params:
+      - {name: "body", type: "json", value: "Event"}
+  - url: "/qualified-event"
+    method: "POST"
+    params:
+      - {name: "name", type: "json"}
+  # Documented with the OpenAPI DSL: one GET route, and no QUERY route per
+  # documented query parameter.
+  - url: "/stream-bytes"
+    method: "GET"
+  # Ktor's placeholder decorations describe the segment, not the parameter:
+  # the handler reads `call.parameters["segments"]`, so `segments...` was
+  # never a name anything could match. `{...}` is anonymous and names none.
+  - url: "/listing/{segments...}"
+    method: "GET"
+    params:
+      - {name: "segments", type: "path"}
+  - url: "/optional/{slug?}"
+    method: "GET"
+    params:
+      - {name: "slug", type: "path"}
+  - url: "/anonymous/{...}"
+    method: "GET"
+  # The literal opens the placeholder itself and interpolates only the name,
+  # so the interpolation must not add a second pair of braces.
+  - url: "/interpolated/{tail...}"
+    method: "GET"
+    params:
+      - {name: "tail", type: "path"}

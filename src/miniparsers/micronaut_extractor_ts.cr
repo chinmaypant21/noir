@@ -5,6 +5,7 @@ require "./java_callee_extractor"
 require "./java_parameter_extractor_ts"
 require "./java_route_extractor_ts"
 require "../utils/jvm_media_type"
+require "./jvm_ts_helpers"
 
 module Noir
   # Tree-sitter-backed Micronaut route + parameter extractor.
@@ -42,6 +43,8 @@ module Noir
   # `@Produces` (response type, not input), `@RequestAttribute`.
   module TreeSitterMicronautExtractor
     extend self
+    extend JvmTsHelpers::JavaSupertypes
+    extend JvmTsHelpers::JavaDecls
 
     HTTP_VERB_ANNOTATIONS = {
       "Get"     => "GET",
@@ -125,10 +128,24 @@ module Noir
                        project_constants : Hash(String, String)? = nil) : Array(Route)
       routes = [] of Route
       Noir::TreeSitter.parse_java(source) do |root|
-        constants = TreeSitterJavaRouteExtractor.extract_string_constants_from(root, source, project_constants)
-        walk_classes(root) do |decl|
-          collect_class_routes(decl, source, dto_index, routes, include_callees, constants)
-        end
+        routes = extract_routes_from(root, source, dto_index, include_callees: include_callees, project_constants: project_constants)
+      end
+      routes
+    end
+
+    # Extract routes from a Java syntax tree already owned by the caller.
+    # Analyzer passes that need several kinds of facts from one file can
+    # share this root instead of parsing the same source for each extractor.
+    def extract_routes_from(root : LibTreeSitter::TSNode,
+                            source : String,
+                            dto_index : Hash(String, Array(TreeSitterJavaParameterExtractor::FieldInfo)) = {} of String => Array(TreeSitterJavaParameterExtractor::FieldInfo),
+                            *,
+                            include_callees : Bool = false,
+                            project_constants : Hash(String, String)? = nil) : Array(Route)
+      routes = [] of Route
+      constants = TreeSitterJavaRouteExtractor.extract_string_constants_from(root, source, project_constants)
+      walk_classes(root) do |decl|
+        collect_class_routes(decl, source, dto_index, routes, include_callees, constants)
       end
       routes
     end
@@ -179,14 +196,6 @@ module Noir
 
     # ---- traversal ---------------------------------------------------
 
-    private def walk_classes(node : LibTreeSitter::TSNode, &block : LibTreeSitter::TSNode ->)
-      ty = Noir::TreeSitter.node_type(node)
-      block.call(node) if ty == "class_declaration" || ty == "interface_declaration"
-      Noir::TreeSitter.each_named_child(node) do |child|
-        walk_classes(child, &block)
-      end
-    end
-
     private def walk_interfaces(node : LibTreeSitter::TSNode, &block : LibTreeSitter::TSNode ->)
       block.call(node) if Noir::TreeSitter.node_type(node) == "interface_declaration"
       Noir::TreeSitter.each_named_child(node) do |child|
@@ -231,26 +240,10 @@ module Noir
       rows
     end
 
-    private def type_identifier_text(decl : LibTreeSitter::TSNode, source : String) : String
-      Noir::TreeSitter.each_named_child(decl) do |child|
-        if Noir::TreeSitter.node_type(child) == "identifier"
-          return Noir::TreeSitter.node_text(child, source)
-        end
-      end
-      ""
-    end
-
     private def class_body_node(decl : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
       Noir::TreeSitter.each_named_child(decl) do |child|
         ty = Noir::TreeSitter.node_type(child)
         return child if ty == "class_body" || ty == "interface_body"
-      end
-      nil
-    end
-
-    private def method_name_of(method : LibTreeSitter::TSNode, source : String) : String?
-      Noir::TreeSitter.each_named_child(method) do |child|
-        return Noir::TreeSitter.node_text(child, source) if Noir::TreeSitter.node_type(child) == "identifier"
       end
       nil
     end
@@ -322,10 +315,10 @@ module Noir
         controller_paths.each do |class_path|
           method_paths.each do |method_path|
             full_path = Noir::URLPath.join_trimmed(class_path, method_path)
-            normalized_path = strip_uri_template_query(full_path)
+            normalized_path = uri_template_route_path(full_path)
             query_vars = uri_template_query_vars(full_path)
             path_vars = uri_template_path_vars(normalized_path)
-            params = collect_method_params(member, source, method_consumes, dto_index, constants, class_name, query_vars.to_set, path_vars.to_set)
+            params = collect_method_params(member, source, verb, method_consumes, dto_index, constants, class_name, query_vars.to_set, path_vars.to_set)
             merge_query_template_params(params, unbound_query_template_vars(member, source, query_vars))
             routes << Route.new(verb, normalized_path, class_name, method_name, line, params, callees,
               signature_line: Noir::TreeSitter.name_row(member))
@@ -387,10 +380,10 @@ module Noir
         interface_paths.each do |interface_path|
           method_paths.each do |method_path|
             full_path = Noir::URLPath.join_trimmed(interface_path, method_path)
-            normalized_path = strip_uri_template_query(full_path)
+            normalized_path = uri_template_route_path(full_path)
             query_vars = uri_template_query_vars(full_path)
             path_vars = uri_template_path_vars(normalized_path)
-            params = collect_method_params(member, source, method_consumes, dto_index, constants, interface_name, query_vars.to_set, path_vars.to_set)
+            params = collect_method_params(member, source, verb, method_consumes, dto_index, constants, interface_name, query_vars.to_set, path_vars.to_set)
             merge_query_template_params(params, unbound_query_template_vars(member, source, query_vars))
             routes[interface_name] << Route.new(verb, normalized_path, interface_name, method_name, line, params, callees,
               signature_line: Noir::TreeSitter.name_row(member))
@@ -422,32 +415,6 @@ module Noir
           yield name, args, ann
         end
       end
-    end
-
-    private def annotation_simple_name(ann : LibTreeSitter::TSNode, source : String) : String
-      Noir::TreeSitter.each_named_child(ann) do |child|
-        case Noir::TreeSitter.node_type(child)
-        when "identifier", "scoped_identifier"
-          full = Noir::TreeSitter.node_text(child, source)
-          return last_segment(full)
-        end
-      end
-      ""
-    end
-
-    private def last_segment(text : String) : String
-      if idx = text.rindex('.')
-        text[(idx + 1)..]
-      else
-        text
-      end
-    end
-
-    private def annotation_args_node(ann : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
-      Noir::TreeSitter.each_named_child(ann) do |child|
-        return child if Noir::TreeSitter.node_type(child) == "annotation_argument_list"
-      end
-      nil
     end
 
     # `@Foo("a")`, `@Foo(value="a")`, `@Foo(uri="a")`,
@@ -504,62 +471,6 @@ module Noir
       end
       return paths unless paths.empty?
       found ? [""] : paths
-    end
-
-    # Simple names of the `implements` interfaces, read straight from the
-    # tree-sitter `interfaces` field (a `super_interfaces` node wrapping a
-    # `type_list`).
-    #
-    # Reading the field rather than slicing the class node's text at the
-    # first `{` matters: the node text starts at the `modifiers` child, so
-    # a class-level annotation whose arguments contain a brace —
-    # `@Produces({MediaType.APPLICATION_JSON})`, `@Controller` with a
-    # `consumes = {...}` argument — was mistaken for the class body and
-    # cut the header off before `implements` was ever reached, silently
-    # killing interface route inheritance.
-    private def implemented_interface_names(class_decl : LibTreeSitter::TSNode, source : String) : Array(String)
-      names = [] of String
-      return names unless interfaces = Noir::TreeSitter.field(class_decl, "interfaces")
-
-      Noir::TreeSitter.each_named_child(interfaces) do |child|
-        if Noir::TreeSitter.node_type(child) == "type_list"
-          Noir::TreeSitter.each_named_child(child) do |type_node|
-            append_simple_type_name(type_node, source, names)
-          end
-        else
-          append_simple_type_name(child, source, names)
-        end
-      end
-      names
-    end
-
-    # Appends the simple name of a type node — generics dropped, package
-    # qualifier dropped, any leading `@Annotation` on an `annotated_type`
-    # discarded — skipping empties and duplicates.
-    private def append_simple_type_name(type_node : LibTreeSitter::TSNode, source : String, names : Array(String))
-      name = strip_generic_arguments(Noir::TreeSitter.node_text(type_node, source))
-      name = name.split(/\s+/).last? || name
-      return if name.empty?
-      if idx = name.rindex('.')
-        name = name[(idx + 1)..]
-      end
-      names << name unless name.empty? || names.includes?(name)
-    end
-
-    private def strip_generic_arguments(text : String) : String
-      String.build do |io|
-        depth = 0
-        text.each_char do |char|
-          case char
-          when '<'
-            depth += 1
-          when '>'
-            depth -= 1 if depth > 0
-          else
-            io << char if depth == 0
-          end
-        end
-      end.strip
     end
 
     private def collect_string_values(node : LibTreeSitter::TSNode,
@@ -661,8 +572,11 @@ module Noir
 
     # Micronaut joins class + method paths with a single `/`. Empty
     # method path → just the class prefix (no trailing slash).
-    def strip_uri_template_query(path : String) : String
-      normalized = path.gsub(/\{\?[^}]*\}/, "")
+    # The route path of a URI template: the `{?query,vars}` expansion is not
+    # part of it, and the reserved expansion `{+path}` (which may hold `/`)
+    # is the rest of the path.
+    def uri_template_route_path(path : String) : String
+      normalized = path.gsub(/\{\?[^}]*\}/, "").gsub(/\{\+\s*([^}:*]+?)\s*\}/) { "{*#{$1}}" }
       normalized.empty? ? "/" : normalized
     end
 
@@ -687,7 +601,7 @@ module Noir
     end
 
     private def normalize_uri_template_var(raw : String) : String
-      name = raw.strip
+      name = raw.strip.lstrip("*+/")
       name = name.rstrip('*')
       if colon = name.index(':')
         name = name[...colon]
@@ -715,6 +629,7 @@ module Noir
 
     private def collect_method_params(method : LibTreeSitter::TSNode,
                                       source : String,
+                                      verb : String,
                                       method_format : String?,
                                       dto_index : Hash(String, Array(TreeSitterJavaParameterExtractor::FieldInfo)),
                                       constants : Hash(String, String),
@@ -727,16 +642,9 @@ module Noir
 
       Noir::TreeSitter.each_named_child(formal) do |param|
         next unless Noir::TreeSitter.node_type(param) == "formal_parameter"
-        emit_param_for(param, source, method_format, dto_index, constants, current_class, params, query_template_vars, path_template_vars)
+        emit_param_for(param, source, verb, method_format, dto_index, constants, current_class, params, query_template_vars, path_template_vars)
       end
       params
-    end
-
-    private def formal_parameters_node(method : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
-      Noir::TreeSitter.each_named_child(method) do |child|
-        return child if Noir::TreeSitter.node_type(child) == "formal_parameters"
-      end
-      nil
     end
 
     private def formal_parameter_names(method : LibTreeSitter::TSNode, source : String) : Set(String)
@@ -754,6 +662,7 @@ module Noir
 
     private def emit_param_for(param : LibTreeSitter::TSNode,
                                source : String,
+                               verb : String,
                                method_format : String?,
                                dto_index : Hash(String, Array(TreeSitterJavaParameterExtractor::FieldInfo)),
                                constants : Hash(String, String),
@@ -807,16 +716,15 @@ module Noir
       end
 
       # `@Body` and un-annotated complex parameters share the same
-      # body-expansion path. Skip primitives (the `model: Model`
-      # equivalent in Spring) so framework-injected helpers don't
-      # leak into the param list.
+      # body-expansion path. An un-annotated scalar binds the query string,
+      # or a body property on a verb that carries a body.
       format = method_format || "json"
-      if ann_kind == :body && PRIMITIVE_TYPES.includes?(type_name.downcase)
-        sink << Param.new(ann_arg.presence || param_name, param_value(default_value, ""), format)
+      if PRIMITIVE_TYPES.includes?(type_name.downcase)
+        bound_format = ann_kind == :body ? format : implicit_scalar_format(verb, format)
+        sink << Param.new(ann_arg.presence || param_name, param_value(default_value, ""), bound_format)
         return
       end
 
-      return if PRIMITIVE_TYPES.includes?(type_name.downcase)
       return if INJECTED_PARAM_TYPES.includes?(type_name.downcase)
       if format == "form" && FORM_FILE_PARAM_TYPES.includes?(type_name.downcase)
         sink << Param.new(ann_arg.presence || param_name, param_value(default_value, ""), "form")
@@ -825,6 +733,12 @@ module Noir
       emit_dto_fields(type_name, dto_index, format, default_value, sink) do
         sink << Param.new(ann_arg.presence || param_name, param_value(default_value, type_name), format)
       end
+    end
+
+    BODY_VERBS = Set{"POST", "PUT", "PATCH"}
+
+    def implicit_scalar_format(verb : String, body_format : String) : String
+      BODY_VERBS.includes?(verb) ? body_format : "query"
     end
 
     private def emit_dto_fields(type_name : String,

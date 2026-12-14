@@ -7,6 +7,10 @@ sort_by = "weight"
 +++
 
 ## Talks
+
+### Featured: OWASP Korea Day 2026 - Noir Hands-on Workshop
+Attendees contributed directly to OWASP Noir during this in-person workshop. [Read the workshop recap](@/blog/owasp-korea-day-2026/index.md)
+
 ### Featured: OWASP Seoul (Aug 2025) - Open Source Gardening
 A talk introducing OWASP Noir and its development story at the OWASP Seoul meetup.
 

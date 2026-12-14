@@ -39,7 +39,7 @@ module Analyzer::Javascript
 
     def analyze
       owners = js_package_owners(PACKAGE_MARKERS)
-      return @result unless owners.values.includes?(true)
+      return @result unless owners.has_value?(true)
 
       routers = [] of String
       controllers = {} of Tuple(String, String) => String
@@ -60,7 +60,7 @@ module Analyzer::Javascript
       ordered_scan_files(routers) do |path|
         expanded = Noir::PathScope.expand(path)
         app_dir = expanded[0, (expanded.rindex("/app/router") || 0) + 4]
-        Noir::EggRouterExtractor.extract(read_file_content(path)).flat_map do |route|
+        Noir::EggRouterExtractor.extract(read_file_content(path), path).flat_map do |route|
           endpoints_for(path, route, app_dir, controllers, include_callee)
         end
       end.each { |endpoints| @result.concat(endpoints) }
@@ -109,7 +109,7 @@ module Analyzer::Javascript
       Noir::JSRouteExtractor.extract_cookie_params(handler.body, endpoint)
       Noir::JSRouteExtractor.extract_path_params(handler.body, endpoint)
       if include_callee && !handler.path.empty?
-        attach_js_callees(endpoint, Noir::JSCalleeExtractor.callees_for_function_body(handler.body, handler.path, handler.line, language: javascript_source_language(handler.path)))
+        attach_js_callees(endpoint, Noir::JSCalleeExtractor.callees_for_function_body(handler.body, handler.path, handler.line))
       end
       endpoint
     end

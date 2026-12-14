@@ -11,7 +11,7 @@ module Analyzer::Scala
     include PlayRouteSupport
 
     # Stores parsed controller methods with their parameters
-    alias ControllerMethod = NamedTuple(headers: Array(String), cookies: Array(String), body_type: String?, callees: Array(Noir::ScalaCalleeExtractor::Entry))
+    alias ControllerMethod = NamedTuple(headers: Array(String), cookies: Array(String), query: Array(String), body_type: String?, callees: Array(Noir::ScalaCalleeExtractor::Entry), handler: Handler)
     alias ScopedKey = Tuple(String, String)
     alias MethodRegion = NamedTuple(signature: String, body: String, body_start: Int32)
 
@@ -29,7 +29,6 @@ module Analyzer::Scala
 
       # First pass: find all routes files and Scala controller files
       file_list.each do |path|
-        next unless File.exists?(path)
         # Skip test sources: Play's own repo parks ~300 phantom
         # endpoints in `dev-mode/sbt-plugin/src/sbt-test/.../conf/routes`
         # (sbt-plugin test fixtures) and `dev-mode/play-routes-compiler/
@@ -62,6 +61,15 @@ module Analyzer::Scala
         process_routes_file(routes_path, controller_methods, routes_by_key, "", Set(String).new)
       end
 
+      # `Router.from { case ... }` built in code (an `ApplicationLoader`'s
+      # components) is served without any routes file naming it.
+      @scala_paths.each do |path|
+        next if @sird_router_paths.includes?(path) || play_test_source?(path)
+        content = read_file_content(path)
+        next unless content.includes?("Router.from") && content.includes?("play.api.routing")
+        process_router_from_blocks(path, content)
+      end
+
       Fiber.yield
       @result
     end
@@ -69,6 +77,24 @@ module Analyzer::Scala
     # All `.scala` paths in the scan, used to resolve SIRD/SimpleRouter
     # classes referenced from `->` include lines that are not routes files.
     @scala_paths = [] of String
+    # Files already read as the SIRD router of a routes-file `->` include.
+    @sird_router_paths = Set(String).new
+    @play_project_dirs = Hash(String, Bool).new
+
+    # Under a Play project's own `test/` root (the sbt layout's sibling of
+    # `app/`), as opposed to a `test` package inside `app/`.
+    # Only `test/` at or below the scan base counts.
+    private def play_test_source?(path : String) : Bool
+      relative = base_relative_path(path)
+      return false unless relative.includes?("test/")
+      offset = Math.max(path.size - relative.size - 1, 0)
+      while at = path.index("/test/", offset)
+        offset = at + 1
+        parent = path[0...at]
+        return true if @play_project_dirs[parent] ||= Dir.exists?(File.join(parent, "app")) || Dir.exists?(File.join(parent, "conf"))
+      end
+      false
+    end
 
     # Decide whether a `.scala` file holds Play controllers. The
     # `controllers` package is conventional, but Play resolves actions
@@ -91,14 +117,16 @@ module Analyzer::Scala
       scala_files.each do |path|
         # Comments blanked (strings kept, offsets kept) so the param regexes
         # read `request.headers.get(/* x */ "X-H")` too.
-        content = Noir::ScalaLexer.new(read_file_content(path)).code.join
+        raw_content = read_file_content(path)
+        lexer = Noir::ScalaLexer.new(raw_content)
+        content = lexer.code.join
         base_path = configured_base_for(path)
         # Length-preserving copy with strings/comments blanked out. Braces,
         # colons and `def` keywords that live inside literals or comments are
         # turned into spaces, so the structural scan below never trips on
         # them. Indices computed on `structure` map 1:1 onto `content`, so the
         # body text handed to the callee extractor is always real source.
-        structure = blank_non_code(content)
+        structure = lexer.masked.join
 
         # Extract package name
         package_name = ""
@@ -124,6 +152,7 @@ module Analyzer::Scala
           class_struct.scan(/\bdef\s+(\w+)/) do |match|
             method_name = match[1]
             next unless seen_methods.add?(method_name)
+            def_offset = match.begin(0) || 0
 
             # Delimit the method body by indentation + bracket balance so that
             # both brace blocks (`= Action { ... }`) and Scala 3 colon blocks
@@ -137,6 +166,7 @@ module Analyzer::Scala
 
             headers = [] of String
             cookies = [] of String
+            query = [] of String
             body_type : String? = nil
 
             if method_body.includes?("headers")
@@ -160,6 +190,15 @@ module Analyzer::Scala
               # Also match: cookies.get("cookie-name")
               method_body.scan(/cookies\s*\.\s*get\s*\(\s*["']([^"']+)["']\s*\)/) do |cookie_match|
                 cookies << cookie_match[1] unless cookies.includes?(cookie_match[1])
+              end
+            end
+
+            if method_body.includes?("queryString") || method_body.includes?("QueryString")
+              # Query params read in the action body: `request.getQueryString("q")`,
+              # `request.queryString.get("q")` and `request.queryString("q")`,
+              # whatever the request value is called.
+              method_body.scan(/\b(?:getQueryString|queryString(?:\s*\.\s*get)?)\s*\(\s*["']([^"']+)["']\s*\)/) do |query_match|
+                query << query_match[1] unless query.includes?(query_match[1])
               end
             end
 
@@ -190,35 +229,16 @@ module Analyzer::Scala
                       else
                         [] of Noir::ScalaCalleeExtractor::Entry
                       end
-            controller_methods[{base_path, full_method_name}] = {headers: headers, cookies: cookies, body_type: body_type, callees: callees}
+            # The action itself: where an agent opens the route's code, and
+            # where the auth tagger finds `silhouette.SecuredAction { ... }`
+            # and other action wrappers (the routes line names none of them).
+            handler = Handler.new("#{class_name}.#{method_name}", path, line_at(content, class_start + def_offset))
+            controller_methods[{base_path, full_method_name}] = {headers: headers, cookies: cookies, query: query, body_type: body_type, callees: callees, handler: handler}
           end
         end
       end
 
       controller_methods
-    end
-
-    # Blank out strings and comments while preserving the byte length and line
-    # structure of the source, so structural offsets stay aligned.
-    private def blank_non_code(content : String) : String
-      block_depth = 0
-      in_multiline_string = false
-      builder = String::Builder.new(content.bytesize)
-      first = true
-      # Split on '\n' (not each_line, which chomps a trailing '\r'): a CRLF
-      # source must keep its '\r' bytes so `structure` stays byte-aligned 1:1
-      # with `content` — every downstream `content[start...end]` slice relies
-      # on that invariant.
-      content.split('\n').each do |line|
-        if first
-          first = false
-        else
-          builder << '\n'
-        end
-        stripped, block_depth, in_multiline_string = Noir::ScalaCalleeExtractor.strip_non_code_with_state(line, block_depth, in_multiline_string)
-        builder << stripped
-      end
-      builder.to_s
     end
 
     # Locate class/object/trait declarations (Scala 2 brace style and Scala 3
@@ -467,14 +487,17 @@ module Analyzer::Scala
 
           endpoint = create_endpoint(route_path, method, path, index + 1)
 
-          # Extract path parameters
           extract_path_params(endpoint, route_path)
 
           # Extract query parameters from action signature
           extract_params_from_action(endpoint, action)
 
-          # Extract controller method name and add header/cookie/body params
-          extract_controller_params(endpoint, action, controller_methods, path)
+          # Extract controller method name and add header/cookie/body params.
+          # `Endpoint` is a struct, so the action's handler comes back here
+          # rather than being assigned on the callee's copy.
+          if handler = extract_controller_params(endpoint, action, controller_methods, path)
+            endpoint.handler ||= handler
+          end
 
           @result << endpoint
         end
@@ -563,11 +586,12 @@ module Analyzer::Scala
         normalized.ends_with?(".Request") || normalized.ends_with?(".RequestHeader") || normalized.ends_with?(".MessagesRequest")
     end
 
-    # Extract header, cookie, and body parameters from controller method
+    # Extract header, cookie, query and body parameters from controller
+    # method, and return the action as the route's handler.
     private def extract_controller_params(endpoint : Endpoint,
                                           action : String,
                                           controller_methods : Hash(ScopedKey, ControllerMethod),
-                                          routes_path : String)
+                                          routes_path : String) : Handler?
       # Extract controller method name from action
       # Example: controllers.Users.show(id: Long) -> controllers.Users.show
       method_name = action.split("(").first.strip.lchop("@")
@@ -584,6 +608,13 @@ module Analyzer::Scala
           endpoint.push_param(Param.new(cookie, "", "cookie"))
         end
 
+        # Add query parameters the action reads that the route signature
+        # does not already bind.
+        method_info[:query].each do |name|
+          next if endpoint.params.any? { |p| p.name == name && (p.param_type == "query" || p.param_type == "path") }
+          endpoint.push_param(Param.new(name, "", "query"))
+        end
+
         # Add body parameter if body type detected
         if body_type = method_info[:body_type]
           unless endpoint.params.any? { |p| p.name == "body" }
@@ -594,6 +625,10 @@ module Analyzer::Scala
         method_info[:callees].each do |name, path, line|
           endpoint.push_callee(Callee.new(name, path: path, line: line))
         end
+
+        # A fresh copy per route: several routes can name one action.
+        handler = method_info[:handler]
+        Handler.new(handler.name, handler.path, handler.line)
       end
     end
 
@@ -633,19 +668,81 @@ module Analyzer::Scala
 
     # Emit endpoints for a SIRD router's `routes` PartialFunction.
     private def process_sird_router(router : NamedTuple(path: String, content: String, class_name: String), prefix : String)
+      @sird_router_paths << router[:path]
       source = router[:content]
-      structure = blank_non_code(source)
+      lexer = Noir::ScalaLexer.new(source)
+      structure = lexer.masked.join
+      code = lexer.code.join
       # Cases are read from a comment-free copy (string literals kept,
       # offsets aligned with `source`), so `// case GET(p"/old")` is not
       # a route.
-      block = extract_router_routes_block(structure, Noir::ScalaLexer.new(source).code.join)
+      block = extract_router_routes_block(structure, code)
       return unless block
 
-      body = block[:body]
-      body_start = block[:start]
+      emit_sird_cases(block[:body], block[:start], source, router[:path], prefix)
+    end
 
-      # Each case maps an HTTP method + SIRD path pattern to a controller
-      # action, e.g. `case GET(p"/$id") => controller.show(id)`.
+    # `Router.from { case ... }` with an optional trailing
+    # `withPrefix("/p")` (infix or dotted), or, for a router bound to a name
+    # (`val api = Router.from {...}`), the prefixes of `api.withPrefix(...)`
+    # in the same file. An interpolated prefix such as `s"/items/$name"`
+    # keeps `$name` as a `:name` path segment and a variable prefix
+    # (`withPrefix(prefix)`) becomes a `:prefix` segment.
+    private def process_router_from_blocks(path : String, source : String)
+      lexer = Noir::ScalaLexer.new(source)
+      structure = lexer.masked.join
+      code = lexer.code.join
+      chars = structure.chars
+      offset = 0
+      while found = structure.index("Router.from", offset)
+        offset = found + "Router.from".size
+        open_brace = offset
+        while open_brace < chars.size && chars[open_brace].ascii_whitespace?
+          open_brace += 1
+        end
+        next unless chars[open_brace]? == '{'
+        close = matching_brace(chars, open_brace)
+        next unless close
+        offset = close + 1
+
+        prefixes = [] of Tuple(String, Array(String))
+        if prefix = sird_prefix_at(code, close + 1)
+          prefixes << prefix
+        elsif name = structure[Math.max(found - 200, 0)...found].match(SIRD_ROUTER_BINDING_RE).try(&.[1])
+          # A bound name is matched at a word boundary and followed by a
+          # `withPrefix`; one regex per named router, not per line.
+          code.scan(/(?<![\w.])#{Regex.escape(name)}(?=\s*\.?\s*withPrefix\b)/) do |use|
+            if prefix = sird_prefix_at(code, use.end(0))
+              prefixes << prefix
+            end
+          end
+        end
+        prefixes << {"", [] of String} if prefixes.empty?
+        prefixes.uniq.each do |(prefix_path, prefix_params)|
+          emit_sird_cases(code[(open_brace + 1)...close], open_brace + 1, source, path, prefix_path, prefix_params)
+        end
+      end
+    end
+
+    SIRD_WITH_PREFIX_RE    = /\s*\.?\s*withPrefix\s*(?:\(\s*)?(?:s?"([^"]*)"|([A-Za-z_]\w*))/
+    SIRD_ROUTER_BINDING_RE = /\b(?:val|def|var)\s+(\w+)\s*(?::[^=]*)?=\s*\z/
+
+    # `{url prefix, its path params}` of a `withPrefix` call starting at `pos`.
+    private def sird_prefix_at(code : String, pos : Int32) : Tuple(String, Array(String))?
+      match = SIRD_WITH_PREFIX_RE.match(code, pos, options: Regex::MatchOptions::ANCHORED)
+      return unless match
+      if literal = match[1]?
+        normalize_sird_path(literal)
+      else
+        name = match[2]
+        {"/:#{name}", [name]}
+      end
+    end
+
+    # Each case maps an HTTP method + SIRD path pattern to a controller
+    # action, e.g. `case GET(p"/$id") => controller.show(id)`.
+    private def emit_sird_cases(body : String, body_start : Int32, source : String, path : String,
+                                prefix : String, prefix_params = [] of String)
       body.scan(/case\s+(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s*\(\s*p"([^"]*)"/) do |match|
         method = match[1]
         url_path, params = normalize_sird_path(match[2])
@@ -653,8 +750,8 @@ module Analyzer::Scala
         full_path = "/" if full_path.empty?
 
         line = line_at(source, body_start + (match.begin(0) || 0))
-        endpoint = create_endpoint(full_path, method, router[:path], line)
-        params.each do |param_name|
+        endpoint = create_endpoint(full_path, method, path, line)
+        (prefix_params + params).each do |param_name|
           endpoint.push_param(Param.new(param_name, "", "path"))
         end
         @result << endpoint
@@ -679,18 +776,10 @@ module Analyzer::Scala
     # Convert a SIRD `p"..."` path pattern to a `:param` URL and collect its
     # path params. Handles `$name`, `${name}` and `$name<regex>` interpolations.
     private def normalize_sird_path(pattern : String) : Tuple(String, Array(String))
-      params = [] of String
-      url = pattern.gsub(/\$\{(\w+)\}|\$(\w+)(?:<[^>]*>)?/) do |_|
-        name = $~[1]? || $~[2]?
-        if name
-          params << name
-          ":#{name}"
-        else
-          $~[0]
-        end
+      path, names = Noir::URLPath.rewrite_names(pattern, /\$\{(\w+)\}|\$(\w+)(?:<[^>]*>)?/, colon: true) do |match|
+        match[1]? || match[2]
       end
-      url = "/#{url}" unless url.starts_with?("/")
-      {url, params}
+      {Noir::URLPath.normalize(path), names}
     end
   end
 end

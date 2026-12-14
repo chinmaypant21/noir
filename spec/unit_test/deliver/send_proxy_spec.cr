@@ -48,10 +48,35 @@ private def base_deliver_options(proxy_url : String)
   options = create_test_options
   options["base"] = YAML::Any.new([YAML::Any.new(".")])
   options["probe_via"] = YAML::Any.new(proxy_url)
+  options["url"] = YAML::Any.new("http://example.test")
   options
 end
 
 describe SendWithProxy do
+  it "forwards only probes to the configured origin" do
+    proxy = StubProxy.new
+    begin
+      target = "http://127.0.0.1:8000"
+      options = base_deliver_options(proxy.url)
+      options["url"] = YAML::Any.new(target)
+      ai = Details.new
+      ai.technology = "ai"
+      static = Details.new
+      static.technology = "oas3"
+      other_url = "http://127.0.0.1:8001/users"
+
+      SendWithProxy.new(options).run([
+        Endpoint.new(other_url, "GET", details: ai),
+        Endpoint.new(other_url, "GET", details: static),
+        Endpoint.new("#{target}/users", "GET", details: ai),
+      ])
+
+      proxy.requests.map(&.[:target]).should eq(["#{target}/users"])
+    ensure
+      proxy.close
+    end
+  end
+
   it "routes a GET request through the configured proxy" do
     proxy = StubProxy.new
     begin
@@ -109,6 +134,7 @@ describe SendWithProxy do
     options = create_test_options
     options["base"] = YAML::Any.new([YAML::Any.new(".")])
     options["probe_via"] = YAML::Any.new("http://127.0.0.1:1")
+    options["url"] = YAML::Any.new("http://example.test")
 
     ep = Endpoint.new("http://example.test/", "GET")
     sender = SendWithProxy.new(options)
@@ -216,6 +242,7 @@ describe SendWithProxy do
       begin
         options = create_test_options
         options["base"] = YAML::Any.new([YAML::Any.new(".")])
+        options["url"] = YAML::Any.new(target.url)
         # URI#port is nil here, so Crest used to drop the proxy entirely.
         options["probe_via"] = YAML::Any.new("http://127.0.0.1")
 
@@ -232,6 +259,7 @@ describe SendWithProxy do
       begin
         options = create_test_options
         options["base"] = YAML::Any.new([YAML::Any.new(".")])
+        options["url"] = YAML::Any.new(target.url)
         # `curl -x` accepts this shape; URI.parse yields host=nil. The CLI
         # normalizes it to http:// before we get here, but config-file and
         # library callers skip that path, so the deliverer must refuse.

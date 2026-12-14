@@ -35,6 +35,8 @@ module Analyzer::Dart
     }
 
     FALLBACK_METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH"]
+    alias MethodBranch = NamedTuple(body: String, start_index: Int32, end_index: Int32)
+    alias MethodSwitch = NamedTuple(body: String, start_index: Int32, end_index: Int32)
 
     # Every Dart Frog route file exports an `onRequest` handler — either a
     # function (`Response onRequest(...)`, `Future<Response> onRequest(...)`)
@@ -90,25 +92,29 @@ module Analyzer::Dart
           # Only files exporting an `onRequest` handler are Dart Frog
           # routes; skip a Flutter client's `routes/` UI files and any
           # other non-route `.dart` that happens to live under `routes/`.
-          next unless content.matches?(ON_REQUEST_HANDLER_REGEX)
+          cleaned = Noir::CComments.strip(content)
+          next unless handler = cleaned.match(ON_REQUEST_HANDLER_REGEX)
+          line = Noir::DartCalleeExtractor.line_number_for(cleaned, handler.byte_begin(0))
 
           # A `dart_frog_web_socket` route upgrades an HTTP GET; it does
           # not serve the other verbs, so narrow it to GET (rather than the
           # fall-back verb set) and mark the protocol as WebSocket.
-          websocket = websocket_route?(content)
-          cleaned = Noir::CComments.strip(content)
+          websocket = websocket_route?(cleaned)
           methods = websocket ? ["GET"] : detect_methods(cleaned)
-          # The whole file is the `onRequest` handler and its helpers; the
-          # verb dispatch is not followed, so every verb gets every input —
-          # except a body read, kept off GET/HEAD when another verb can own it.
-          params = Helper.request_params(cleaned)
+          # Follow each method arm into its in-file handler when the
+          # `onRequest` dispatch is recognizable. This keeps inputs read by
+          # `_put` off a separate DELETE endpoint. Keep the file-wide
+          # approximation for dispatch forms we cannot map safely.
+          params_by_method = request_params_by_method(cleaned, methods)
+          fallback_params = params_by_method ? [] of Param : Helper.request_params(cleaned)
           body_verbs = methods.any? { |verb| verb != "GET" && verb != "HEAD" }
-          callees = include_callee ? callees_for_on_request(content, path) : [] of Noir::DartCalleeExtractor::Entry
+          callees = include_callee ? callees_for_on_request(cleaned, path) : [] of Noir::DartCalleeExtractor::Entry
           mutex.synchronize do
             methods.each do |verb|
-              endpoint = build_endpoint(url, verb, path, callees, websocket)
-              params.each do |param|
-                next if body_verbs && (verb == "GET" || verb == "HEAD") && (param.param_type == "json" || param.param_type == "form")
+              endpoint = build_endpoint(url, verb, path, line, callees, websocket)
+              method_params = params_by_method ? params_by_method[verb]? || [] of Param : fallback_params
+              method_params.each do |param|
+                next if params_by_method.nil? && body_verbs && (verb == "GET" || verb == "HEAD") && (param.param_type == "json" || param.param_type == "form")
                 endpoint.push_param(param)
               end
               result << endpoint
@@ -131,14 +137,13 @@ module Analyzer::Dart
     private def build_endpoint(url : String,
                                verb : String,
                                path : String,
+                               line : Int32,
                                callees : Array(Noir::DartCalleeExtractor::Entry) = [] of Noir::DartCalleeExtractor::Entry,
                                websocket : Bool = false) : Endpoint
       endpoint = Endpoint.new(url, verb)
       endpoint.protocol = "ws" if websocket
-      endpoint.details = Details.new(PathInfo.new(path, 1))
-      url.scan(/\{(\w+)\}/) do |match|
-        endpoint.push_param(Param.new(match[1], "", "path"))
-      end
+      endpoint.details = Details.new(PathInfo.new(path, line))
+      Noir::URLPath.add_params(endpoint, url, Noir::URLPath::BRACE_WORD)
       Noir::DartCalleeExtractor.attach_to(endpoint, callees)
       endpoint
     end
@@ -184,29 +189,18 @@ module Analyzer::Dart
     # to `{id}`.
     private def url_for(relative : String) : String
       stripped = relative.ends_with?(".dart") ? relative[0..-".dart".size - 1] : relative
-      segments = stripped.split("/").reject(&.empty?).map { |seg| convert_segment(seg) }
+      segments = stripped.split("/").reject(&.empty?).map { |seg| Noir::URLPath.bracket_segment(seg) }
       url = "/" + segments.join("/")
       url = url.sub(/\/index$/, "")
       url = "/" if url.empty?
       url
     end
 
-    private def convert_segment(seg : String) : String
-      # Catch-all segment, e.g. `[...slug]` matches one or more path
-      # segments. Surface as `{slug}` so the dynamic part is at least
-      # captured as a path param even though the framework binds it
-      # to a list.
-      if m = seg.match(/^\[\.\.\.(\w+)\]$/)
-        return "{#{m[1]}}"
-      end
-      if m = seg.match(/^\[(\w+)\]$/)
-        return "{#{m[1]}}"
-      end
-      seg
-    end
-
     # Matches `case HttpMethod.<verb>:` clauses inside a method switch.
-    CASE_METHOD_REGEX = /\bcase\s+HttpMethod\.([a-z]+)\s*:/
+    CASE_METHOD_REGEX       = /\bcase\s+HttpMethod\.([a-z]+)\s*:/
+    EXPRESSION_METHOD_REGEX = /HttpMethod\.([a-z]+)\s*=>/
+    DEFAULT_METHOD_REGEX    = /\bdefault\s*:/
+    METHOD_SWITCH_REGEX     = /\bswitch\s*\(/
     # A clause body that rejects the verb: `methodNotAllowed`,
     # `MethodNotAllowedResponse()`, or a literal `405` status code passed
     # positionally (`Response(405)`) or by name (`statusCode: 405`). We
@@ -230,6 +224,211 @@ module Analyzer::Dart
       rejected = rejected_verbs(cleaned)
       kept = verbs.reject { |v| rejected.includes?(v) }
       kept.empty? ? verbs.uniq : kept.uniq
+    end
+
+    # Returns per-verb request params when every emitted method has a branch
+    # in the `onRequest` switch. Aliases declared in the dispatch body need
+    # lexical scope tracking, so keep those on the conservative file-wide path.
+    private def request_params_by_method(cleaned : String, methods : Array(String)) : Hash(String, Array(Param))?
+      body = on_request_body(cleaned)
+      return unless body
+      return if body.matches?(Helper::QUERY_ALIAS_REGEX) || body.matches?(Helper::JSON_ALIAS_REGEX)
+
+      method_switch = method_switch_body(body)
+      return unless method_switch
+      branches = request_method_branches(method_switch)
+      return if branches.empty?
+      return unless methods.all? { |verb| branches.has_key?(verb) }
+
+      common_params = Helper.request_params(mask_method_switch(body, method_switch))
+      handler_calls = branches.values.flat_map { |branch| local_handler_calls(branch[:body]) }.uniq!
+      function_bodies = local_function_bodies(cleaned, handler_calls)
+      methods.each_with_object({} of String => Array(Param)) do |verb, result|
+        branch = branches[verb]?
+        next unless branch
+
+        params = Helper.request_params(branch[:body])
+        params.concat(local_handler_params(branch[:body], function_bodies))
+        params.concat(common_params)
+        result[verb] = unique_params(params)
+      end
+    end
+
+    private def on_request_body(cleaned : String) : String?
+      match = cleaned.match(/\bonRequest\s*\(/)
+      return unless match
+      open_paren = (match.end(0) || 0) - 1
+      close_paren = Helper.find_matching_paren(cleaned, open_paren)
+      return unless close_paren
+      start_byte = cleaned.char_index_to_byte_index(close_paren + 1)
+      return unless start_byte
+      Noir::DartCalleeExtractor.extract_body_after(cleaned, start_byte).try(&.[0])
+    end
+
+    private def method_switch_body(body : String) : MethodSwitch?
+      body.scan(METHOD_SWITCH_REGEX) do |match|
+        open_paren = (match.end(0) || 0) - 1
+        close_paren = Helper.find_matching_paren(body, open_paren)
+        next unless close_paren
+        start_byte = body.char_index_to_byte_index(close_paren + 1)
+        next unless start_byte
+        open_brace = Noir::DartCalleeExtractor.find_next_code_char(body, '{', start_byte)
+        next unless open_brace
+        close_brace = Noir::DartCalleeExtractor.find_matching_delimiter(body, open_brace, '{', '}')
+        next unless close_brace
+        start_index = body.byte_index_to_char_index(open_brace + 1)
+        end_index = body.byte_index_to_char_index(close_brace)
+        next unless start_index && end_index
+
+        switch_body = body[start_index...end_index]
+        next unless switch_body.matches?(CASE_METHOD_REGEX) || switch_body.matches?(EXPRESSION_METHOD_REGEX)
+        return {body: switch_body, start_index: start_index, end_index: end_index}
+      end
+
+      nil
+    end
+
+    private def request_method_branches(method_switch : MethodSwitch) : Hash(String, MethodBranch)
+      statements = statement_method_branches(method_switch[:body], method_switch[:start_index])
+      statements.empty? ? expression_method_branches(method_switch[:body], method_switch[:start_index]) : statements
+    end
+
+    private def statement_method_branches(body : String, base_index : Int32 = 0) : Hash(String, MethodBranch)
+      clauses = [] of {String, Int32, Int32}
+      body.scan(CASE_METHOD_REGEX) do |match|
+        verb = HTTP_METHOD_MAP[match[1]]?
+        match_begin = match.begin(0)
+        body_start = match.end(0)
+        next unless verb && match_begin && body_start
+        clauses << {verb, match_begin, body_start}
+      end
+
+      branches = {} of String => MethodBranch
+      pending = [] of {String, Int32, Int32}
+      clauses.each_with_index do |clause, index|
+        pending << clause
+        limit = index + 1 < clauses.size ? clauses[index + 1][1] : body.size
+        branch = method_clause_body(body, clause[2], limit, base_index)
+        next unless branch
+        next if branch[:body].strip.empty?
+
+        pending.each { |pending_clause| branches[pending_clause[0]] = branch }
+        pending.clear
+      end
+      branches
+    end
+
+    private def expression_method_branches(body : String, base_index : Int32 = 0) : Hash(String, MethodBranch)
+      arms = [] of {String, Int32, Int32}
+      body.scan(EXPRESSION_METHOD_REGEX) do |match|
+        verb = HTTP_METHOD_MAP[match[1]]?
+        arm_begin = match.begin(0)
+        arm_body_start = match.end(0)
+        next unless verb && arm_begin && arm_body_start
+        arms << {verb, arm_begin, arm_body_start}
+      end
+
+      branches = {} of String => MethodBranch
+      arms.each_with_index do |arm, index|
+        limit = index + 1 < arms.size ? arms[index + 1][1] : body.size
+        arm_end = Helper.first_top_level_comma(body, arm[2], limit) || limit
+        branches[arm[0]] = {
+          body:        body[arm[2]...arm_end],
+          start_index: base_index + arm[2],
+          end_index:   base_index + arm_end,
+        }
+      end
+      branches
+    end
+
+    private def method_clause_body(body : String, start_index : Int32, limit : Int32, base_index : Int32 = 0) : MethodBranch?
+      slice = body[start_index...limit]
+      # `limit` is already the next method case. Don't stop at every `}`:
+      # a handler branch may have nested `if`/closure blocks before its
+      # actual handler call.
+      if match = slice.match(DEFAULT_METHOD_REGEX)
+        cut = match.begin(0)
+        return unless cut
+        return {
+          body:        slice[0...cut],
+          start_index: base_index + start_index,
+          end_index:   base_index + start_index + cut,
+        }
+      end
+
+      {body: slice, start_index: base_index + start_index, end_index: base_index + limit}
+    end
+
+    private def mask_method_switch(body : String, method_switch : MethodSwitch) : String
+      chars = body.chars
+      (method_switch[:start_index]...method_switch[:end_index]).each do |index|
+        chars[index] = ' ' unless chars[index] == '\n'
+      end
+      chars.join
+    end
+
+    private def local_function_bodies(cleaned : String, requested_names : Array(String)) : Hash(String, String)
+      bodies = {} of String => String
+      return bodies if requested_names.empty?
+
+      declarations = {} of String => Int32
+      cleaned.scan(LOCAL_FUNCTION_DEF_REGEX) do |match|
+        open_paren = (match.end(0) || 0) - 1
+        declarations[match[1]] = open_paren
+      end
+      return bodies unless requested_names.any? { |name| declarations.has_key?(name) }
+
+      offsets = Noir::CharOffsets.new(cleaned)
+      pending = requested_names.dup
+      visited = Set(String).new
+      index = 0
+      while index < pending.size
+        name = pending[index]
+        index += 1
+        next unless visited.add?(name)
+        open_paren = declarations[name]?
+        next unless open_paren
+        close_paren = Helper.find_matching_paren(cleaned, open_paren, offsets)
+        next unless close_paren
+        body_info = Noir::DartCalleeExtractor.extract_body_after(cleaned, offsets.byte(close_paren + 1))
+        if body_info
+          bodies[name] = body_info[0]
+          pending.concat(local_handler_calls(body_info[0]))
+        end
+      end
+      bodies
+    end
+
+    LOCAL_FUNCTION_DEF_REGEX = /(?m)^[ \t]*(?!(?:return|throw|await|yield|case|if|for|while|switch|catch|assert|new)\b)(?:(?:static|external|factory|const)\s+)*(?:[A-Za-z_][A-Za-z0-9_?.<>?,\[\]]*[ \t]+)?([A-Za-z_]\w*)[ \t]*\(/
+
+    private def local_handler_params(branch_body : String, function_bodies : Hash(String, String)) : Array(Param)
+      params = [] of Param
+      pending = local_handler_calls(branch_body)
+      visited = Set(String).new
+      index = 0
+      while index < pending.size
+        name = pending[index]
+        index += 1
+        next unless visited.add?(name)
+        body = function_bodies[name]?
+        next unless body
+        params.concat(Helper.request_params(body))
+        pending.concat(local_handler_calls(body))
+      end
+      params
+    end
+
+    private def local_handler_calls(body : String) : Array(String)
+      Noir::DartCalleeExtractor.callees_for_body(body, "", 1).compact_map do |entry|
+        name = entry[0]
+        next if name.includes?('.') || name.empty?
+        name if name[0] == '_' || name[0].lowercase?
+      end.uniq!
+    end
+
+    private def unique_params(params : Array(Param)) : Array(Param)
+      seen = Set({String, String}).new
+      params.select { |param| seen.add?({param.name, param.param_type}) }
     end
 
     # Walk `case HttpMethod.X:` clauses in order, coalescing empty

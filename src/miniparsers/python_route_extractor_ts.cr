@@ -30,9 +30,18 @@ module Noir
       # Every keyword argument: string literals decoded, anything else as
       # source text (`auth="user"` → "user", `csrf=False` → "False").
       getter keywords : Hash(String, String)
+      # The function a path came wrapped in (`route(org_scoped_rule("/x"))`
+      # → "org_scoped_rule"; `path` is "/x"), empty for a literal path. Only
+      # set when the caller asks for `rule_wrappers`: whether the wrapper
+      # serves its argument unchanged is for the caller to judge from the
+      # wrapper's definition.
+      getter rule_wrapper : String
+      # 0-based rows of the functions enclosing the decorated definition, innermost first.
+      getter scope_rows : Array(Int32)
 
       def initialize(@router_name, @attribute_name, @path, @methods, @decorator_line, @def_line, @def_name,
-                     @paths = [@path], @keywords = {} of String => String)
+                     @paths = [@path], @keywords = {} of String => String, @rule_wrapper = "",
+                     @scope_rows = [] of Int32)
       end
     end
 
@@ -50,12 +59,14 @@ module Noir
     # decorations + blueprints (and to multiple framework analyzers).
     @@decoration_memo = Hash(UInt64, Array(Decoration)).new
     @@blueprint_memo = Hash(UInt64, Array(BlueprintDecl)).new
+    @@request_param_memo = Hash(UInt64, Array(Tuple(String, String))).new
     @@memo_mutex = Mutex.new
 
     ExtractionResultCache.register_clearer do
       @@memo_mutex.synchronize do
         @@decoration_memo.clear
         @@blueprint_memo.clear
+        @@request_param_memo.clear
       end
     end
 
@@ -111,10 +122,12 @@ module Noir
                                  results : Array(Decoration) = [] of Decoration,
                                  bare_route : Bool = false,
                                  pathless : Bool = false,
-                                 bare_routers : Array(String)? = nil) : Array(Decoration)
+                                 bare_routers : Array(String)? = nil,
+                                 rule_wrappers : Bool = false) : Array(Decoration)
+      strings = module_strings(root, source)
       Noir::TreeSitter.walk(root) do |node|
         next unless Noir::TreeSitter.node_type(node) == "decorated_definition"
-        collect_decorations(node, source, router_names, extra_attributes, results, bare_route, pathless, bare_routers)
+        collect_decorations(node, source, router_names, extra_attributes, results, bare_route, pathless, bare_routers, rule_wrappers, strings)
       end
       results
     end
@@ -136,6 +149,7 @@ module Noir
                                 module_names : Array(String),
                                 results : Array(BlueprintDecl) = [] of BlueprintDecl) : Array(BlueprintDecl)
       allowed = module_names.to_set
+      strings = module_strings(root, source)
       Noir::TreeSitter.walk(root) do |node|
         next unless Noir::TreeSitter.node_type(node) == "assignment"
         name_node = Noir::TreeSitter.field(node, "left")
@@ -166,7 +180,7 @@ module Noir
         end
 
         name = Noir::TreeSitter.node_text(name_node, source)
-        prefix = extract_url_prefix(call_node, source)
+        prefix = extract_url_prefix(call_node, source, strings) || ""
         results << BlueprintDecl.new(name, prefix, Noir::TreeSitter.node_start_row(name_node))
       end
       results
@@ -178,8 +192,10 @@ module Noir
     def extract_decorations_and_blueprints(source : String,
                                            module_names : Array(String),
                                            router_names : Array(String)? = nil,
-                                           extra_attributes : Hash(String, String)? = nil) : Tuple(Array(Decoration), Array(BlueprintDecl))
+                                           extra_attributes : Hash(String, String)? = nil,
+                                           rule_wrappers : Bool = false) : Tuple(Array(Decoration), Array(BlueprintDecl))
       deco_tag = decoration_options_tag(router_names, extra_attributes)
+      deco_tag += "|rw" if rule_wrappers
       bp_tag = module_names.join(",")
       deco_key = ExtractionResultCache.key(source, "decorations", deco_tag)
       bp_key = ExtractionResultCache.key(source, "blueprints", bp_tag)
@@ -195,7 +211,7 @@ module Noir
       decorations = cached_deco || [] of Decoration
       blueprints = cached_bp || [] of BlueprintDecl
       Noir::TreeSitter.parse_python(source) do |root|
-        extract_decorations_from(root, source, router_names, extra_attributes, decorations) unless cached_deco
+        extract_decorations_from(root, source, router_names, extra_attributes, decorations, rule_wrappers: rule_wrappers) unless cached_deco
         extract_blueprints_from(root, source, module_names, blueprints) unless cached_bp
       end
 
@@ -218,12 +234,116 @@ module Noir
       "#{routers}|#{extras}"
     end
 
+    REQUEST_PARAM_ATTRIBUTES = {"query_params" => "query", "headers" => "header", "cookies" => "cookie"}
+
+    # Request/dict reads are AST expressions: examples in strings and
+    # comments must not become parameters. Cache each handler's result.
+    def extract_request_params(source : String, name : String, *, dictionary : Bool = false,
+                               direct_json_method : String? = nil) : Array(Tuple(String, String))
+      key = ExtractionResultCache.key(source, "request_params:#{dictionary}:#{name}:#{direct_json_method}")
+      ExtractionResultCache.fetch(@@request_param_memo, key, @@memo_mutex) do
+        json = [] of Tuple(String, String)
+        attributes = [] of Tuple(String, String)
+        dicts = Set(String).new
+        dicts << name if dictionary
+        Noir::TreeSitter.parse_python(source) do |root|
+          unless dictionary
+            Noir::TreeSitter.walk(root) do |node|
+              next unless Noir::TreeSitter.node_type(node) == "assignment"
+              left = Noir::TreeSitter.field(node, "left") || next
+              right = Noir::TreeSitter.field(node, "right") || next
+              next unless Noir::TreeSitter.node_type(left) == "identifier"
+              right = Noir::TreeSitter.first_named_child(right) || next if Noir::TreeSitter.node_type(right) == "await"
+              next unless Noir::TreeSitter.node_type(right) == "call"
+              function = Noir::TreeSitter.field(right, "function") || next
+              next unless Noir::TreeSitter.node_type(function) == "attribute"
+              receiver = Noir::TreeSitter.field(function, "object") || next
+              method = Noir::TreeSitter.field(function, "attribute") || next
+              if Noir::TreeSitter.node_text(receiver, source) == name && Noir::TreeSitter.node_text(method, source) == "json"
+                dicts << Noir::TreeSitter.node_text(left, source)
+              end
+            end
+          end
+
+          Noir::TreeSitter.walk(root) do |node|
+            method = ""
+            case Noir::TreeSitter.node_type(node)
+            when "subscript"
+              receiver = Noir::TreeSitter.field(node, "value")
+              argument = Noir::TreeSitter.field(node, "subscript")
+            when "call"
+              function = Noir::TreeSitter.field(node, "function") || next
+              next unless Noir::TreeSitter.node_type(function) == "attribute"
+              attr = Noir::TreeSitter.field(function, "attribute") || next
+              method = Noir::TreeSitter.node_text(attr, source)
+              next unless method.in?("get", "getlist")
+              receiver = Noir::TreeSitter.field(function, "object")
+              args = Noir::TreeSitter.field(node, "arguments") || next
+              argument = Noir::TreeSitter.first_named_arg(args)
+            else
+              next
+            end
+            next unless receiver && argument
+            type = request_param_type(receiver, source, name, dicts, dictionary, direct_json_method) || next
+            param = request_param_key(argument, source) || next
+            next if type == "json" && method == "getlist"
+            (type == "json" ? json : attributes) << {param, type}
+          end
+        end
+        json.concat(attributes).uniq!
+      end
+    end
+
+    private def request_param_type(receiver : LibTreeSitter::TSNode, source : String, name : String,
+                                   dicts : Set(String), dictionary : Bool, direct_json_method : String?) : String?
+      receiver = Noir::TreeSitter.unwrap_expression(receiver)
+      if Noir::TreeSitter.node_type(receiver) == "identifier"
+        return "json" if dicts.includes?(Noir::TreeSitter.node_text(receiver, source))
+      elsif !dictionary
+        if direct_json_method && Noir::TreeSitter.node_type(receiver) == "call"
+          function = Noir::TreeSitter.field(receiver, "function") || return
+          return unless Noir::TreeSitter.node_type(function) == "attribute"
+          object = Noir::TreeSitter.field(function, "object") || return
+          attr = Noir::TreeSitter.field(function, "attribute") || return
+          return "json" if Noir::TreeSitter.node_text(object, source) == name && Noir::TreeSitter.node_text(attr, source) == direct_json_method
+        end
+        return unless Noir::TreeSitter.node_type(receiver) == "attribute"
+        object = Noir::TreeSitter.field(receiver, "object") || return
+        attr = Noir::TreeSitter.field(receiver, "attribute") || return
+        if Noir::TreeSitter.node_text(object, source) == name
+          return REQUEST_PARAM_ATTRIBUTES[Noir::TreeSitter.node_text(attr, source)]?
+        end
+      end
+      nil
+    end
+
+    private def request_param_key(node : LibTreeSitter::TSNode, source : String) : String?
+      case Noir::TreeSitter.node_type(node)
+      when "string"
+        visited = false
+        Noir::TreeSitter.each_named_child(node) do |child|
+          visited = true
+          return if Noir::TreeSitter.node_type(child) == "interpolation"
+        end
+        return unless visited
+        decode_string(node, source)
+      when "concatenated_string"
+        parts = [] of String
+        Noir::TreeSitter.each_named_child(node) { |child| parts << (request_param_key(child, source) || return) }
+        parts.join unless parts.empty?
+      when "parenthesized_expression"
+        Noir::TreeSitter.first_named_child(node).try do |child|
+          Noir::TreeSitter.descend { request_param_key(child, source) }
+        end
+      end
+    end
+
     # A `<receiver>.<attribute>(...)` call: positional arguments (string
     # literals decoded, anything else as source text) and keywords.
     # `literals` names the string arguments: keyword names, and `#<index>`
-    # for positional ones.
+    # for positional ones. `receiver` is the source text before `.<attribute>`.
     record AttributeCall, attribute : String, args : Array(String), keywords : Hash(String, String),
-      literals : Set(String) = Set(String).new
+      literals : Set(String) = Set(String).new, receiver : String = ""
 
     # Every `<x>.<attribute>(...)` call whose attribute is in `attributes`
     # — mount calls such as `app.include_router(router, prefix="/v1")`.
@@ -257,7 +377,8 @@ module Noir
               args << argument_text(arg, source)
             end
           end
-          calls << AttributeCall.new(name, args, keywords, literals)
+          receiver = Noir::TreeSitter.field(function, "object").try { |object| Noir::TreeSitter.node_text(object, source) } || ""
+          calls << AttributeCall.new(name, args, keywords, literals, receiver)
         end
       end
       calls
@@ -267,22 +388,468 @@ module Noir
       Noir::TreeSitter.node_type(node) == "string" ? decode_string(node, source) : Noir::TreeSitter.node_text(node, source)
     end
 
+    # A plain name bound by `name = <value>` / `name: T = <value>` or by a
+    # parameter. `scope_row` is the 0-based row of the function whose local it
+    # is, -1 at module level. `callee` is the last segment of the called name
+    # when the value is a call (`fastmcp.FastMCP(...)` -> "FastMCP"), else empty.
+    record NameBinding, name : String, callee : String, scope_row : Int32
+
+    # Every plain-name binding in `source`. Comments and docstrings bind nothing.
+    def extract_name_bindings(source : String) : Array(NameBinding)
+      bindings = [] of NameBinding
+      Noir::TreeSitter.parse_python(source) do |root|
+        Noir::TreeSitter.walk(root) do |node|
+          case Noir::TreeSitter.node_type(node)
+          when "assignment"
+            left = Noir::TreeSitter.field(node, "left")
+            next unless left && Noir::TreeSitter.node_type(left) == "identifier"
+            callee = ""
+            right = Noir::TreeSitter.field(node, "right")
+            if right && Noir::TreeSitter.node_type(right) == "call" && (function = Noir::TreeSitter.field(right, "function"))
+              callee = Noir::TreeSitter.node_text(function, source).split(".").last
+            end
+            bindings << NameBinding.new(Noir::TreeSitter.node_text(left, source), callee, enclosing_function_rows(node).first? || -1)
+          when "parameters"
+            row = enclosing_function_rows(node).first? || -1
+            Noir::TreeSitter.each_named_child(node) do |param|
+              name_node = Noir::TreeSitter.node_type(param) == "identifier" ? param : (Noir::TreeSitter.field(param, "name") || Noir::TreeSitter.first_named_child(param))
+              next unless name_node && Noir::TreeSitter.node_type(name_node) == "identifier"
+              bindings << NameBinding.new(Noir::TreeSitter.node_text(name_node, source), "", row)
+            end
+          end
+        end
+      end
+      bindings
+    end
+
+    def enclosing_function_rows(node : LibTreeSitter::TSNode) : Array(Int32)
+      rows = [] of Int32
+      current = Noir::TreeSitter.parent(node)
+      while current
+        rows << Noir::TreeSitter.node_start_row(current) if Noir::TreeSitter.node_type(current) == "function_definition"
+        current = Noir::TreeSitter.parent(current)
+      end
+      rows
+    end
+
+    # A value a loop target binds: its source text (a plain string literal
+    # normalized to `"..."`, anything compound parenthesized), the string
+    # when it is one, and the items of a tuple, list or dict pair.
+    record LoopValue, text : String, string : String?, parts : Array(LoopValue)?
+
+    LOOP_ITERATION_LIMIT = 512
+    LOOP_EXITS           = %w[continue_statement break_statement return_statement raise_statement]
+    LOOP_SCOPES          = %w[lambda list_comprehension set_comprehension dictionary_comprehension generator_expression named_expression]
+    LOOP_ATOMS           = %w[string concatenated_string identifier attribute call subscript list tuple set dictionary integer float true false none parenthesized_expression]
+
+    # Each call statement that sits directly in the body of `for` loops over
+    # literal tables, keyed by its 0-based row and byte column (so calls
+    # sharing a row keep their own iterations), as one call text per
+    # iteration with the loop targets replaced by the element source
+    # (`app.add(p, h)` over `[("/a", ha)]` -> `app.add("/a", ha)`). A table
+    # is an inline list, tuple or set, a dict's `.items()`, or a name bound
+    # once to one and used nowhere else but loops; `imported` returns the
+    # literal for a name the file only imports. A loop that can skip the
+    # call or rebinds a name it uses is not read; an outer loop that cannot
+    # be read drops every iteration when the call reads its targets.
+    def loop_bound_calls(source : String, &imported : String -> String?) : Hash(Tuple(Int32, Int32), Array(String))
+      calls = {} of Tuple(Int32, Int32) => Array(String)
+      return calls unless source.includes?("for ")
+      TreeSitter.parse_python(source) do |root|
+        TreeSitter.walk(root) do |node|
+          next unless TreeSitter.node_type(node) == "expression_statement"
+          next unless (call = TreeSitter.first_named_child(node)) && TreeSitter.node_type(call) == "call"
+          texts = loop_iterations(root, node, call, source, imported)
+          point = LibTreeSitter.ts_node_start_point(call)
+          calls[{point.row.to_i, point.column.to_i}] = texts unless texts.empty?
+        end
+      end
+      calls
+    end
+
+    def loop_bound_calls(source : String) : Hash(Tuple(Int32, Int32), Array(String))
+      loop_bound_calls(source) { |_| nil.as(String?) }
+    end
+
+    # The literal the module-level `name` in `source` is bound to, when that
+    # one assignment is its only binding and nothing but loops reads it.
+    def module_table_literal(source : String, name : String) : String?
+      return unless source.includes?(name)
+      text = nil.as(String?)
+      TreeSitter.parse_python(source) do |root|
+        text = table_literal(root, name, source, nil) { |_| nil.as(String?) }
+      end
+      text
+    end
+
+    private def loop_iterations(root, statement, call, source, imported) : Array(String)
+      none = [] of String
+      args = TreeSitter.field(call, "arguments") || return none
+      function = TreeSitter.field(call, "function") || return none
+      chain = [] of Tuple(LibTreeSitter::TSNode, LibTreeSitter::TSNode, LibTreeSitter::TSNode)
+      child = statement
+      while (block = TreeSitter.parent(child)) && TreeSitter.node_type(block) == "block" &&
+            (loop_node = TreeSitter.parent(block)) && TreeSitter.node_type(loop_node) == "for_statement"
+        chain << {loop_node, block, child}
+        child = loop_node
+      end
+      return none if chain.empty?
+      # The loop targets the call reads: rebinding one of them in a body
+      # would make the substituted text wrong.
+      targets = chain.flat_map { |entry| TreeSitter.field(entry[0], "left").try { |t| loop_target_names(t, source) } || [] of String }
+      used = Set(String).new
+      TreeSitter.walk(args) { |n| used << TreeSitter.node_text(n, source) if TreeSitter.node_type(n) == "identifier" && targets.includes?(TreeSitter.node_text(n, source)) }
+      return none if used.empty?
+      envs = [{} of String => LoopValue]
+      chain.each do |entry|
+        level = loop_level(root, entry[0], entry[1], entry[2], used, source, imported) || return none
+        envs = level.flat_map { |outer| envs.map { |inner| outer.merge(inner) } }
+        return none if envs.size > LOOP_ITERATION_LIMIT
+      end
+      head = TreeSitter.node_text(function, source)
+      envs.map { |env| "#{head}#{substitute_args(args, env, source) || return none}".gsub(/\s*\n\s*/, " ") }.uniq!
+    end
+
+    # One environment per iteration of `loop_node` that reaches `child`, nil
+    # when its targets, its table or the statements around `child` in its
+    # body are not read. An exit before `child` can skip any row; one after
+    # it ends the loop, so only the first row is certain. A loop whose
+    # targets the call does not read binds nothing.
+    private def loop_level(root, loop_node, block, child, used, source, imported) : Array(Hash(String, LoopValue))?
+      target = TreeSitter.field(loop_node, "left") || return
+      names = loop_target_names(target, source) || return
+      before = true
+      bad = false
+      stop = false
+      TreeSitter.each_named_child(block) do |statement|
+        rest = statement
+        if same_node?(statement, child)
+          before = false
+          # An inner loop's `else` runs after it, in this loop's body.
+          rest = TreeSitter.field(statement, "alternative") || next
+        end
+        TreeSitter.walk(rest) do |n|
+          exits = LOOP_EXITS.includes?(TreeSitter.node_type(n))
+          bad ||= before && exits
+          stop ||= exits
+          bad ||= loop_bound_names(n, source).any? { |name| used.includes?(name) && (before || !names.includes?(name)) }
+        end
+      end
+      return if bad
+      return [{} of String => LoopValue] unless names.any? { |name| used.includes?(name) }
+      values = loop_table(root, loop_node, source, imported) || return
+      values = values.first(1) if stop
+      single = TreeSitter.node_type(target) == "identifier"
+      values.map do |value|
+        next {names[0] => value} if single
+        parts = value.parts
+        return unless parts && parts.size == names.size
+        names.zip(parts).to_h
+      end
+    end
+
+    private def loop_target_names(target, source) : Array(String)?
+      case TreeSitter.node_type(target)
+      when "identifier"
+        [TreeSitter.node_text(target, source)]
+      when "pattern_list", "tuple_pattern", "list_pattern"
+        names = [] of String
+        TreeSitter.each_named_child(target) do |n|
+          return unless TreeSitter.node_type(n) == "identifier"
+          names << TreeSitter.node_text(n, source)
+        end
+        names unless names.empty? || names.uniq.size != names.size
+      end
+    end
+
+    # Names `node` itself binds (assignment and loop targets, walrus, `as`,
+    # `global`, imports, `del`, nested definitions).
+    private def loop_bound_names(node, source) : Array(String)
+      binder = case TreeSitter.node_type(node)
+               when "assignment", "augmented_assignment", "for_statement", "for_in_clause" then TreeSitter.field(node, "left")
+               when "named_expression", "function_definition", "class_definition"          then TreeSitter.field(node, "name")
+               when "as_pattern"                                                           then TreeSitter.field(node, "alias")
+               when "global_statement", "nonlocal_statement", "delete_statement", "import_statement", "import_from_statement"
+                 node
+               end
+      names = [] of String
+      binder.try { |b| TreeSitter.walk(b) { |n| names << TreeSitter.node_text(n, source) if TreeSitter.node_type(n) == "identifier" } }
+      names
+    end
+
+    # The elements the loop's iterable yields: a literal list/tuple/set, a
+    # dict literal's `.items()` as pairs, or the same through a table name.
+    private def loop_table(root, loop_node, source, imported) : Array(LoopValue)?
+      iterable = TreeSitter.field(loop_node, "right") || return
+      items = false
+      if TreeSitter.node_type(iterable) == "call" && (function = TreeSitter.field(iterable, "function")) &&
+         TreeSitter.node_type(function) == "attribute" && TreeSitter.field(function, "attribute").try { |a| TreeSitter.node_text(a, source) } == "items" &&
+         TreeSitter.field(iterable, "arguments").try { |a| TreeSitter.named_arg_count(a) } == 0
+        iterable = TreeSitter.field(function, "object") || return
+        items = true
+      end
+      return table_values(iterable, source, items) unless TreeSitter.node_type(iterable) == "identifier"
+      literal = table_literal(root, TreeSitter.node_text(iterable, source), source, loop_node) { |name| imported.call(name) } || return
+      values = nil.as(Array(LoopValue)?)
+      TreeSitter.parse_python(literal) do |table_root|
+        statement = TreeSitter.first_named_child(table_root)
+        node = statement.try { |s| TreeSitter.first_named_child(s) }
+        values = table_values(node, literal, items) if node && !TreeSitter.node_has_error?(table_root)
+      end
+      values
+    end
+
+    private def table_values(node, source, items) : Array(LoopValue)?
+      return unless TreeSitter.node_type(node).in?(items ? %w[dictionary] : %w[list tuple set])
+      values = [] of LoopValue
+      TreeSitter.each_named_arg(node) do |element|
+        if items
+          return unless TreeSitter.node_type(element) == "pair" && (key = TreeSitter.field(element, "key")) && (value = TreeSitter.field(element, "value"))
+          values << LoopValue.new(TreeSitter.node_text(element, source), nil, [loop_value(key, source) || return, loop_value(value, source) || return])
+        else
+          values << (loop_value(element, source) || return)
+        end
+      end
+      values
+    end
+
+    private def loop_value(node, source) : LoopValue?
+      return if TreeSitter.node_type(node).ends_with?("splat")
+      comment = false
+      TreeSitter.walk(node) { |n| comment ||= TreeSitter.node_type(n) == "comment" }
+      return if comment
+      inner = TreeSitter.unwrap_expression(node)
+      parts = nil.as(Array(LoopValue)?)
+      if TreeSitter.node_type(inner).in?("tuple", "list")
+        list = [] of LoopValue
+        TreeSitter.each_named_arg(inner) { |e| list << (loop_value(e, source) || return) }
+        parts = list
+      end
+      string = string_literal(inner, source)
+      text = TreeSitter.node_text(node, source).gsub(/\s*\n\s*/, " ")
+      if string && !string.matches?(/["\\\n]/)
+        text = %("#{string}")
+      elsif !LOOP_ATOMS.includes?(TreeSitter.node_type(node))
+        text = "(#{text})"
+      end
+      LoopValue.new(text, string, parts)
+    end
+
+    # The literal `name` is bound to: its one assignment in this file, at
+    # module level or earlier in the loop's own function, else what
+    # `imported` returns for a name the file only imports. Nil when the
+    # name is used anywhere but that binding, imports and loop headers.
+    private def table_literal(root, name, source, loop_node, &imported : String -> String?) : String?
+      assignments = [] of LibTreeSitter::TSNode
+      imports = 0
+      bad = false
+      TreeSitter.walk(root) do |n|
+        next unless TreeSitter.node_type(n) == "identifier" && TreeSitter.node_text(n, source) == name
+        parent = TreeSitter.parent(n) || next
+        case TreeSitter.node_type(parent)
+        when "attribute"        then next if field_node?(parent, "attribute", n)
+        when "keyword_argument" then next if field_node?(parent, "name", n)
+        when "assignment"
+          next assignments << parent if field_node?(parent, "left", n)
+        end
+        if (holder = TreeSitter.parent(parent)) && (TreeSitter.node_type(parent).starts_with?("import") || TreeSitter.node_type(holder).starts_with?("import"))
+          imports += 1
+        elsif !loop_header_table?(parent, n)
+          bad = true
+        end
+      end
+      return if bad
+      if assignments.size == 1 && imports == 0
+        assignment = assignments[0]
+        statement = TreeSitter.parent(assignment) || return
+        holder = TreeSitter.parent(statement) || return
+        scope = enclosing_function_rows(assignment).first? || -1
+        loop_scope = loop_node ? (enclosing_function_rows(loop_node).first? || -1) : -1
+        return unless TreeSitter.node_type(statement) == "expression_statement" && (scope == -1 || scope == loop_scope)
+        return if loop_node && scope == loop_scope && TreeSitter.node_start_row(assignment) >= TreeSitter.node_start_row(loop_node)
+        return unless TreeSitter.node_type(holder) == "module" || TreeSitter.parent(holder).try { |f| TreeSitter.node_type(f) == "function_definition" }
+        TreeSitter.field(assignment, "right").try { |right| TreeSitter.node_text(right, source) }
+      elsif assignments.empty? && imports == 1 && loop_node
+        imported.call(name)
+      end
+    end
+
+    # Whether `n` (a child of `parent`) is a `for` loop's table, as itself or
+    # as the receiver of its `.items()`.
+    private def loop_header_table?(parent, n) : Bool
+      node = n
+      if TreeSitter.node_type(parent) == "attribute" && field_node?(parent, "object", n)
+        call = TreeSitter.parent(parent)
+        return false unless call && TreeSitter.node_type(call) == "call"
+        node = call
+      end
+      header = TreeSitter.parent(node)
+      !!header && TreeSitter.node_type(header) == "for_statement" && field_node?(header, "right", node)
+    end
+
+    # `args` with each bound identifier replaced by its value's text and an
+    # f-string field naming a bound string by that string. Keyword and
+    # attribute names, and nested scopes (lambdas, comprehensions), stay as
+    # written. Nil when an f-string field uses a bound name it cannot fill.
+    private def substitute_args(args, env, source) : String?
+      edits = [] of Tuple(Int32, Int32, String)
+      bad = false
+      TreeSitter.walk(args) do |n|
+        start, finish = node_span(n)
+        next if (last = edits.last?) && start < last[1]
+        type = TreeSitter.node_type(n)
+        if type == "comment"
+          edits << {start, finish, ""}
+        elsif LOOP_SCOPES.includes?(type)
+          edits << {start, finish, TreeSitter.node_text(n, source)}
+        elsif type == "interpolation"
+          expression = TreeSitter.first_named_child(n)
+          value = expression.try { |e| env[TreeSitter.node_text(e, source)]? if TreeSitter.node_type(e) == "identifier" }
+          inside = false
+          TreeSitter.walk(n) { |i| inside ||= TreeSitter.node_type(i) == "identifier" && env.has_key?(TreeSitter.node_text(i, source)) }
+          string = value.try(&.string)
+          if string && TreeSitter.named_arg_count(n) == 1 && !string.matches?(/[{}'"\\\n]/)
+            edits << {start, finish, string}
+          elsif inside
+            bad = true
+          else
+            edits << {start, finish, TreeSitter.node_text(n, source)}
+          end
+        elsif type == "identifier" && (value = env[TreeSitter.node_text(n, source)]?)
+          parent = TreeSitter.parent(n)
+          next if parent && (field_node?(parent, "name", n) || field_node?(parent, "attribute", n))
+          edits << {start, finish, value.text}
+        end
+      end
+      return if bad
+      base, stop = node_span(args)
+      String.build do |io|
+        position = base
+        edits.each do |start, finish, text|
+          io << source.byte_slice(position, start - position) << text
+          position = finish
+        end
+        io << source.byte_slice(position, stop - position)
+      end
+    end
+
+    private def node_span(node) : Tuple(Int32, Int32)
+      {LibTreeSitter.ts_node_start_byte(node).to_i, LibTreeSitter.ts_node_end_byte(node).to_i}
+    end
+
+    private def same_node?(a, b) : Bool
+      node_span(a) == node_span(b) && TreeSitter.node_type(a) == TreeSitter.node_type(b)
+    end
+
+    private def field_node?(parent, name, node) : Bool
+      TreeSitter.field(parent, name).try { |f| same_node?(f, node) } || false
+    end
+
+    # The string constants `source` binds at module level, by name.
+    def module_string_constants(source : String) : Hash(String, String)
+      strings = NO_STRINGS
+      Noir::TreeSitter.parse_python(source) { |root| strings = module_strings(root, source) }
+      strings
+    end
+
+    # The `url_prefix=` of the call statement `call_source`, evaluated with
+    # the names in `strings`; nil when the call has none or it cannot be read.
+    def call_url_prefix(call_source : String, strings : Hash(String, String)) : String?
+      prefix = nil
+      Noir::TreeSitter.parse_python(call_source) do |root|
+        Noir::TreeSitter.walk(root) do |node|
+          prefix ||= extract_url_prefix(node, call_source, strings) if Noir::TreeSitter.node_type(node) == "call"
+        end
+      end
+      prefix
+    end
+
     # Walk the `call` node's arguments and return the string value of
-    # the `url_prefix` keyword if present, `""` otherwise.
-    private def extract_url_prefix(call_node : LibTreeSitter::TSNode, source : String) : String
+    # the `url_prefix` keyword; nil when it is absent or not a string
+    # expression `static_string` reads.
+    private def extract_url_prefix(call_node : LibTreeSitter::TSNode, source : String, strings : Hash(String, String)) : String?
       args = Noir::TreeSitter.field(call_node, "arguments")
-      return "" unless args
+      return unless args
       Noir::TreeSitter.each_named_child(args) do |arg|
         next unless Noir::TreeSitter.node_type(arg) == "keyword_argument"
         key = Noir::TreeSitter.field(arg, "name")
         val = Noir::TreeSitter.field(arg, "value")
         next unless key && val
         next unless Noir::TreeSitter.node_text(key, source) == "url_prefix"
-        if Noir::TreeSitter.node_type(val) == "string"
-          return decode_string(val, source)
+        return static_string(val, source, strings)
+      end
+      nil
+    end
+
+    NO_STRINGS = {} of String => String
+
+    # Module-level `NAME = <string expression>` bindings, read top down so a
+    # constant can build on an earlier one (`USERS = API + "/users"`). A name
+    # bound twice is left out: which value is live is not known.
+    def module_strings(root : LibTreeSitter::TSNode, source : String) : Hash(String, String)
+      strings = {} of String => String
+      return strings unless source.includes?('=')
+      seen = Set(String).new
+      Noir::TreeSitter.each_named_child(root) do |statement|
+        next unless Noir::TreeSitter.node_type(statement) == "expression_statement"
+        assignment = Noir::TreeSitter.first_named_child(statement)
+        next unless assignment && Noir::TreeSitter.node_type(assignment) == "assignment"
+        left = Noir::TreeSitter.field(assignment, "left")
+        right = Noir::TreeSitter.field(assignment, "right")
+        next unless left && right && Noir::TreeSitter.node_type(left) == "identifier"
+        name = Noir::TreeSitter.node_text(left, source)
+        unless seen.add?(name)
+          strings.delete(name)
+          next
+        end
+        if value = static_string(right, source, strings)
+          strings[name] = value
         end
       end
-      ""
+      strings
+    end
+
+    # Read quoted Python strings without treating f-strings or bytes as names.
+    def string_literal(node : LibTreeSitter::TSNode, source : String) : String?
+      node = Noir::TreeSitter.unwrap_expression(node)
+      case Noir::TreeSitter.node_type(node)
+      when "string"
+        start = Noir::TreeSitter.first_named_child(node) || return
+        prefix = Noir::TreeSitter.node_text(start, source).split(/['"]/, 2).first
+        decode_string(node, source) unless prefix.matches?(/[fb]/i)
+      when "concatenated_string"
+        parts = [] of String
+        Noir::TreeSitter.each_named_arg(node) { |part| parts << (string_literal(part, source) || return) }
+        parts.join
+      end
+    end
+
+    # The value of a string expression: a literal, an f-string, a name (plain
+    # or dotted) in `strings`, or those joined by `+` or adjacency. Nil when
+    # a part is not one of these.
+    private def static_string(node : LibTreeSitter::TSNode, source : String, strings : Hash(String, String)) : String?
+      case Noir::TreeSitter.node_type(node)
+      when "string"
+        decode_string(node, source, strings)
+      when "identifier", "attribute"
+        strings[Noir::TreeSitter.node_text(node, source)]?
+      when "parenthesized_expression"
+        Noir::TreeSitter.first_named_child(node).try { |inner| static_string(inner, source, strings) }
+      when "concatenated_string"
+        parts = [] of String
+        Noir::TreeSitter.each_named_child(node) do |part|
+          parts << (static_string(part, source, strings) || return)
+        end
+        parts.join
+      when "binary_operator"
+        operator = Noir::TreeSitter.field(node, "operator")
+        left = Noir::TreeSitter.field(node, "left")
+        right = Noir::TreeSitter.field(node, "right")
+        return unless operator && left && right && Noir::TreeSitter.node_text(operator, source) == "+"
+        head = static_string(left, source, strings) || return
+        tail = static_string(right, source, strings) || return
+        head + tail
+      end
     end
 
     # ---- private helpers --------------------------------------------------
@@ -294,7 +861,9 @@ module Noir
                                     sink : Array(Decoration),
                                     bare_route : Bool = false,
                                     pathless : Bool = false,
-                                    bare_routers : Array(String)? = nil)
+                                    bare_routers : Array(String)? = nil,
+                                    rule_wrappers : Bool = false,
+                                    strings : Hash(String, String) = NO_STRINGS)
       # A decorated_definition has one or more `decorator` named children
       # followed by a `function_definition` / `class_definition` in the
       # `definition` field.
@@ -304,6 +873,7 @@ module Noir
       if def_node && (name_node = Noir::TreeSitter.field(def_node, "name"))
         def_name = Noir::TreeSitter.node_text(name_node, source)
       end
+      scope_rows = enclosing_function_rows(deco_def)
 
       Noir::TreeSitter.each_named_child(deco_def) do |child|
         next unless Noir::TreeSitter.node_type(child) == "decorator"
@@ -314,12 +884,12 @@ module Noir
             next unless bare_routers && Noir::TreeSitter.node_type(ident) == "identifier"
             name = Noir::TreeSitter.node_text(ident, source)
             next unless bare_routers.includes?(name)
-            sink << Decoration.new(name, "route", "", ["GET"], Noir::TreeSitter.node_start_row(child), def_line, def_name, [""])
+            sink << Decoration.new(name, "route", "", ["GET"], Noir::TreeSitter.node_start_row(child), def_line, def_name, [""], scope_rows: scope_rows)
           end
           next
         end
-        if deco = decode_route_call(call, source, router_names, extra_attributes, bare_route, pathless, bare_routers)
-          router_name, attribute_name, paths, methods, keywords = deco
+        if deco = decode_route_call(call, source, router_names, extra_attributes, bare_route, pathless, bare_routers, rule_wrappers, strings)
+          router_name, attribute_name, paths, methods, keywords, rule_wrapper = deco
           sink << Decoration.new(
             router_name,
             attribute_name,
@@ -330,6 +900,8 @@ module Noir
             def_name,
             paths,
             keywords,
+            rule_wrapper,
+            scope_rows,
           )
         end
       end
@@ -356,14 +928,18 @@ module Noir
 
     # Given a `call` node that represents `<router>.<method>(...)` or
     # `<router>.route(...)`, returns {router_name, attribute, paths,
-    # methods, keywords} or nil.
-    private def decode_route_call(call : LibTreeSitter::TSNode,
-                                  source : String,
-                                  router_names : Array(String)?,
-                                  extra_attributes : Hash(String, String)? = nil,
-                                  bare_route : Bool = false,
-                                  pathless : Bool = false,
-                                  bare_routers : Array(String)? = nil) : Tuple(String, String, Array(String), Array(String), Hash(String, String))?
+    # methods, keywords} or nil. Callers resolving dotted receivers may opt
+    # in once they have checked the receiver's binding.
+    def decode_route_call(call : LibTreeSitter::TSNode,
+                          source : String,
+                          router_names : Array(String)?,
+                          extra_attributes : Hash(String, String)? = nil,
+                          bare_route : Bool = false,
+                          pathless : Bool = false,
+                          bare_routers : Array(String)? = nil,
+                          rule_wrappers : Bool = false,
+                          strings : Hash(String, String) = NO_STRINGS,
+                          dotted_receiver : Bool = false) : Tuple(String, String, Array(String), Array(String), Hash(String, String), String)?
       function = Noir::TreeSitter.field(call, "function")
       return unless function
 
@@ -380,7 +956,7 @@ module Noir
         object = Noir::TreeSitter.field(function, "object")
         attribute = Noir::TreeSitter.field(function, "attribute")
         return unless object && attribute
-        return unless Noir::TreeSitter.node_type(object) == "identifier"
+        return unless Noir::TreeSitter.node_type(object) == "identifier" || (dotted_receiver && Noir::TreeSitter.node_type(object) == "attribute")
         return unless Noir::TreeSitter.node_type(attribute) == "identifier"
 
         router_name = Noir::TreeSitter.node_text(object, source)
@@ -417,15 +993,22 @@ module Noir
       # is instead of as a path.
       positional_strings = [] of String
       positional_methods = [] of String
+      wrapped = nil
       Noir::TreeSitter.each_named_child(args) do |arg|
         case Noir::TreeSitter.node_type(arg)
-        when "string"
-          positional_strings << decode_string(arg, source)
+        when "string", "identifier", "concatenated_string", "binary_operator"
+          # A path spelled as a module constant (`@bp.route(DOWNLOAD_PATH)`)
+          # or built from one is the string it evaluates to.
+          static_string(arg, source, strings).try { |value| positional_strings << value }
+        when "call"
+          # `route(org_scoped_rule("/login"))`: a one-string call as the
+          # leading positional argument.
+          wrapped ||= wrapped_rule(arg, source) if rule_wrappers && positional_strings.empty?
         when "list"
           # `@http.route(["/shop", "/shop/page/<int:page>"])` — one handler,
           # several paths. Only the first list counts.
           if list_paths.empty?
-            list_paths = decode_path_list(arg, source)
+            list_paths = decode_path_list(arg, source, strings)
             # A positional verb list (`route(PATH, ["GET", "POST"])` in
             # Bottle, Sanic and Lambda Powertools) is the methods.
             positional_methods = decode_method_list(arg, source) if list_paths.empty?
@@ -438,22 +1021,28 @@ module Noir
           keywords[key] = Noir::TreeSitter.node_type(value) == "string" ? decode_string(value, source) : Noir::TreeSitter.node_text(value, source)
           # Odoo's `route=` keyword takes a path or a list of paths.
           if key == "route" && list_paths.empty? && Noir::TreeSitter.node_type(value) == "list"
-            list_paths = decode_path_list(value, source)
+            list_paths = decode_path_list(value, source, strings)
           end
           # `methods=` (Flask / Sanic) / `method=` (Bottle).
           # `decode_method_list` handles a list or a bare string.
           if key == "methods" || key == "method"
             methods = decode_method_list(value, source)
           elsif (key == "path" || key == "rule" || key == "uri" || key == "route") && path.empty? &&
-                Noir::TreeSitter.node_type(value) == "string"
+                (keyword_path = static_string(value, source, strings))
             # `path=`/`rule=`/`uri=` keyword forms — FastAPI's
             # `@app.get(path="/x")`, Bottle's `@app.route(path="/x")`,
             # Sanic / aiohttp variants. Only accept the keyword if no
             # positional path has been seen, so a stray `path=` kwarg
             # later in the call can't overwrite a real positional.
-            path = decode_string(value, source)
+            path = keyword_path
           end
         end
+      end
+
+      rule_wrapper = ""
+      if wrapped && path.empty? && positional_strings.empty? && list_paths.empty?
+        rule_wrapper, wrapped_path = wrapped
+        positional_strings << wrapped_path
       end
 
       leading_verb = nil
@@ -472,7 +1061,9 @@ module Noir
         end
       end
 
-      return if path.empty? && !pathless
+      # An explicit empty string (`@ns.route("")`, `@bp.get("")`) is the
+      # router's own prefix, not a missing path.
+      return if path.empty? && !pathless && positional_strings.first? != ""
 
       # `route(PATH, "POST")` — a bare verb after the path is the method.
       if methods.empty? && positional_methods.empty? && !leading_verb &&
@@ -488,7 +1079,23 @@ module Noir
         end
       end
       paths = list_paths.size > 1 && path == list_paths.first ? list_paths : [path]
-      {router_name, attr_name, paths, methods, keywords}
+      {router_name, attr_name, paths, methods, keywords, rule_wrapper}
+    end
+
+    # `{function, path}` for a `name("/path")` / `mod.name("/path")` call
+    # whose only argument is a string literal.
+    private def wrapped_rule(call : LibTreeSitter::TSNode, source : String) : Tuple(String, String)?
+      function = Noir::TreeSitter.field(call, "function") || return
+      return unless Noir::TreeSitter.node_type(function).in?("identifier", "attribute")
+      args = Noir::TreeSitter.field(call, "arguments") || return
+      only = nil
+      count = 0
+      Noir::TreeSitter.each_named_child(args) do |arg|
+        count += 1
+        only = arg
+      end
+      return unless count == 1 && only && Noir::TreeSitter.node_type(only) == "string"
+      {Noir::TreeSitter.node_text(function, source), decode_string(only, source)}
     end
 
     # Decodes a `string` node's content. Python strings are parsed as
@@ -496,7 +1103,8 @@ module Noir
     # We concatenate every `string_content` child — handles implicit
     # concatenation inside one literal (`"foo" "bar"` is a separate story
     # at the argument level, not here).
-    private def decode_string(string_node : LibTreeSitter::TSNode, source : String) : String
+    private def decode_string(string_node : LibTreeSitter::TSNode, source : String,
+                              strings : Hash(String, String) = NO_STRINGS) : String
       # Walk the string's children. A regular Python string has one
       # `string_content` child; an f-string interleaves
       # `string_content` with `interpolation` nodes. Pre-fix, the
@@ -518,9 +1126,11 @@ module Noir
             io << Noir::TreeSitter.node_text(child, source)
           when "interpolation"
             # Source text of an interpolation includes the braces
-            # (`{VERSION}` / `{user.id}`) — write it back verbatim
+            # (`{VERSION}` / `{user.id}`). A field naming a module
+            # string is that string; any other is written back verbatim
             # so the placeholder shape is preserved.
-            io << Noir::TreeSitter.node_text(child, source)
+            field = Noir::TreeSitter.node_text(child, source)
+            io << (strings[field[1...-1].strip]? || field)
           end
         end
       end
@@ -530,10 +1140,11 @@ module Noir
     # String elements of a list of paths. Bottle and Sanic take a list of
     # verbs positionally (`@app.route(PATH, ["GET", "POST"])`); a list whose
     # first element is a bare verb is that, not paths.
-    private def decode_path_list(list : LibTreeSitter::TSNode, source : String) : Array(String)
+    private def decode_path_list(list : LibTreeSitter::TSNode, source : String,
+                                 strings : Hash(String, String) = NO_STRINGS) : Array(String)
       paths = [] of String
       Noir::TreeSitter.each_named_child(list) do |elem|
-        paths << decode_string(elem, source) if Noir::TreeSitter.node_type(elem) == "string"
+        static_string(elem, source, strings).try { |value| paths << value }
       end
       return [] of String if (first = paths.first?) && bare_http_method?(first)
       paths

@@ -2,6 +2,77 @@
 
 All notable changes to [Noir](https://github.com/owasp-noir/noir) will be documented in this file.
 
+## v1.6.0
+
+Noir v1.6.0 adds endpoint access requirements, typed requests, and discovery of MCP capabilities and message consumers.
+
+### Security
+
+- Built-in ACP agents now launch from private directories to prevent the scanned repository from influencing package resolution. ([GHSA-cx55-m3g7-hjh8](https://github.com/owasp-noir/noir/security/advisories/GHSA-cx55-m3g7-hjh8))
+- `--diff-ref` now reads Git objects directly to build the comparison snapshot without running repository-configured commands. ([GHSA-7w4p-q52q-q22f](https://github.com/owasp-noir/noir/security/advisories/GHSA-7w4p-q52q-q22f))
+- On Windows, Noir keeps directory junctions within the scan root to prevent passive scan reports from exposing source from outside it. ([GHSA-gvqj-2xmf-q2c4](https://github.com/owasp-noir/noir/security/advisories/GHSA-gvqj-2xmf-q2c4))
+- Noir checks AI-reported routes against source evidence and limits probes of AI-only endpoints to the configured target origin. ([GHSA-44w3-8xc2-vjv9](https://github.com/owasp-noir/noir/security/advisories/GHSA-44w3-8xc2-vjv9))
+- Direct and proxied probes and status-code checks now match the scheme, host, and port configured by `--url`. Passive scan reports fully mask extracts that contain secrets. ([#4295](https://github.com/owasp-noir/noir/pull/4295))
+
+### Added
+
+- See which roles, permissions, and scopes an endpoint requires with `-f access-matrix`. Filter with `query --requires` or `--reachable-by`, and fail CI when a change widens access with `--fail-on access-widened` (#3815-#3817, #4240).
+- Discover MCP tools, resources, and prompts, plus message consumers for Kafka, AMQP, SQS, NATS, Pub/Sub, Celery, Sidekiq, and BullMQ. Noir also finds HTTP routes in FastMCP and Connexion (#3543, #4048, #4116, #4242).
+- Preserve request types, required fields, and enums from supported frameworks and OpenAPI definitions in reports, exports, and generated requests (#4186, #4244, #4265).
+- Filter routes by evidence from code, specs, gateways, or traffic, check gateway coverage, and run queries against Git diffs with `--fail-on-match` for CI (#3569, #3573, #3592, #3683).
+- See candidate links from outbound HTTP calls to routes in other projects in `trace`, structured reports, and Mermaid service graphs (#3637).
+- Load custom YAML tagging rules with `--tagger-rules` and use new built-in tags for logins, payments, PII, exports, and more. The GitHub Action also exposes scan scope and custom tagging rules (#3537, #4099).
+
+### Changed
+
+- JSON reports show whether OpenAPI documents were available for comparison. The accuracy scoreboard tracks route, parameter, and guard agreement on pinned repositories, and the runtime suite checks registered routes in 10 frameworks (#3752, #3753, #3803, #3806, #4239).
+- Updated AI context limits for OpenAI, Anthropic, Gemini, and Grok models, plus EXAONE, KANANA, and WON-Reasoning (#3892, #3984, #3989, #3993, #4045, #4051-#4054).
+
+### Performance
+
+- Reduced route discovery and parsing overhead in Express, FastAPI, Go, TypeScript, and other analyzers, and reused request model indexes in ASP.NET Core and Kotlin (#4218, #4227, #4229, #4234, #4248, #4292).
+
+### Fixed
+
+- Recovered missed routes, inputs, and guards across Django, Express, Laravel, Rails, Spring, and ASP.NET, and improved gateway matching in `query` and `trace` and source locations in `reach` (#3753, #4067-#4082, #4286, #4287).
+- Preserved more imported request fields and spec references, added Dart Frog handler line numbers, and improved GitHub Action handling of workflow inputs and outputs (#4275, #4282, #4288, #4292).
+
+### OWASP Korea Day 2026
+
+The November 28 hands-on workshop and its follow-up work led to **77 merged PRs** by December 8. Congratulations to everyone who made their first open-source contribution, and thank you to all contributors and the OWASP Seoul Chapter. [Workshop recap](https://owasp-noir.github.io/noir/blog/owasp-korea-day-2026/)
+
+## v1.5.0
+
+Noir v1.5.0 adds query verbs for agents, native Windows and npm installs, and 69 new technologies. TypeScript and Ruby are now parsed with tree-sitter, and auth-guard accuracy was reworked against 36 real applications.
+
+### Added
+- **Query verbs**: `noir trace` matches a request to its route, `noir reach FILE[:LINE]` lists the routes that reach a file, and `noir query` filters by guard, sink, param, path or handler. They read a saved report (`--from`) or scan live. Ships with the noir agent skill and `just agent-bench` (#3136, #3138, #3182).
+- **Windows**: native build, static `.exe` release, and Windows CI (#2829-#2840).
+- **npm**: `@owasp-noir/noir` package (#2244, #3210).
+- **AI**: native Anthropic provider, Gemini preset, `--ai-stream`, `--ai-key-file`, `--ai-temperature`, an `ai_context` JSON Schema, and explicit provider errors (#3019, #3022, #3026).
+- **69 new technologies**, including:
+  - JS/TS: React Router v7, SolidStart, Qwik City, Bun and Deno `serve`, Egg.js, Midway, Encore, Expo Router, HonoX, Convex, Moleculer, Medusa, Wasp, n8n
+  - JS/TS contract and decorator routers: ts-rest, oRPC, Effect HttpApi, tsoa, routing-controllers, Ts.ED, inversify
+  - Serverless: Cloudflare Pages, Vercel, Netlify and Firebase functions
+  - Python: Odoo, Frappe, FastHTML, AWS Chalice, Lambda Powertools, Graphene and Strawberry
+  - PHP: Laravel Livewire, Folio, API Platform, Nextcloud
+  - .NET: Razor Pages and Blazor, WCF, Wolverine, ABP, HotChocolate, VB.NET MVC
+  - JVM: Spring Data REST, Vaadin, Apache Camel, Finatra
+  - Others: Revel, Leptos, Dioxus, ntex, Absinthe, Salesforce Apex, and C servers (Mongoose, CivetWeb, libmicrohttpd)
+  - Specs: Apache Thrift, API gateways (Ocelot, YARP, Spring Cloud Gateway, KrakenD, Tyk, Apigee, HAProxy), and Hurl, Hoppscotch and Thunder Client collections
+
+### Changed
+- TypeScript, TSX and Ruby use their own tree-sitter grammars. NestJS-family decorators, file-routed handlers, Fastify, Feathers, tRPC, LoopBack, and Rails callbacks and callees now read the AST (#3457-#3463, #3468).
+- New shared parsers: a C# declaration parser, a PHP block parser, and a Swift lexer; every Scala analyzer now uses the Scala lexer (#3464-#3467).
+
+### Performance
+- Large repositories scan faster. GitLab went from 13s to 4.3s, vikunja from 15.6s to 2.0s and qdrant from 4.2s to 1.8s. n8n peak memory went from 669MB to 410MB (#3124-#3134, #3413, #3439, #3447).
+
+### Fixed
+- Auth guards were checked against 36 OSS applications across Rails, Django, FastAPI, Flask, Laravel, Spring, ASP.NET, NestJS, Express, Next.js, Go and Rust. The work found missed guards, removed false ones, and marks guards a setting can open (#3373-#3456).
+- Recovered route surfaces that were mostly missing, for example meilisearch, zammad, n8n, sonarr, readthedocs, taiga and flaskbb (#3404-#3456).
+- Bug hunts fixed more than 300 verified defects across analyzers, output, CLI and AI, including a Windows sandbox escape through `File.realpath` (#2837, #2936-#2965, #3025, #3070, #3102-#3108).
+
 ## v1.4.0
 
 Noir v1.4.0 adds a PR attack-surface diff mode for CI, and makes scans faster and deterministic.

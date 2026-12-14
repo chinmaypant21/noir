@@ -8,7 +8,7 @@ require "../../../src/models/endpoint"
 # receive. `probe_url` is protected; this subclass is the only reason it can
 # be called from a spec.
 private class ProbeUrlProbe < Deliver
-  def url_for(endpoint : Endpoint, request_method : String = "GET") : String
+  def url_for(endpoint : Endpoint, request_method : String = "GET") : String?
     probe_url(endpoint, request_method)
   end
 end
@@ -22,7 +22,49 @@ end
 describe "Deliver#probe_url" do
   options = create_test_options
   options["base"] = YAML::Any.new([YAML::Any.new(".")])
-  probe = ProbeUrlProbe.new(options)
+  probe = ProbeUrlProbe.new(options.merge({"url" => YAML::Any.new("http://h")}))
+
+  it "scopes probe URLs independently of analyzer contributions" do
+    scoped_options = options.dup
+    scoped_options["url"] = YAML::Any.new("http://127.0.0.1:8000/base")
+    scoped = ProbeUrlProbe.new(scoped_options)
+    same_url = "http://127.0.0.1:8000/users"
+    other_url = "http://127.0.0.1:8001/users"
+    ai = Details.new
+    ai.technology = "ai"
+    scoped.url_for(Endpoint.new(other_url, "GET", details: ai)).should be_nil
+    scoped.url_for(Endpoint.new(same_url, "GET", details: ai)).should eq(same_url)
+
+    ai.technology = nil
+    ai.origins = [Origin.new("ai", "implementation")]
+    scoped.url_for(Endpoint.new(other_url, "GET", details: ai)).should be_nil
+    ai.technologies = ["ai", "oas3"]
+    scoped.url_for(Endpoint.new(other_url, "GET", details: ai)).should be_nil
+    ai.technologies = ["ai"]
+    ai.origins = [Origin.new("ai", "implementation"), Origin.new("oas3", "declaration")]
+    scoped.url_for(Endpoint.new(other_url, "GET", details: ai)).should be_nil
+  end
+
+  it "requires a valid configured origin for any HTTP probe" do
+    scoped_options = options.dup
+    scoped_options["url"] = YAML::Any.new("http://127.0.0.1:8000")
+    scoped = ProbeUrlProbe.new(scoped_options)
+    scoped.url_for(Endpoint.new("http://127.0.0.1:8000/users", "GET")).should eq("http://127.0.0.1:8000/users")
+    scoped.url_for(Endpoint.new("http://127.0.0.1:8001/users", "GET")).should be_nil
+    scoped.url_for(Endpoint.new("https://127.0.0.1:8000/users", "GET")).should be_nil
+    scoped.url_for(Endpoint.new("http://user@127.0.0.1:8000/users", "GET")).should be_nil
+    ProbeUrlProbe.new(options).url_for(Endpoint.new("http://127.0.0.1:8000/users", "GET")).should be_nil
+  end
+
+  it "accepts matching origins with an explicit default port and mixed case" do
+    scoped = ProbeUrlProbe.new(options.merge({"url" => YAML::Any.new("http://Example.test:80/base")}))
+    scoped.url_for(Endpoint.new("HTTP://EXAMPLE.TEST/a", "GET")).should eq("http://example.test/a")
+  end
+
+  it "builds the request using the configured IPv6 origin" do
+    scoped = ProbeUrlProbe.new(options.merge({"url" => YAML::Any.new("http://[::1]:8080/base")}))
+    scoped.url_for(Endpoint.new("http://[::1]:8080/a", "GET")).should eq("http://[::1]:8080/a")
+  end
 
   it "treats camelCase numeric names (userId, orderNumber, pageIndex) as numbers" do
     endpoint = path_endpoint("http://h/u/{userId}/{orderNumber}/{pageIndex}/{userName}", "userId", "orderNumber", "pageIndex", "userName")
@@ -77,8 +119,9 @@ describe "Deliver#probe_url" do
     end
 
     it "keeps the port colon and mid-segment text out of it" do
+      scoped = ProbeUrlProbe.new(options.merge({"url" => YAML::Any.new("http://host:8080")}))
       endpoint = path_endpoint("http://host:8080/profiles/celeb_:USERNAME", "USERNAME")
-      probe.url_for(endpoint).should eq("http://host:8080/profiles/celeb_:USERNAME")
+      scoped.url_for(endpoint).should eq("http://host:8080/profiles/celeb_:USERNAME")
     end
   end
 

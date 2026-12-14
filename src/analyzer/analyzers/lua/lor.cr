@@ -288,7 +288,7 @@ module Analyzer::Lua
                               route_offset : Int32,
                               after_url : Int32,
                               handler_bodies : Hash(String, Noir::LuaCalleeExtractor::FunctionBody)) : Array(Noir::LuaCalleeExtractor::Entry)
-      search_limit, body_limit = route_call_limits(content, route_offset, after_url)
+      search_limit, body_limit = Noir::LuaCalleeExtractor.route_call_limits(content, route_offset, after_url)
       if body = Noir::LuaCalleeExtractor.extract_function_after(content, after_url, search_limit, body_limit)
         body_text, start_line = body
         return Noir::LuaCalleeExtractor.callees_for_body(body_text, path, start_line)
@@ -297,35 +297,11 @@ module Analyzer::Lua
       [] of Noir::LuaCalleeExtractor::Entry
     end
 
-    private def route_call_limits(content : String, route_offset : Int32, after_url : Int32) : Tuple(Int32, Int32)
-      if open_paren = first_open_paren_before(content, route_offset, after_url)
-        if close_paren = Noir::LuaCalleeExtractor.find_matching_delimiter(content, open_paren, '(', ')')
-          return {close_paren, close_paren}
-        end
-      end
-
-      line_end = content.index('\n', after_url) || content.size
-      {line_end, content.size}
-    end
-
-    private def first_open_paren_before(content : String, start_index : Int32, end_index : Int32) : Int32?
-      # `String#[]` re-walks from byte 0 on every call once the source
-      # contains any multi-byte char, turning this scan O(n^2); index a
-      # materialized Array(Char) instead (O(1) per access).
-      chars = content.chars
-      cursor = start_index
-      while cursor < end_index && cursor < chars.size
-        return cursor if chars[cursor] == '('
-        cursor += 1
-      end
-      nil
-    end
-
     private def emit_endpoint(path : String, content : String, offset : Int32,
                               url : String, methods : Array(String),
                               callees : Array(Noir::LuaCalleeExtractor::Entry))
-      url = normalize_url(url)
-      params = extract_path_params(url)
+      url = Noir::URLPath.normalize(url, rooted: false, collapse: true, trim: true, empty: "/")
+      params = Noir::URLPath.params(url, Noir::URLPath::COLON_OR_STAR)
       line = line_number_for_index(content, offset)
       details = Details.new(PathInfo.new(path, line))
       methods.each do |verb|
@@ -340,32 +316,12 @@ module Analyzer::Lua
     # `/`, so an empty pattern collapses to the bare prefix and a slash-prefixed
     # pattern appends cleanly; `normalize_url` collapses any `//` introduced.
     private def join_prefix(prefix : String, relative : String) : String
-      combined = if relative.empty?
-                   prefix
-                 elsif prefix.empty?
-                   relative
-                 elsif relative.starts_with?("/")
-                   "#{prefix}#{relative}"
+      combined = if relative.empty? || prefix.empty?
+                   prefix + relative
                  else
-                   "#{prefix}/#{relative}"
+                   prefix + Noir::URLPath.normalize(relative)
                  end
-      combined = "/#{combined}" unless combined.starts_with?("/")
-      combined
-    end
-
-    private def normalize_url(url : String) : String
-      result = url.gsub(%r{/{2,}}, "/")
-      result = result.rchop('/') if result.size > 1 && result.ends_with?('/')
-      result = "/" if result.empty?
-      result
-    end
-
-    private def extract_path_params(url : String) : Array(Param)
-      params = [] of Param
-      url.scan(/[:*]([A-Za-z_]\w*)/) do |match|
-        params << Param.new(match[1], "", "path")
-      end
-      params
+      Noir::URLPath.normalize(combined)
     end
   end
 end

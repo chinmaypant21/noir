@@ -11,24 +11,48 @@ alias bmf := benchmark-full
 default:
     @just --list
 
+# Every compiling recipe below runs through scripts/compile_gate.sh, which caps
+# concurrent compiles across worktrees (each peaks at 6-11GB RSS). Set
+# NOIR_COMPILE_SLOTS to change the cap, or 0 to turn it off.
+#
+# On Linux, Crystal links with `-rdynamic`, which exports every Crystal symbol
+# into `.dynsym`. noir is past the size where that works: a plain build has
+# about 205,000 dynamic symbols and the binary dies at exec with
+#
+#   symbol lookup error: undefined symbol: __libc_start_main, version Hash::Entry(K, V)...
+#
+# (measured on Ubuntu 26.04, glibc 2.43, Crystal 1.22.0; ci.yml carries the
+# same flag for the same reason). `ld` takes the last of `--export-dynamic` /
+# `--no-export-dynamic`, so appending this cancels the one Crystal adds and
+# leaves about 300 symbols. Nothing dlopens these binaries.
+#
+# A debug build keeps its file:line backtraces, which come from DWARF. A
+# `--no-debug` build loses function names in backtraces (`??`), which is still
+# better than a binary that does not start. `--static` builds (Docker, Snap)
+# never had the problem. A `@[Link(ldflags: ...)]` in the source does not
+# work: Crystal puts lib flags before `-rdynamic`.
+linux_link_flags := if os() == "linux" { "--link-flags=-Wl,--no-export-dynamic" } else { "" }
+
 # Build noir binary (debug; fast incremental compile, slower runtime).
 [group('build')]
 build:
-    shards build
+    scripts/compile_gate.sh shards build {{linux_link_flags}}
 
 # Build noir binary with --release (slower compile, 2–3x faster runtime; use for benchmarks).
 # Uses the same flags as production release builds (Homebrew, GitHub releases, Docker, Snap)
 # so that local benchmark comparisons against the global binary are fair.
 [group('build')]
 build-release:
-    shards build --release --no-debug --production
+    scripts/compile_gate.sh shards build --release --no-debug --production {{linux_link_flags}}
 
-# Regenerate shards.nix from shard.lock (run after changing dependencies).
+# Regenerate packaging/nix/shards.nix from shard.lock (run after changing dependencies).
+# crystal2nix always writes ./shards.nix, so move it into place afterwards.
 [group('build')]
 nix-update:
     nix-shell -p crystal2nix --run crystal2nix
+    mv shards.nix packaging/nix/shards.nix
 
-# Verify shards.nix still pins exactly what shard.lock resolves.
+# Verify packaging/nix/shards.nix still pins exactly what shard.lock resolves.
 [group('build')]
 nix-check:
     crystal run scripts/check_shards_nix.cr
@@ -60,6 +84,11 @@ docs-supported:
 [group('documents')]
 docs-serve-supported: docs-supported docs-serve
 
+# Refresh the built-in Playground examples with the current CLI.
+[group('documents')]
+docs-playground: build
+    python3 docs/tools/playground/generate.py
+
 # Regenerate the CLI screenshots in the docs (needs a release binary).
 [group('documents')]
 docs-capture: build-release
@@ -83,13 +112,15 @@ docs-dependencies:
 # The Ameba shard ships source only, so running it means compiling it: about
 # two minutes here and 126s of CI's 155s lint job. Build it once and the
 # recipes below use the binary instead. CI caches the same binary keyed on
-# shard.lock.
+# shard.lock. `check` and `fix` build it on first use (e.g. in a fresh
+# worktree) rather than falling back to the shebang script, which recompiles
+# Ameba on every invocation.
 #
 # Build the pinned Ameba linter into bin/ameba.
 [group('development')]
 ameba-build:
     mkdir -p bin
-    crystal build lib/ameba/bin/ameba.cr -o bin/ameba
+    scripts/compile_gate.sh crystal build lib/ameba/bin/ameba.cr -o bin/ameba
 
 # Auto-format code and fix lint issues.
 [group('development')]
@@ -97,7 +128,8 @@ fix:
     #!/usr/bin/env bash
     set -euo pipefail
     crystal tool format
-    if [ -x bin/ameba ]; then ./bin/ameba --fix; else lib/ameba/bin/ameba.cr --fix; fi
+    [ -x bin/ameba ] || just ameba-build
+    ./bin/ameba --fix
 
 # Check code format and lint without changes.
 [group('development')]
@@ -105,7 +137,8 @@ check:
     #!/usr/bin/env bash
     set -euo pipefail
     crystal tool format --check
-    if [ -x bin/ameba ]; then ./bin/ameba; else lib/ameba/bin/ameba.cr; fi
+    [ -x bin/ameba ] || just ameba-build
+    ./bin/ameba
 
 # Compiling src/ is nearly the whole cost of a spec run, and that cost does not
 # grow when both suites go into one program: unit alone compiles in ~20s and
@@ -113,11 +146,18 @@ check:
 # binary that runs all 20,807 examples in 17.5s on 0.3GB, so re-running in
 # randomized order or under a filter costs nothing more.
 #
+# Every spec file's top-level code lands in one `__crystal_main` frame, with a
+# stack slot per by-value struct (each `Endpoint.new` literal in a tester is
+# one). It reached the 8 MB default main-thread stack, and the binary then dies
+# with SIGSEGV before printing anything. macOS reads the main stack size from
+# the binary; on Linux it is `ulimit -s`, which `test` and CI raise.
+spec_stack_flags := if os() == "macos" { "--link-flags=-Wl,-stack_size,0x2000000" } else { "" }
+
 # Build the whole suite as one binary at bin/noir_spec.
 [group('development')]
 spec-build:
     mkdir -p bin
-    crystal build spec/suite.cr -o bin/noir_spec
+    scripts/compile_gate.sh crystal build spec/suite.cr -o bin/noir_spec {{spec_stack_flags}} {{linux_link_flags}}
 
 # The run is single-threaded and takes only ~0.3GB, so splitting it on the
 # `functional` tag turns ~18s of examples into ~10s of wall time (the unit half
@@ -130,6 +170,8 @@ spec-build:
 test: spec-build
     #!/usr/bin/env bash
     set -uo pipefail
+    # See `spec_stack_flags`; macOS caps the soft limit at 65520 KB.
+    ulimit -s 65520 2>/dev/null || true
     logs=$(mktemp -d)
     trap 'rm -rf "$logs"' EXIT
     ./bin/noir_spec --tag '~functional' > "$logs/unit.log" 2>&1 & unit_pid=$!
@@ -162,28 +204,29 @@ test-seed SEED: spec-build
 # Run unit tests only.
 [group('development')]
 test-unit:
-    crystal spec spec/unit_test
+    scripts/compile_gate.sh crystal spec spec/unit_test
 
 # Run functional tests only.
 [group('development')]
 test-func:
-    crystal spec spec/functional_test
+    scripts/compile_gate.sh crystal spec spec/functional_test
 
-# The fastest feedback loop while working on a single analyzer: ~8.5s, against
-# ~21s for a full `just test` (a ~12s build plus a ~10s parallel run). Almost
-# all of the 8.5s is compiling src/, not running the test (the run itself is
-# ~0.06s), so narrowing further buys nothing. Once bin/noir_spec is built,
-# though, `./bin/noir_spec -e hono` is cheaper still: it skips the compiler.
-#
 # Run one functional tester, e.g. `just test-func-one javascript/hono`.
 [group('development')]
 test-func-one TESTER:
-    crystal spec spec/functional_test/testers/{{TESTER}}_spec.cr
+    #!/usr/bin/env bash
+    set -eu
+    tester=spec/functional_test/testers/{{quote(TESTER)}}_spec
+    if [[ -f "$tester.yml" ]]; then
+      NOIR_SPEC_DATA_PATH="$tester.yml" scripts/compile_gate.sh crystal spec {{linux_link_flags}} spec/functional_test/data_testers_spec.cr
+    else
+      scripts/compile_gate.sh crystal spec {{linux_link_flags}} "$tester.cr"
+    fi
 
 # Run every functional tester for one language: `just test-func-lang python`.
 [group('development')]
 test-func-lang LANG:
-    crystal spec spec/functional_test/testers/{{LANG}}
+    NOIR_SPEC_DATA_PATH=spec/functional_test/testers/{{quote(LANG)}} scripts/compile_gate.sh crystal spec {{linux_link_flags}} spec/functional_test/data_testers_spec.cr spec/functional_test/testers/{{quote(LANG)}}
 
 # Check version consistency across all files.
 [group('development')]
@@ -220,3 +263,12 @@ benchmark-full: build-release
     crystal run scripts/benchmark.cr -- --include=path,techs,callee --ai-context -T
 
 
+# Compare code analyzers with pinned repositories' own OpenAPI specs (network; on demand).
+[group('development')]
+scoreboard: build-release
+    scripts/compile_gate.sh crystal run scripts/scoreboard.cr -- --run-scoreboard
+
+# Refresh registered HTTP route tables from the reference applications.
+[group('development')]
+runtime-reference *apps:
+    python3 spec/runtime_reference/generate.py {{apps}}

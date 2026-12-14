@@ -5,6 +5,8 @@ module Analyzer::Specification
   class Postman < SpecificationEngine
     analyzer_for "postman"
 
+    PATH_SLOTS = {Noir::URLPath::COLON_DOTTED, Noir::URLPath::BRACE_DOTTED}
+
     # `{{var}}`, plus the `{{$guid}}` dynamic variables Postman generates.
     POSTMAN_VAR = /\{\{\s*\$?[A-Za-z0-9_.-]+\s*\}\}/
 
@@ -12,10 +14,15 @@ module Analyzer::Specification
       each_spec_file(Noir::LocatorKeys::POSTMAN_JSON) do |postman_file|
         content = read_file_content(postman_file)
         json_obj = parse_json_lenient(content)
+        # The Postman API wraps a collection as `{"collection": {...}}`.
+        json_obj = json_obj["collection"] if json_obj["collection"]?.try(&.as_h?)
 
-        # Process items (requests) in the collection
+        # Process items (requests) in the collection. Collection variables
+        # override a sibling environment: the collection is the more specific
+        # scope, which is what a collection `variable` already did on its own.
         if json_obj["item"]?
-          process_items(json_obj["item"], postman_file, collect_variables(json_obj["variable"]?), "", json_obj["auth"]?)
+          variables = merge_variables(environment_variables(postman_file, collection_name(json_obj)), json_obj["variable"]?)
+          process_items(json_obj["item"], postman_file, variables, "", json_obj["auth"]?)
         end
       end
 
@@ -55,7 +62,7 @@ module Analyzer::Specification
         resolved_url = resolve_vars(request_url, variables)
         url_path = extract_path_from_url(resolved_url)
         extract_query_params(resolved_url).each { |param| push_param_once(params, param) }
-        extract_path_vars(url_path).each { |name| push_param_once(params, Param.new(name, "", "path")) }
+        Noir::URLPath.names(url_path, *PATH_SLOTS).uniq!.each { |name| push_param_once(params, Param.new(name, "", "path")) }
         apply_auth(inherited_auth, params)
         @result << Endpoint.new(url_path, "GET", params, Details.new(PathInfo.new(source_path))) unless url_path.empty?
         return
@@ -139,7 +146,7 @@ module Analyzer::Specification
                 parsed_variables = parse_json_lenient(variables_raw)
                 if variables_hash = parsed_variables.as_h?
                   variables_hash.each do |key, value|
-                    push_param_once(params, Param.new(key, value.to_s, "json"))
+                    push_param_once(params, Param.new(key, json_value_text(value), "json"))
                   end
                 end
               rescue
@@ -168,7 +175,7 @@ module Analyzer::Specification
         resolved_url = resolve_vars(url_string, variables)
         extract_query_params(resolved_url).each { |param| push_param_once(params, param) }
         url_path = extract_path_from_url(resolved_url)
-        extract_path_vars(url_path).each { |name| push_param_once(params, Param.new(name, "", "path")) }
+        Noir::URLPath.names(url_path, *PATH_SLOTS).uniq!.each { |name| push_param_once(params, Param.new(name, "", "path")) }
         return url_path
       end
 
@@ -212,7 +219,7 @@ module Analyzer::Specification
         end
       end
 
-      extract_path_vars(url_path).each { |name| push_param_once(params, Param.new(name, "", "path")) }
+      Noir::URLPath.names(url_path, *PATH_SLOTS).uniq!.each { |name| push_param_once(params, Param.new(name, "", "path")) }
       url_path
     end
 
@@ -247,7 +254,7 @@ module Analyzer::Specification
         return normalize_path(rest[slash_idx..])
       end
 
-      pathish = strip_query_and_fragment(stripped)
+      pathish = Noir::URLPath.before_query_or_fragment(stripped)
       return normalize_path(pathish) if pathish.starts_with?("/")
 
       parts = pathish.split("/", 2)
@@ -322,19 +329,8 @@ module Analyzer::Specification
       params
     end
 
-    private def extract_path_vars(path : String) : Array(String)
-      vars = [] of String
-      path.scan(/:([A-Za-z_][A-Za-z0-9_.-]*)/) do |m|
-        vars << m[1]
-      end
-      path.scan(/\{([A-Za-z_][A-Za-z0-9_.-]*)\}/) do |m|
-        vars << m[1]
-      end
-      vars.uniq
-    end
-
     private def normalize_path(path : String) : String
-      stripped = strip_query_and_fragment(path.strip)
+      stripped = Noir::URLPath.before_query_or_fragment(path.strip)
       return "" if stripped.empty?
 
       # The optional `$` covers Postman dynamic variables such as `{{$guid}}`
@@ -343,20 +339,7 @@ module Analyzer::Specification
       normalized = stripped.gsub(/\{\{\s*\$?([A-Za-z0-9_.-]+)\s*\}\}/) do
         ":#{$1.split(".").last}"
       end
-      normalized = normalized.gsub(/\{([A-Za-z_][A-Za-z0-9_.-]*)\}/) { ":#{$1}" }
-      normalized = "/#{normalized}" unless normalized.starts_with?("/")
-      normalized
-    end
-
-    private def strip_query_and_fragment(value : String) : String
-      end_idx = value.size
-      if query_idx = value.index("?")
-        end_idx = Math.min(end_idx, query_idx)
-      end
-      if fragment_idx = value.index("#")
-        end_idx = Math.min(end_idx, fragment_idx)
-      end
-      value[0...end_idx]
+      Noir::URLPath.normalize(normalized, Noir::URLPath::BRACE_DOTTED, replacement: ":\\1")
     end
 
     private def host_like_segment?(segment : String) : Bool
@@ -422,6 +405,76 @@ module Analyzer::Specification
       fields
     end
 
+    private def collection_name(json_obj : JSON::Any) : String
+      json_obj["info"]?.try(&.as_h?).try(&.["name"]?).try(&.as_s?) || ""
+    end
+
+    # Sibling `*.postman_environment.json` files. The detector does not
+    # register them as collections (`info.schema` / `info._postman_id`).
+    # The scan's file index is the directory listing: `Dir.glob` here would
+    # walk past `--exclude-path`.
+    private def environment_variables(collection_path : String, collection_name : String) : Hash(String, String)
+      dir = File.expand_path(File.dirname(collection_path))
+      files = get_files_by_extension(".json").select do |path|
+        File.basename(path).ends_with?(".postman_environment.json") &&
+          File.expand_path(File.dirname(path)) == dir
+      end
+      files.sort_by! { |path| File.basename(path) }
+
+      chosen = {} of String => String
+      values_for = {} of String => Array(Tuple(String, String, String))
+      files.each do |path|
+        env = read_environment(path)
+        next unless env
+        env_name, env_values = env
+        env_values.each do |key, value|
+          (values_for[key] ||= [] of Tuple(String, String, String)) << {File.basename(path), env_name, value}
+        end
+      end
+
+      values_for.each do |key, entries|
+        distinct = entries.map { |entry| entry[2] }.uniq!
+        if distinct.size == 1
+          chosen[key] = distinct[0]
+        else
+          named = entries.select { |entry| !collection_name.empty? && entry[1] == collection_name }
+          pool = named.empty? ? entries : named
+          chosen[key] = pool.min_by { |entry| entry[0] }[2]
+        end
+      end
+      chosen
+    end
+
+    # Nil when the file is not an environment document, so one bad sibling
+    # does not drop the collection.
+    private def read_environment(path : String) : Tuple(String, Hash(String, String))?
+      json = parse_json_lenient(read_file_content(path))
+      return unless json.as_h?
+      name = json["name"]?.try(&.as_s?) || ""
+      values = {} of String => String
+      if list = json["values"]?.try(&.as_a?)
+        list.each do |entry|
+          next unless entry.as_h?
+          next unless environment_value_enabled?(entry)
+          key = entry["key"]?.try(&.as_s?)
+          next unless key
+          if value = scalar_to_s(entry["value"]?)
+            values[key] = value
+          end
+        end
+      end
+      {name, values}
+    rescue
+      nil
+    end
+
+    private def environment_value_enabled?(entry : JSON::Any) : Bool
+      return false if disabled?(entry)
+      enabled = entry["enabled"]?
+      return true unless enabled
+      enabled.as_bool? != false && enabled.as_s? != "false"
+    end
+
     private def collect_variables(node : JSON::Any?) : Hash(String, String)
       variables = {} of String => String
       return variables unless node
@@ -435,7 +488,9 @@ module Analyzer::Specification
         next unless key
 
         value = scalar_to_s(variable["value"]?) || scalar_to_s(variable["initialValue"]?)
-        variables[key] = value if value
+        # An empty value (`ownerId: ""`) is a placeholder the user fills in per
+        # run, not a substitution: resolving it would delete the path segment.
+        variables[key] = value if value && !value.empty?
       end
 
       variables

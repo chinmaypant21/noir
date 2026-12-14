@@ -1,6 +1,7 @@
 require "../../engines/javascript_engine"
 require "../../../miniparsers/js_callee_extractor"
 require "../../../miniparsers/js_route_extractor"
+require "../../../miniparsers/js_serverless_function_extractor"
 
 module Analyzer::Typescript
   class TanstackRouter < Analyzer::Javascript::JavascriptEngine
@@ -30,7 +31,7 @@ module Analyzer::Typescript
     end
 
     private def analyze_tanstack_file(path : String, result : Array(Endpoint))
-      return if tanstack_test_fixture_path?(path)
+      return if file_role(path, Noir::FileRole::TYPESCRIPT_ROUTER_TEST).test?
 
       raw = read_file_content(path)
       return unless tanstack_route_candidate?(raw)
@@ -75,24 +76,6 @@ module Analyzer::Typescript
       content.matches?(ROUTE_CONSTRUCTOR_RE)
     end
 
-    TEST_FIXTURE_PATH_MARKERS = [
-      "/test/",
-      "/tests/",
-      "/__tests__/",
-      "/e2e/",
-      "/snapshots/",
-      "/test-files/",
-    ]
-
-    # Scan-base-relative, never absolute: a `test/` directory ABOVE the
-    # scan base is not this project's test tree.
-    private def tanstack_test_fixture_path?(path : String) : Bool
-      relative = base_relative_path(path)
-      TEST_FIXTURE_PATH_MARKERS.any? { |marker| relative.includes?(marker) } ||
-        relative.includes?(".test.") ||
-        relative.includes?(".spec.")
-    end
-
     # A Storybook story (`Admin.stories.tsx`) builds a throwaway router with
     # `createRoute`/`createRootRoute` to render a page. File-route modules
     # (`createFileRoute`) are never built that way, and a flat route can
@@ -115,20 +98,84 @@ module Analyzer::Typescript
         # in-literal filtering.
         next if literal_position?(literal_mask, match.byte_begin(0))
 
-        if match.size > 0
-          route_path = match[1]
-          next if pathless_only_route?(route_path)
+        route_path = match[1]
+        next if pathless_only_route?(route_path)
 
-          # Convert TanStack Router path params ($param) to standard format (:param)
-          normalized_path = normalize_path(route_path)
+        # Convert TanStack Router path params ($param) to standard format (:param)
+        normalized_path = normalize_path(route_path)
 
-          endpoint = create_endpoint(normalized_path, "GET", path, match.byte_begin(0), content)
-          extract_path_parameters(normalized_path, endpoint)
-          extract_search_params(content, endpoint)
-          attach_file_route_callees(content, path, match.begin(0) || 0, endpoint) if callees_needed?
-          result << endpoint
+        serves_page = true
+        if content.includes?("handlers")
+          serves_page = analyze_server_handlers(content, path, match.begin(0) || 0, normalized_path, result)
+        end
+        next unless serves_page
+
+        endpoint = create_endpoint(normalized_path, "GET", path, match.byte_begin(0), content)
+        Noir::URLPath.add_params(endpoint, normalized_path, Noir::URLPath::COLON_WORD)
+        extract_search_params(content, endpoint)
+        attach_file_route_callees(content, path, match.begin(0) || 0, endpoint) if callees_needed?
+        result << endpoint
+      end
+    end
+
+    # TanStack Start server routes: `server: { handlers: { GET, POST } }`,
+    # or `handlers: ({ createHandlers }) => createHandlers({ DELETE: {
+    # middleware, handler } })`. One endpoint per verb, at its key. Returns
+    # whether the route still serves a page, which a handlers-only route
+    # does not.
+    private def analyze_server_handlers(content : String, path : String, start_pos : Int32, url : String, result : Array(Endpoint)) : Bool
+      found = false
+      page = true
+      each_file_route_config(content, path, line_number_for_index(content, start_pos)) do |config|
+        server = object_property(config, "server", content) || next
+        handlers = object_property(server, "handlers", content) || next
+        if {"arrow_function", "function_expression"}.includes?(Noir::TreeSitter.node_type(handlers))
+          call = Noir::TreeSitter.field(handlers, "body").try { |body| Noir::TreeSitter.unwrap_expression(body) }
+          handlers = call.try { |c| Noir::TreeSitter.field(c, "arguments") }.try { |args| Noir::TreeSitter.first_named_arg(args) }.try { |arg| Noir::TreeSitter.unwrap_expression(arg) } || next
+        end
+        next unless Noir::TreeSitter.node_type(handlers) == "object"
+        page = !object_property(config, "component", content).nil?
+        Noir::TreeSitter.each_named_child(handlers) do |member|
+          next unless Noir::TreeSitter.node_type(member) == "pair"
+          verb = Noir::TreeSitter.field(member, "key").try { |node| Noir::TreeSitter.node_text(node, content).strip("'\"") } || next
+          next unless Noir::JSServerlessFunctionExtractor::KNOWN_METHODS.includes?(verb)
+          fn = Noir::TreeSitter.field(member, "value").try { |node| Noir::TreeSitter.unwrap_expression(node) } || next
+          fn = object_property(fn, "handler", content) || next if Noir::TreeSitter.node_type(fn) == "object"
+          found = true
+          result << server_handler_endpoint(url, verb, path, Noir::TreeSitter.node_start_row(member) + 1, fn, content)
         end
       end
+      page || !found
+    end
+
+    private def server_handler_endpoint(url : String, verb : String, path : String, line : Int32, fn : LibTreeSitter::TSNode, content : String) : Endpoint
+      endpoint = Endpoint.new(url, verb)
+      endpoint.details = Details.new(PathInfo.new(path, line))
+      Noir::URLPath.add_params(endpoint, url, Noir::URLPath::COLON_WORD)
+      if {"arrow_function", "function_expression"}.includes?(Noir::TreeSitter.node_type(fn))
+        params = Noir::TreeSitter.field(fn, "parameters").try { |node| Noir::TreeSitter.node_text(node, content).lchop('(') } || ""
+        body = Noir::TreeSitter.field(fn, "body").try { |node| Noir::TreeSitter.node_text(node, content) } || ""
+        handler = Noir::JSServerlessFunctionExtractor::Handler.new(verb, params, body, line, line, [] of Noir::JSCalleeExtractor::Entry, [] of String)
+        Noir::JSServerlessFunctionExtractor.extract_request_params(handler, endpoint, :context)
+        if callees_needed?
+          Noir::JSCalleeExtractor.callees_for_handler_node(fn, content, path).each do |name, callee_path, callee_line|
+            endpoint.push_callee(Callee.new(name, path: callee_path, line: callee_line))
+          end
+        end
+      end
+      endpoint
+    end
+
+    # The value of `key` in the object literal `object`, unwrapped.
+    private def object_property(object : LibTreeSitter::TSNode, key : String, content : String) : LibTreeSitter::TSNode?
+      return unless Noir::TreeSitter.node_type(object) == "object"
+      found = nil.as(LibTreeSitter::TSNode?)
+      Noir::TreeSitter.each_named_child(object) do |member|
+        next unless found.nil? && Noir::TreeSitter.node_type(member) == "pair"
+        name = Noir::TreeSitter.field(member, "key").try { |node| Noir::TreeSitter.node_text(node, content).strip("'\"") }
+        found = Noir::TreeSitter.field(member, "value").try { |node| Noir::TreeSitter.unwrap_expression(node) } if name == key
+      end
+      found
     end
 
     private def analyze_lazy_file_routes(content : String, path : String, result : Array(Endpoint), literal_mask : Array(Bool))
@@ -139,23 +186,21 @@ module Analyzer::Typescript
       content.scan(lazy_file_route_pattern) do |match|
         next if literal_position?(literal_mask, match.byte_begin(0))
 
-        if match.size > 0
-          route_path = match[1]
-          next if pathless_only_route?(route_path)
+        route_path = match[1]
+        next if pathless_only_route?(route_path)
 
-          normalized_path = normalize_path(route_path)
+        normalized_path = normalize_path(route_path)
 
-          endpoint = create_endpoint(normalized_path, "GET", path, match.byte_begin(0), content)
-          extract_path_parameters(normalized_path, endpoint)
-          extract_search_params(content, endpoint)
-          attach_file_route_callees(content, path, match.begin(0) || 0, endpoint) if callees_needed?
-          result << endpoint
-        end
+        endpoint = create_endpoint(normalized_path, "GET", path, match.byte_begin(0), content)
+        Noir::URLPath.add_params(endpoint, normalized_path, Noir::URLPath::COLON_WORD)
+        extract_search_params(content, endpoint)
+        attach_file_route_callees(content, path, match.begin(0) || 0, endpoint) if callees_needed?
+        result << endpoint
       end
     end
 
     private def analyze_create_routes(content : String, path : String, result : Array(Endpoint), literal_mask : Array(Bool))
-      routes = extract_code_routes(content, literal_mask)
+      routes = extract_code_routes(content, path)
       unless routes.empty?
         route_map = Hash(String, CodeRoute).new
         routes.each { |route| route_map[route.name] = route }
@@ -167,7 +212,7 @@ module Analyzer::Typescript
           next if resolved_path.empty?
 
           endpoint = create_endpoint(resolved_path, "GET", path, route.byte_start_pos, content)
-          extract_path_parameters(resolved_path, endpoint)
+          Noir::URLPath.add_params(endpoint, resolved_path, Noir::URLPath::COLON_WORD)
           extract_search_params_from_route_block(route.block, endpoint)
           attach_route_block_callees(route.block, path, line_for_byte_pos(content, route.byte_start_pos), endpoint) if callees_needed?
           result << endpoint
@@ -180,40 +225,41 @@ module Analyzer::Typescript
       content.scan(root_route_pattern) do |match|
         next if literal_position?(literal_mask, match.byte_begin(0))
 
-        if match.size > 0
-          route_path = match[1]
-          normalized_path = normalize_path(route_path)
+        route_path = match[1]
+        normalized_path = normalize_path(route_path)
 
-          endpoint = create_endpoint(normalized_path, "GET", path, match.byte_begin(0), content)
-          extract_path_parameters(normalized_path, endpoint)
-          attach_route_block_callees(match[0], path, line_for_byte_pos(content, match.byte_begin(0)), endpoint) if callees_needed?
-          result << endpoint
-        end
+        endpoint = create_endpoint(normalized_path, "GET", path, match.byte_begin(0), content)
+        Noir::URLPath.add_params(endpoint, normalized_path, Noir::URLPath::COLON_WORD)
+        attach_route_block_callees(match[0], path, line_for_byte_pos(content, match.byte_begin(0)), endpoint) if callees_needed?
+        result << endpoint
       end
     end
 
-    private def extract_code_routes(content : String, literal_mask : Array(Bool)) : Array(CodeRoute)
+    # `const name = createRoute({...})` declarations; the block is the
+    # call's argument text.
+    private def extract_code_routes(content : String, path : String) : Array(CodeRoute)
       routes = [] of CodeRoute
-      assignment_pattern = /\b(?:export\s+)?(?:const|let|var)\s+(\w+)\s*=\s*createRoute\s*\(/
+      Noir::TreeSitter.parse_js_family(content, path) do |root|
+        Noir::TreeSitter.walk(root) do |node|
+          next unless Noir::TreeSitter.node_type(node) == "variable_declarator"
+          name = Noir::TreeSitter.field(node, "name")
+          call = Noir::TreeSitter.field(node, "value").try { |value| Noir::TreeSitter.unwrap_expression(value) }
+          next unless name && call && Noir::TreeSitter.node_type(name) == "identifier" && Noir::TreeSitter.node_type(call) == "call_expression"
+          function = Noir::TreeSitter.field(call, "function")
+          next unless function && Noir::TreeSitter.node_text(function, content) == "createRoute"
+          args = Noir::TreeSitter.field(call, "arguments") || next
 
-      content.scan(assignment_pattern) do |match|
-        start_pos = match.begin(0)
-        next if literal_position?(literal_mask, match.byte_begin(0))
+          block = Noir::TreeSitter.node_text(args, content)
+          block = block[1...-1] if block.starts_with?('(') && block.ends_with?(')')
+          route_path = extract_string_property(block, "path") || next
 
-        open_paren = match.end(0).try { |idx| content.rindex('(', idx - 1) }
-        next unless start_pos && open_paren
-
-        close_paren = Noir::JSRouteExtractor.find_matching_paren(content, open_paren)
-        next unless close_paren
-
-        block = content[(open_paren + 1)...close_paren]
-        route_path = extract_string_property(block, "path")
-        next unless route_path
-
-        parent = extract_parent_route(block)
-        routes << CodeRoute.new(match[1], route_path, parent, block, start_pos, match.byte_begin(0))
+          # The statement (`export const ...`) is where the route starts.
+          statement = Noir::TreeSitter.parent(node)
+          statement = Noir::TreeSitter.parent(statement) if statement && Noir::TreeSitter.parent(statement).try { |outer| Noir::TreeSitter.node_type(outer) == "export_statement" }
+          byte_start = LibTreeSitter.ts_node_start_byte(statement || node).to_i
+          routes << CodeRoute.new(Noir::TreeSitter.node_text(name, content), route_path, extract_parent_route(block), block, content.byte_slice(0, byte_start).size, byte_start)
+        end
       end
-
       routes
     end
 
@@ -256,19 +302,12 @@ module Analyzer::Typescript
     private def combine_route_paths(parent : String, child : String) : String
       normalized_child = normalize_path(child)
 
-      return normalize_url_path(parent) if normalized_child == "/" || pathless_segment?(child)
-      return normalize_url_path(normalized_child) if parent.empty? || parent == "/"
+      return Noir::URLPath.normalize(parent, collapse: true, trim: true) if normalized_child == "/" || pathless_segment?(child)
+      return Noir::URLPath.normalize(normalized_child, collapse: true, trim: true) if parent.empty? || parent == "/"
 
       parent = parent.chomp("/")
       child_part = normalized_child.starts_with?("/") ? normalized_child[1..-1] : normalized_child
-      normalize_url_path("#{parent}/#{child_part}")
-    end
-
-    private def normalize_url_path(path : String) : String
-      normalized = path.squeeze('/')
-      normalized = "/#{normalized}" unless normalized.starts_with?("/")
-      normalized = normalized.chomp("/") unless normalized == "/"
-      normalized
+      Noir::URLPath.normalize("#{parent}/#{child_part}", collapse: true, trim: true)
     end
 
     private def pathless_segment?(path : String) : Bool
@@ -289,7 +328,7 @@ module Analyzer::Typescript
     private def normalize_path(path : String) : String
       # TanStack Router uses $param for path parameters
       # Convert to standard :param format
-      normalized = path.gsub(/\$(\w+)/, ":\\1")
+      normalized = Noir::URLPath.normalize(path, /\$(\w+)/, rooted: false, replacement: ":\\1")
       remove_pathless_segments(normalized)
     end
 
@@ -313,85 +352,88 @@ module Analyzer::Typescript
       endpoint
     end
 
+    # `createFileRoute("/x")({...})` starting at `start_pos`: the config
+    # object is the argument of the call that call returns.
     private def attach_file_route_callees(content : String, path : String, start_pos : Int32, endpoint : Endpoint)
-      call_open = content.index('(', start_pos)
-      return unless call_open
-      call_close = Noir::JSRouteExtractor.find_matching_paren(content, call_open)
-      return unless call_close
-
-      second_call_open = skip_whitespace(content, call_close + 1)
-      return unless content[second_call_open]? == '('
-
-      config_open = skip_whitespace(content, second_call_open + 1)
-      return unless content[config_open]? == '{'
-
-      second_call_close = Noir::JSRouteExtractor.find_matching_paren(content, second_call_open)
-      return unless second_call_close
-
-      config_close = Noir::JSRouteExtractor.find_matching_brace(content, config_open)
-      return unless config_close
-      return if config_close > second_call_close
-
-      block = content[(config_open + 1)...config_close]
-      attach_route_block_callees(block, path, line_number_for_index(content, config_open), endpoint)
-    end
-
-    # Integer `String#[](Int)` re-seeks from byte 0 on non-ASCII content, so
-    # indexing whole-file offsets here would be O(n) per char (O(n²) across a
-    # scan). Walk with a `Char::Reader` from the equivalent byte offset
-    # instead; `pos` and the return value stay CHAR indices.
-    private def skip_whitespace(content : String, pos : Int32) : Int32
-      return pos if pos >= content.size
-      byte_pos = content.bytesize == content.size ? pos : (content.char_index_to_byte_index(pos) || content.bytesize)
-      reader = Char::Reader.new(content, byte_pos)
-      i = pos
-      while i < content.size && reader.current_char.whitespace?
-        i += 1
-        reader.next_char
+      references = [] of Callee
+      bodies = [] of Callee
+      each_file_route_config(content, path, line_number_for_index(content, start_pos)) do |config|
+        collect_route_slots(config, content, path, 1, references, bodies)
       end
-      i
+      (references + bodies).each { |callee| endpoint.push_callee(callee) }
     end
 
+    # Yields the config object of the first `createFileRoute(...)({...})`
+    # call whose factory name sits on `line`, while its tree is alive.
+    private def each_file_route_config(content : String, path : String, line : Int32, &block : LibTreeSitter::TSNode ->)
+      done = false
+      Noir::TreeSitter.parse_js_family(content, path) do |root|
+        Noir::TreeSitter.walk(root) do |node|
+          next if done || Noir::TreeSitter.node_type(node) != "call_expression"
+          factory = Noir::TreeSitter.field(node, "function").try { |f| Noir::TreeSitter.unwrap_expression(f) }
+          next unless factory && Noir::TreeSitter.node_type(factory) == "call_expression"
+          name = Noir::TreeSitter.field(factory, "function")
+          next unless name && Noir::TreeSitter.node_start_row(name) + 1 == line
+          next unless FILE_ROUTE_FACTORIES.includes?(Noir::TreeSitter.node_text(name, content))
+          args = Noir::TreeSitter.field(node, "arguments") || next
+          config = Noir::TreeSitter.first_named_arg(args).try { |arg| Noir::TreeSitter.unwrap_expression(arg) }
+          next unless config
+          done = true
+          block.call(config)
+        end
+      end
+    end
+
+    ROUTE_REFERENCE_SLOTS = Set{"component", "loader", "beforeLoad", "pendingComponent", "errorComponent"}
+    ROUTE_FUNCTION_SLOTS  = Set{"loader", "beforeLoad"}
+
+    FILE_ROUTE_FACTORIES = Set{"createFileRoute", "createLazyFileRoute"}
+
+    # The first object in `block`, a call such as `createRoute({...})`, is the
+    # route's config; `start_line` is the line the block starts on.
     private def attach_route_block_callees(block : String, path : String, start_line : Int32, endpoint : Endpoint)
-      attach_identifier_slot_callees(block, path, start_line, endpoint)
-      attach_function_slot_callees(block, path, start_line, endpoint)
-    end
-
-    private def attach_identifier_slot_callees(block : String, path : String, start_line : Int32, endpoint : Endpoint)
-      block.scan(/\b(component|loader|beforeLoad|pendingComponent|errorComponent)\s*:\s*([A-Za-z_$][\w$]*)/) do |match|
-        line = start_line + block.to_slice[0, match.byte_begin(2)].count('\n'.ord.to_u8)
-        endpoint.push_callee(Callee.new(match[2], path: path, line: line))
+      references = [] of Callee
+      bodies = [] of Callee
+      Noir::TreeSitter.parse_js_family(block, path) do |root|
+        first_object(root).try { |object| collect_route_slots(object, block, path, start_line, references, bodies) }
       end
+      (references + bodies).each { |callee| endpoint.push_callee(callee) }
     end
 
-    private def attach_function_slot_callees(block : String, path : String, start_line : Int32, endpoint : Endpoint)
-      block.scan(/\b(loader|beforeLoad)\s*:\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/) do |match|
-        body_start = match.end(0) || 0
-        body = block[body_start..]?.try(&.strip) || ""
-        line = start_line + block.to_slice[0, match.byte_end(0)].count('\n'.ord.to_u8)
-        if body.starts_with?("{")
-          if close = Noir::JSRouteExtractor.find_matching_brace(body, 0)
-            body = body[1...close]
+    # A slot naming a function (`component: Page`) is a callee, and the body
+    # of an inline `loader` / `beforeLoad` is walked for its own. `start_line`
+    # is the line of `source`'s first row.
+    private def collect_route_slots(object : LibTreeSitter::TSNode, source : String, path : String, start_line : Int32,
+                                    references : Array(Callee), bodies : Array(Callee))
+      return unless Noir::TreeSitter.node_type(object) == "object"
+      Noir::TreeSitter.each_named_child(object) do |member|
+        next unless Noir::TreeSitter.node_type(member) == "pair"
+        key = Noir::TreeSitter.field(member, "key").try { |node| Noir::TreeSitter.node_text(node, source).strip("'\"") }
+        value = Noir::TreeSitter.field(member, "value").try { |node| Noir::TreeSitter.unwrap_expression(node) }
+        next unless key && value && ROUTE_REFERENCE_SLOTS.includes?(key)
+
+        case Noir::TreeSitter.node_type(value)
+        when "identifier"
+          references << Callee.new(Noir::TreeSitter.node_text(value, source), path: path, line: start_line + Noir::TreeSitter.node_start_row(value))
+        when "arrow_function", "function_expression"
+          next unless ROUTE_FUNCTION_SLOTS.includes?(key)
+          Noir::JSCalleeExtractor.callees_for_handler_node(value, source, path).each do |name, callee_path, line|
+            bodies << Callee.new(name, path: callee_path, line: start_line + line - 1)
           end
         end
-        Noir::JSCalleeExtractor.callees_for_function_body(body, path, line, language: javascript_source_language(path)).each do |name, callee_path, callee_line|
-          endpoint.push_callee(Callee.new(name, path: callee_path, line: callee_line))
-        end
       end
+    end
+
+    private def first_object(root : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
+      found = nil.as(LibTreeSitter::TSNode?)
+      Noir::TreeSitter.walk(root) do |node|
+        found = node if found.nil? && Noir::TreeSitter.node_type(node) == "object"
+      end
+      found
     end
 
     private def line_for_byte_pos(content : String, byte_pos : Int32) : Int32
       content.to_slice[0, byte_pos].count('\n'.ord.to_u8) + 1
-    end
-
-    private def extract_path_parameters(url : String, endpoint : Endpoint)
-      # Extract path parameters from URL patterns like :id or $id
-      url.scan(/:(\w+)/) do |match|
-        if match.size > 0
-          param_name = match[1]
-          endpoint.push_param(Param.new(param_name, "", "path"))
-        end
-      end
     end
 
     private def extract_search_params(content : String, endpoint : Endpoint)
@@ -403,15 +445,11 @@ module Analyzer::Typescript
       # Example: validateSearch: z.object({ page: z.number(), filter: z.string() })
       search_schema_pattern = /validateSearch\s*:\s*z\.object\s*\(\s*\{([^}]+)\}/
       content.scan(search_schema_pattern) do |match|
-        if match.size > 0
-          schema_content = match[1]
-          # Extract param names from schema
-          schema_content.scan(/(\w+)\s*:/) do |param_match|
-            if param_match.size > 0
-              param_name = param_match[1]
-              endpoint.push_param(Param.new(param_name, "", "query"))
-            end
-          end
+        schema_content = match[1]
+        # Extract param names from schema
+        schema_content.scan(/(\w+)\s*:/) do |param_match|
+          param_name = param_match[1]
+          endpoint.push_param(Param.new(param_name, "", "query"))
         end
       end
 
@@ -419,14 +457,10 @@ module Analyzer::Typescript
       # Example: search: { page: 1, filter: '' }
       search_object_pattern = /search\s*:\s*\{([^}]+)\}/
       content.scan(search_object_pattern) do |match|
-        if match.size > 0
-          search_content = match[1]
-          search_content.scan(/(\w+)\s*:/) do |param_match|
-            if param_match.size > 0
-              param_name = param_match[1]
-              endpoint.push_param(Param.new(param_name, "", "query"))
-            end
-          end
+        search_content = match[1]
+        search_content.scan(/(\w+)\s*:/) do |param_match|
+          param_name = param_match[1]
+          endpoint.push_param(Param.new(param_name, "", "query"))
         end
       end
 
@@ -441,12 +475,10 @@ module Analyzer::Typescript
       # params on the corresponding route.
       use_search_pattern = /(?:const|let|var)\s*\{([^}]+)\}\s*=\s*(?:Route\.|[\w$]+\.)?useSearch\s*\(/
       content.scan(use_search_pattern) do |match|
-        if match.size > 0
-          params_str = match[1]
-          params_str.split(",").each do |param|
-            param_name = param.strip.split(":").first.strip.split("=").first.strip
-            endpoint.push_param(Param.new(param_name, "", "query")) unless param_name.empty?
-          end
+        params_str = match[1]
+        params_str.split(",").each do |param|
+          param_name = param.strip.split(":").first.strip.split("=").first.strip
+          endpoint.push_param(Param.new(param_name, "", "query")) unless param_name.empty?
         end
       end
 

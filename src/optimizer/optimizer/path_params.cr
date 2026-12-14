@@ -64,8 +64,10 @@ class EndpointOptimizer
       # a literal `:lobby` that this pass would otherwise misread as an
       # Express-style `:name` path parameter. Mobile deep links are NOT
       # skipped here: their `myapp://host/:id` URLs legitimately carry path
-      # params that this pass extracts.
-      if endpoint.cli? || endpoint.realtime?
+      # params that this pass extracts. MCP URLs are kept verbatim as well:
+      # a `{NAME}` segment there is a tool name the analyzer could not read,
+      # and a resource's URI variables are added by the analyzer itself.
+      if endpoint.cli? || endpoint.mcp? || endpoint.realtime?
         final << endpoint
         next
       end
@@ -82,6 +84,8 @@ class EndpointOptimizer
       # constraint's own quantifier (`{id:[0-9]{3}}`) stays inside the
       # placeholder instead of closing it early.
       each_brace_group(url) do |start, stop, raw|
+        # Android keeps unresolved Gradle substitutions verbatim in the URL.
+        next if endpoint.details.technology == "android" && start > 0 && url.byte_at(start - 1) == '$'.ord
         # Strip a leading `*` from catch-all path variables (Spring,
         # Armeria and ASP.NET all spell the rest-of-path capture as
         # `{*name}`, e.g. `/files/{*path}`) and any inline regex/type
@@ -90,7 +94,7 @@ class EndpointOptimizer
         # ASP.NET) and hapi's multi-segment `{path*}` / `{parts*2}` are
         # spelling too.
         param = raw.split(":")[0].lstrip('*').rstrip('?').sub(/\*\d*\z/, "")
-        next unless valid_path_param_name?(param)
+        next unless valid_brace_param_name?(param)
         placeholders << PathPlaceholder.new(start, stop, param)
       end
 
@@ -106,7 +110,7 @@ class EndpointOptimizer
       # No technology at all still scans: callers and specs build endpoints
       # before a framework is known, and `<int:id>` there is the placeholder.
       if angle_placeholder_tech?(endpoint.details.technology)
-        url.scan(ANGLE_PLACEHOLDER_RE) do |match|
+        url.scan(Noir::URLPath::ANGLE_BODY) do |match|
           param = angle_bracket_param(match[1], endpoint)
           # Skip regex fragments. Play declares constrained path params as
           # `$name<regex>`, so the framework analyzer already recorded
@@ -142,9 +146,8 @@ class EndpointOptimizer
   # (`:id`, `{id:\d+}`, `<int:id>`, `*path`) and the param name it declares.
   private record PathPlaceholder, start : Int32, stop : Int32, name : String
 
-  COLON_SEGMENT_RE     = /\/:([^\/{}]+)/
-  ANGLE_PLACEHOLDER_RE = /<([^>]+)>/
-  SPLAT_SEGMENT_RE     = /\/\*([^\/]+)/
+  COLON_SEGMENT_RE = /\/:([^\/{}]+)/
+  SPLAT_SEGMENT_RE = /\/\*([^\/]+)/
 
   # A `:name` param name. Hyphens are part of the identifier — kebab-case
   # path params are idiomatic in Clojure (`/:artifact-id`, `/:group-id`) and
@@ -337,6 +340,15 @@ class EndpointOptimizer
   # a glob, a type expression) is not a real parameter name.
   private def valid_path_param_name?(name : String) : Bool
     !name.empty? && !!name.match(/\A[A-Za-z_][A-Za-z0-9_]*\z/)
+  end
+
+  # A `{...}` template variable is delimited by its braces, so JAX-RS,
+  # Spring and gRPC names may also carry `-` and `.` inside
+  # (`{client-uuid}`, `{role.name}`, `{book.id}`). The bare `:name` / `*name`
+  # forms keep the plain-identifier rule: there `-` ends the name
+  # (Express `/:from-:to`).
+  private def valid_brace_param_name?(name : String) : Bool
+    !!name.match(/\A[A-Za-z_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_])?\z/)
   end
 
   # A URL cannot carry two path params with the same name, so dedup by name

@@ -50,6 +50,25 @@ describe "tech registry integrity" do
   analyzers = initialize_analyzers(logger).keys.to_set - DYNAMIC_ANALYZER_TECHS
   detectors = build_detector_list(create_test_options).map(&.name).to_set
 
+  it "assigns every technology a core or extended tier" do
+    invalid = NoirTechs::TIERS.reject { |_, tier| {"core", "extended"}.includes?(tier) }
+    fail "invalid technology tier: #{sorted(invalid.keys)}" unless invalid.empty?
+  end
+
+  it "marks exactly the technologies scored on pinned repositories as core" do
+    core = NoirTechs::TIERS.select { |_, tier| tier == "core" }.keys.to_set
+    corpus = File.expand_path("../../../scripts/scoreboard/corpus.json", __DIR__)
+    scored = JSON.parse(File.read(corpus))["repos"].as_a.flat_map do |repo|
+      fail "scoreboard repository #{repo["name"]} needs a pinned commit" unless repo["commit"].as_s.matches?(/\A[0-9a-f]{40}\z/)
+      repo["technologies"].as_a.map(&.as_s)
+    end.to_set
+
+    missing = core - scored
+    fail "core technologies missing from the scoreboard corpus: #{sorted(missing)}" unless missing.empty?
+    extra = scored - core
+    fail "scoreboard technologies missing from the core tier: #{sorted(extra)}" unless extra.empty?
+  end
+
   it "gives every analyzer a catalog entry" do
     # Without one, `-t <tech>` / `--only-techs <tech>` / `--exclude-techs
     # <tech>` all reject the name and `noir list techs` omits it.
@@ -118,20 +137,22 @@ describe "tagger registry integrity" do
     # `framework_tagger_spec.cr` instantiate them directly to exercise the
     # default `perform`, so neither can be made abstract.
     {% for sub in Tagger.all_subclasses %}
-      {% unless sub.name == "FrameworkTagger" %}
+      {% unless sub.name == "FrameworkTagger" || sub.name == "RuleTagger" %}
         declared << {{ sub.stringify }}
       {% end %}
     {% end %}
 
     missing = [] of String
     {% for sub in Tagger.all_subclasses %}
-      {% unless sub.name == "FrameworkTagger" || sub.annotation(Noir::TaggerFor) %}
+      {% unless sub.name == "FrameworkTagger" || sub.name == "RuleTagger" || sub.annotation(Noir::TaggerFor) %}
         missing << {{ sub.stringify }}
       {% end %}
     {% end %}
 
     fail "tagger classes with no Noir::TaggerFor annotation (they will never run): #{sorted(missing)}" unless missing.empty?
-    declared.size.should eq annotated.size
+    # `RuleTagger` is the one class behind every YAML rule; those register
+    # by their own key instead.
+    (declared.size + NoirTagRules::BUILTIN.size).should eq annotated.size
   end
 
   it "gives each tagger a unique key that is not the 'all' sentinel" do
@@ -229,6 +250,18 @@ describe "declaration / implementation split" do
 
     sorted(NoirTechs::DECLARATION_TECHS).should eq(declarations)
     sorted(NoirTechs::IMPLEMENTATION_TECHS).should eq(implementations)
+  end
+
+  # `noir query --seen-in` reads a declaration's view off its entry, and a
+  # missing one would silently count a gateway or a capture as code.
+  it "gives every declaration tech a view, and no other tech one" do
+    declared = NoirTechs::TECH_VIEWS.keys.to_set
+    missing = NoirTechs::DECLARATION_TECHS - declared
+    fail "declaration techs with no :view (one of spec, gateway, traffic): #{sorted(missing)}" unless missing.empty?
+    extra = declared - NoirTechs::DECLARATION_TECHS
+    fail "techs that serve their routes but declare a :view: #{sorted(extra)}" unless extra.empty?
+    bad = NoirTechs::TECH_VIEWS.reject { |_, view| %w[spec gateway traffic].includes?(view) }
+    fail "unknown :view values: #{bad}" unless bad.empty?
   end
 
   it "never marks a language tech as an implementation" do

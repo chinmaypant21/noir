@@ -14,7 +14,7 @@ class OutputBuilderPowershell < OutputBuilder
   def print(endpoints : Array(Endpoint))
     endpoints.each do |endpoint|
       next if endpoint.non_http? || endpoint.regex_path? # deep links, CLI commands and regex routes aren't requests
-      baked = bake_endpoint(endpoint.url, endpoint.params)
+      baked = bake_endpoint(endpoint.url, endpoint.params, typed_body: true)
 
       expand_synthetic_http_methods(endpoint.method).each do |method|
         method_flag = ENUM_METHODS.includes?(method) ? "-Method" : "-CustomMethod"
@@ -46,9 +46,8 @@ class OutputBuilderPowershell < OutputBuilder
 
         if !file_fields.empty?
           form_parts = form_fields.map { |name, value| {name, "\"#{escape_powershell(value)}\""} }
-          file_fields.each do |name, path_hint|
-            filename = path_hint.empty? ? name : path_hint
-            form_parts << {name, "Get-Item -Path \"#{escape_powershell(filename)}\""}
+          file_fields.each do |name, _|
+            form_parts << {name, "Get-Item -Path \"#{CurlCommand::FILE_PLACEHOLDER}\""}
           end
           cmd += " -Form #{hash_literal(form_parts)}"
         elsif !baked[:body].empty?

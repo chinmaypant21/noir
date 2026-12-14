@@ -4,6 +4,10 @@ module Analyzer::Go
   class Iris < GoEngine
     analyzer_for "go_iris"
 
+    def normalize_iris_path(path : String) : String
+      Noir::URLPath.normalize(path, Noir::URLPath::BRACE_CONSTRAINT, rooted: false)
+    end
+
     HTTP_METHODS  = ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"]
     IMPORT_MARKER = "github.com/kataras/iris"
 
@@ -13,6 +17,12 @@ module Analyzer::Go
     # polyglot repo, so every one of them pays the full scan. See
     # `Analyzer#content_matches?`.
     IMPORT_MARKER_RE = Regex.union(IMPORT_MARKER)
+    # Struct field types that hold a router (`s.app.Get(...)`).
+    ROUTER_TYPES = {IMPORT_MARKER                         => %w[Application Party],
+                    "github.com/kataras/iris/core/router" => %w[Party APIBuilder]}
+    # Helper parameter types a party is handed as (see
+    # `GoEngine#resolve_router_builder_prefixes`).
+    BUILDER_TYPES = ["iris.Party", "router.Party"]
 
     def analyze
       # Iris uses `.Party(...)` for route groups; pass that into both the
@@ -21,15 +31,19 @@ module Analyzer::Go
       # Pre-pass for cross-file identifier-handler resolution (see Gin).
       package_function_bodies = lazy_package_bodies(file_contents)
       named_scope = named_handler_scope(file_contents)
+      router_fields = package_router_fields(file_contents, ROUTER_TYPES, named_scope.import_dirs, package_groups)
+      builder_prefixes_by_dir = resolve_router_builder_prefixes(file_contents, package_groups, BUILDER_TYPES)
       parallel_analyze(get_files_by_extension(".go")) do |path|
-        next if GoEngine.go_test_file?(base_relative_path(path))
+        next if go_test_path?(path)
         next unless File.exists?(path)
         content = file_contents[path]? || read_file_content(path)
         next unless content_matches?(content, IMPORT_MARKER_RE)
         lines = GoEngine.strip_comments(content).lines
         last_endpoint = Endpoint.new("", "")
 
-        cross_file_groups = ts_groups_for_directory(package_groups, File.dirname(path))
+        receivers, cross_file_groups = file_router_receivers(router_fields, path, content, ts_groups_for_directory(package_groups, File.dirname(path)))
+        expand_builders = router_builder_expansions(content, BUILDER_TYPES, builder_prefixes_by_dir[File.dirname(path)]?, cross_file_groups)
+        suppress_ranges = expand_builders.map { |_, rb, _| rb.start_row..rb.end_row }
         ts_routes = Noir::TreeSitterGoRouteExtractor.extract_routes(
           content, cross_file_groups, group_method: "Party",
           # `app.Handle("GET", "/x", h)` is Iris's method-first
@@ -39,7 +53,8 @@ module Analyzer::Go
           # Iris's idiomatic closure-scoped group.
           handle_method: "Handle",
           handle_many_method: "HandleMany",
-          closure_group_methods: ["Party", "PartyFunc"]
+          closure_group_methods: ["Party", "PartyFunc"],
+          router_fields: receivers
         )
         routes_by_line = Hash(Int32, Array(Noir::TreeSitterGoRouteExtractor::Route)).new
         ts_routes.each do |r|
@@ -47,28 +62,28 @@ module Analyzer::Go
           routes_by_line[r.line] << r
         end
 
-        named = Noir::GoNamedHandler.new(content, path, ts_routes, named_scope)
+        named = go_named_handler(content, path, ts_routes, named_scope)
 
         # Resolve 1-hop callees for every route (see Gin).
-        route_rows = Set(Int32).new
-        routes_by_line.each_key { |row| route_rows << row }
+        route_offsets = ts_routes.map(&.offset).to_set
         external_fns = ts_function_bodies_for_directory(package_function_bodies, File.dirname(path))
-        callees_by_route = Noir::GoCalleeExtractor.callees_for_routes_if(callees_needed?, content, path, route_rows, external_fns)
+        callees_by_route = Noir::GoCalleeExtractor.callees_for_routes_if(callees_needed?, content, path, route_offsets, external_fns)
 
-        lines.each_with_index do |line, index|
+        each_route_line(lines, routes_by_line) do |line, index, ts_hits|
+          # A builder helper's routes come from the expansion below.
+          next if suppress_ranges.any?(&.includes?(index))
           next if named.claim?(index, line)
 
-          details = Details.new(PathInfo.new(path, index + 1))
-
-          if ts_hits = routes_by_line[index]?
+          if ts_hits
             ts_hits.each do |route|
+              details = go_route_details(route, path, content)
               # `app.Party("admin.")` is an Iris *subdomain*,
               # not a path segment — peel it so the path is
               # clean (`/settings`, not `/admin./settings`) and
               # preserve the host on a `subdomain` tag.
               subdomain, clean = split_iris_subdomain(route.path)
               normalized = normalize_iris_path(clean)
-              callee_entries = callees_by_route[route.line]?
+              callee_entries = callees_by_route[route.offset]?
               verbs = route.verb == "ANY" ? HTTP_METHODS : [route.verb]
               verbs.each do |m|
                 new_endpoint = Endpoint.new(normalized, m, details)
@@ -78,6 +93,7 @@ module Analyzer::Go
                 end
                 new_endpoint.add_tag(Tag.new("subdomain", subdomain, "iris_analyzer")) if subdomain
                 new_endpoint.handler = named.handler_for(route)
+                new_endpoint.resolution = named.resolution_for(route)
                 result << new_endpoint
                 named.bind(route, new_endpoint)
                 last_endpoint = new_endpoint
@@ -86,6 +102,17 @@ module Analyzer::Go
           end
 
           add_iris_param_patterns(line, last_endpoint)
+        end
+
+        expanded = [] of Endpoint
+        expand_router_builders(content, path, expand_builders, callees_by_route, named, "Handle", into: expanded, group_method: "Party") do |line, ep|
+          add_iris_param_patterns(line, ep)
+        end
+        expanded.each do |ep|
+          subdomain, clean = split_iris_subdomain(ep.url)
+          ep.url = normalize_iris_path(clean)
+          ep.add_tag(Tag.new("subdomain", subdomain, "iris_analyzer")) if subdomain
+          result << ep
         end
 
         named.each_attribution { |line, ep| add_iris_param_patterns(line, ep) }
@@ -110,12 +137,6 @@ module Analyzer::Go
       if line.matches?(/\.Read(?:JSON|XML|YAML|MsgPack|Protobuf|Body|Form)\s*\(/)
         add_param_to_endpoint(Param.new("body", "", "json"), ep)
       end
-    end
-
-    # Strip Iris type annotations from path params: `{id:uint64}` → `{id}`,
-    # `{file:path}` → `{file}`. Leaves unadorned `{id}` untouched.
-    def normalize_iris_path(path : String) : String
-      path.gsub(/\{([^{}:]+):[^{}]+\}/) { "{#{$1}}" }
     end
 
     # Iris route paths always start with `/`; a `Party` prefix that does

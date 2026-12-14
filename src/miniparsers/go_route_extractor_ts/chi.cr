@@ -7,10 +7,23 @@ module Noir
     # `r.HandleFunc("/x", h)` / `r.Handle("/x", h)` (match ANY method).
     # Gated behind `ScopedConfig#net_http_methods?` so the gf walker —
     # which shares this recognizer — is untouched.
+    # `file` and `external` resolve a route helper declared in another file
+    # (see `RouteHelperIndex#external`); its routes come back with `file` set.
     def extract_chi_routes(source : String,
                            skip_functions : Set(String) = Set(String).new,
-                           external_string_values : Hash(String, String) = Hash(String, String).new) : Array(Route)
-      extract_scoped_routes(source, ScopedConfig.new(net_http_methods: true), skip_functions, external_string_values)
+                           external_string_values : Hash(String, String) = Hash(String, String).new,
+                           file : String = "",
+                           external : Proc(String, String, String, Tuple(String, String)?)? = nil) : Array(Route)
+      extract_scoped_routes(source, ScopedConfig.new(net_http_methods: true), skip_functions, external_string_values, file, external)
+    end
+
+    # The prefix each `r.Mount(...)` call of `source` sits under, by its
+    # 0-based row: the `r.Route("/api/v1", func(r chi.Router) {...})`
+    # closures around it. The mount's own path is not part of it.
+    def extract_chi_mount_scopes(source : String,
+                                 external_string_values : Hash(String, String) = Hash(String, String).new) : Hash(Int32, Route)
+      config = ScopedConfig.new(net_http_methods: true, mount_method: "Mount")
+      extract_scoped_routes(source, config, Set(String).new, external_string_values).select(&.verb.==("BIND")).to_h { |site| {site.line, site} }
     end
 
     # Exposes the closure-scoped walker against an arbitrary node
@@ -53,7 +66,7 @@ module Noir
       # called here but declared elsewhere: another file of the package
       # (`addGitHTTPRoutes(m)`) or an imported one (`common.AddLFSRoutes(m)`).
       # Given `{file, qualifier, name}` it answers `{path, source}` of the
-      # declaring file, or nil. Only Mount expansion sets it.
+      # declaring file, or nil.
       property file : String = ""
       property external : Proc(String, String, String, Tuple(String, String)?)? = nil
 
@@ -126,6 +139,16 @@ module Noir
                                        source : String,
                                        prefix_method : String,
                                        helpers : RouteHelperIndex) : Tuple(String, RouteHelper)?
+      return unless arg = route_callback_arg(call, source, prefix_method)
+      return unless Noir::TreeSitter.node_type(arg) == "identifier"
+      name = Noir::TreeSitter.node_text(arg, source)
+      helper = helpers[name]
+      {name, helper} if helper && helper.router_index == 0
+    end
+
+    # The last argument of a `<prefix_method>(...)` call: the callback of
+    # `r.Route("/users", userRoutes)`.
+    private def route_callback_arg(call : LibTreeSitter::TSNode, source : String, prefix_method : String) : LibTreeSitter::TSNode?
       function = Noir::TreeSitter.field(call, "function")
       return unless function && Noir::TreeSitter.node_type(function) == "selector_expression"
       field = Noir::TreeSitter.field(function, "field")
@@ -134,10 +157,24 @@ module Noir
       return unless args
       last = nil
       Noir::TreeSitter.each_named_arg(args) { |arg| last = arg }
-      return unless (arg = last) && Noir::TreeSitter.node_type(arg) == "identifier"
-      name = Noir::TreeSitter.node_text(arg, source)
-      helper = helpers[name]
-      {name, helper} if helper && helper.router_index == 0
+      last
+    end
+
+    # `{qualifier, name}` of a callback naming a function that is not a
+    # route helper of this file: `registerUsers` (another file of the
+    # package) or `users.Register` (an imported one).
+    private def external_callback(arg : LibTreeSitter::TSNode, source : String, helpers : RouteHelperIndex) : Tuple(String, String)?
+      case Noir::TreeSitter.node_type(arg)
+      when "identifier"
+        name = Noir::TreeSitter.node_text(arg, source)
+        {"", name} unless helpers[name]
+      when "selector_expression"
+        operand = Noir::TreeSitter.field(arg, "operand")
+        field = Noir::TreeSitter.field(arg, "field")
+        if operand && field && Noir::TreeSitter.node_type(operand) == "identifier"
+          {Noir::TreeSitter.node_text(operand, source), Noir::TreeSitter.node_text(field, source)}
+        end
+      end
     end
 
     # `{name, position}` of the first router-typed parameter of a
@@ -216,7 +253,8 @@ module Noir
                                        skip_functions : Set(String),
                                        config : ScopedConfig,
                                        string_values : Hash(String, String),
-                                       helpers : RouteHelperIndex) : Bool
+                                       helpers : RouteHelperIndex,
+                                       scope_prefix : String? = nil) : Bool
       external = helpers.external || return false
       key = "#{qualifier}.#{name}"
       return false if helpers.active.includes?(key) || helpers.active.size >= 8
@@ -229,19 +267,27 @@ module Noir
         index.external = external
         index.active = helpers.active
         first = routes.size
-        helpers.active << key
-        # The router argument is spelled in the caller's source, so its
-        # prefix resolves here; the body then walks in the helper's own.
-        args = Noir::TreeSitter.field(call, "arguments")
-        router_arg = nil
-        position = 0
-        args.try { |a| Noir::TreeSitter.each_named_arg(a) { |arg| router_arg = arg if position == helper.router_index; position += 1 } }
-        if (arg = router_arg) && Noir::TreeSitter.node_type(arg) == "identifier"
-          base_prefix = local_groups[Noir::TreeSitter.node_text(arg, source)]? || prefix_stack.join
+        # A `r.Route("/p", helper)` callback is handed the sub-router whose
+        # prefix is `scope_prefix`. Otherwise the router argument is spelled
+        # in the caller's source, so its prefix resolves here; the body then
+        # walks in the helper's own.
+        base_prefix = if scope_prefix
+                        scope_prefix if helper.router_index == 0
+                      else
+                        args = Noir::TreeSitter.field(call, "arguments")
+                        router_arg = nil
+                        position = 0
+                        args.try { |a| Noir::TreeSitter.each_named_arg(a) { |arg| router_arg = arg if position == helper.router_index; position += 1 } }
+                        if (arg = router_arg) && Noir::TreeSitter.node_type(arg) == "identifier"
+                          local_groups[Noir::TreeSitter.node_text(arg, source)]? || prefix_stack.join
+                        end
+                      end
+        if base_prefix
+          helpers.active << key
           walk_chi(helper.body, helper_source, [base_prefix], Hash(String, String).new, routes, skip_functions, config, string_values, index)
+          helpers.active.delete(key)
           expanded = true
         end
-        helpers.active.delete(key)
         (first...routes.size).each do |i|
           next if routes[i].file
           route = routes[i]
@@ -305,6 +351,12 @@ module Noir
             walk_chi(helper.body, source, prefix_stack + [prefix], inner_groups, routes, skip_functions, config, string_values, helpers)
             helpers.active.delete(name)
             return
+          elsif helpers.external && (callback = route_callback_arg(node, source, config.prefix_method)) &&
+                (target = external_callback(callback, source, helpers)) &&
+                (prefix = chi_first_string_arg(node, source, string_values)) &&
+                expand_external_helper(node, target[0], target[1], source, prefix_stack, local_groups, routes, skip_functions,
+                  config, string_values, helpers, scope_prefix: (prefix_stack + [prefix]).join)
+            return
           end
         end
       end
@@ -331,6 +383,21 @@ module Noir
         end
       end
 
+      # A router the function builds and mounts by name (wakapi's `r :=
+      # chi.NewRouter(); r.Get("/{user}/*", h); router.Mount("/badge", r)`)
+      # serves its routes under the mount prefix, whichever line comes first.
+      if ty == "function_declaration" || ty == "method_declaration" || ty == "func_literal"
+        if (body = Noir::TreeSitter.field(node, "body")) && !(mounted = local_mounts(node, body, source, local_groups, string_values)).empty?
+          saved = mounted.keys.map { |key| {key, local_groups[key]?} }
+          local_groups.merge!(mounted)
+          Noir::TreeSitter.each_named_child(node) do |child|
+            walk_chi(child, source, prefix_stack, local_groups, routes, skip_functions, config, string_values, helpers)
+          end
+          saved.each { |(key, value)| value ? (local_groups[key] = value) : local_groups.delete(key) }
+          return
+        end
+      end
+
       # `v1 := group.Group("/v1")` inside a closure binds `v1` to the
       # combined prefix. We use `local_groups` instead of `prefix_stack`
       # here because the binding is name-scoped: sibling calls on the
@@ -339,12 +406,36 @@ module Noir
         bind_local_group(node, source, local_groups, config, string_values)
       end
 
+      # A loop over a literal route table registers one route per element;
+      # a route the loop body registers without the table is read once.
+      if ty == "for_statement" && (table = table_loop(node, tree_root(node), source, string_values))
+        plain = [] of Route
+        Noir::TreeSitter.each_named_child(node) do |child|
+          walk_chi(child, source, prefix_stack, local_groups, plain, skip_functions, config, string_values, helpers)
+        end
+        rows = plain.map(&.line).to_set
+        table.elements.each do |element|
+          found = [] of Route
+          values = string_values.merge(element.values)
+          Noir::TreeSitter.each_named_child(node) do |child|
+            walk_chi(child, source, prefix_stack, local_groups, found, skip_functions, config, values, helpers)
+          end
+          found.each { |route| routes << route.for_table_element(element) unless rows.includes?(route.line) }
+        end
+        routes.concat(plain)
+        return
+      end
+
       if ty == "call_expression"
         kind = classify_chi_call(node, source, config, string_values)
         case kind
-        when ChiCall::Route
+        when ChiCall::Route, ChiCall::PathGroup
           if info = unpack_chi_scope_call(node, source, string_values, expect_prefix: true)
             new_prefix, body, closure = info
+            # gitea's `m.PathGroup("/*", func(g *web.RouterPathGroup) {...})`
+            # hands the wildcard tail to its `g.MatchPath` patterns, which are
+            # written from the group's own path on: `/*` adds no segment.
+            new_prefix = new_prefix.rchop('*').rchop('/') if kind.path_group?
             prefix_stack.push(new_prefix)
             # Register the closure's first router param (e.g. `group` in
             # `.Group("/api", func(group *ghttp.RouterGroup) {...})`) as
@@ -391,8 +482,8 @@ module Noir
             routes << route
           end
           return
-        when ChiCall::MethodFunc
-          if route = decode_chi_methodfunc_call(node, source, prefix_stack, local_groups, string_values)
+        when ChiCall::MethodFunc, ChiCall::MatchPath
+          if route = decode_chi_methodfunc_call(node, source, prefix_stack, local_groups, string_values, gitea_pattern: kind.match_path?)
             routes << route
           end
           return
@@ -401,12 +492,139 @@ module Noir
             routes << route
           end
           return
+        when ChiCall::BindController
+          if site = decode_controller_bind_call(node, source, prefix_stack, local_groups)
+            routes << site
+          end
+          return
         end
       end
 
       Noir::TreeSitter.each_named_child(node) do |child|
         walk_chi(child, source, prefix_stack, local_groups, routes, skip_functions, config, string_values, helpers)
       end
+    end
+
+    private def tree_root(node : LibTreeSitter::TSNode) : LibTreeSitter::TSNode
+      root = node
+      while up = Noir::TreeSitter.parent(root)
+        root = up
+      end
+      root
+    end
+
+    # `chi.NewRouter()` / `chi.NewMux()`: a router built in place.
+    LOCAL_ROUTER_CONSTRUCTOR = /\A(?:\w+\.)?New(?:Router|Mux)\z/
+
+    # The routers `body` builds with a constructor and mounts by name
+    # (`parent.Mount("/p", child)`), each with its full prefix: the parent's
+    # (a parameter or top-level router of this function, or another such
+    # child) joined with the mount path. Only a child declared once in the
+    # whole function, closures included (`:=`, `=`, `var`, parameters), and
+    # mounted once, on such a parent, is taken; anything else keeps the
+    # routes as they were read. A parent may be redeclared inside a closure
+    # (`r.Route("/x", func(r chi.Router) {...})`) when the mount is a
+    # statement of the function body itself, out of that closure's reach.
+    private def local_mounts(function : LibTreeSitter::TSNode, body : LibTreeSitter::TSNode, source : String,
+                             local_groups : Hash(String, String),
+                             string_values : Hash(String, String)) : Hash(String, String)
+      result = Hash(String, String).new
+      return result unless Noir::TreeSitter.node_text(body, source).includes?(".Mount(")
+      declarations = Hash(String, Int32).new(0)
+      # Parameters and body-level bindings only, closures left out.
+      own_declarations = Hash(String, Int32).new(0)
+      top_level = Set(String).new
+      params = Set(String).new
+      built = Set(String).new
+      mounts = [] of {String, String, String, Bool}
+      count = ->(names : LibTreeSitter::TSNode?, top : Bool) do
+        if names
+          Noir::TreeSitter.each_named_child(names) do |id|
+            next unless Noir::TreeSitter.node_type(id) == "identifier"
+            name = Noir::TreeSitter.node_text(id, source)
+            declarations[name] += 1
+            if top
+              top_level << name
+              own_declarations[name] += 1
+            end
+          end
+        end
+        nil
+      end
+      Noir::TreeSitter.field(function, "parameters").try do |list|
+        Noir::TreeSitter.each_named_child(list) do |decl|
+          Noir::TreeSitter.each_named_child(decl) do |id|
+            next unless Noir::TreeSitter.node_type(id) == "identifier"
+            params << Noir::TreeSitter.node_text(id, source)
+            own_declarations[Noir::TreeSitter.node_text(id, source)] += 1
+          end
+          count.call(decl, false)
+        end
+      end
+      body_start = LibTreeSitter.ts_node_start_byte(body)
+      Noir::TreeSitter.walk(body) do |node|
+        up = Noir::TreeSitter.parent(node)
+        up = Noir::TreeSitter.parent(up) if up && Noir::TreeSitter.node_type(up) == "expression_statement"
+        up = Noir::TreeSitter.parent(up) if up && Noir::TreeSitter.node_type(up) == "statement_list"
+        top = !up.nil? && LibTreeSitter.ts_node_start_byte(up) == body_start
+        case Noir::TreeSitter.node_type(node)
+        when "parameter_declaration", "var_spec"
+          count.call(node, false)
+        when "range_clause"
+          count.call(Noir::TreeSitter.field(node, "left"), false)
+        when "short_var_declaration", "assignment_statement"
+          left = Noir::TreeSitter.field(node, "left")
+          count.call(left, top)
+          name = left.try { |l| Noir::TreeSitter.first_named_child(l) }
+          rhs = Noir::TreeSitter.field(node, "right").try { |r| Noir::TreeSitter.first_named_child(r) }
+          if name && rhs && Noir::TreeSitter.node_type(name) == "identifier" && Noir::TreeSitter.node_type(rhs) == "call_expression"
+            callee = Noir::TreeSitter.field(rhs, "function")
+            built << Noir::TreeSitter.node_text(name, source) if callee && Noir::TreeSitter.node_text(callee, source).matches?(LOCAL_ROUTER_CONSTRUCTOR)
+          end
+        when "call_expression"
+          callee = Noir::TreeSitter.field(node, "function")
+          next unless callee && Noir::TreeSitter.node_type(callee) == "selector_expression"
+          field = Noir::TreeSitter.field(callee, "field")
+          operand = Noir::TreeSitter.field(callee, "operand")
+          next unless field && operand && Noir::TreeSitter.node_text(field, source) == "Mount" && Noir::TreeSitter.node_type(operand) == "identifier"
+          args = Noir::TreeSitter.field(node, "arguments") || next
+          next unless Noir::TreeSitter.named_arg_count(args) == 2
+          path = nil
+          child = nil
+          Noir::TreeSitter.each_named_arg(args) do |arg|
+            if path.nil?
+              # A path not read in full mounts as an unread prefix.
+              path = path_expr_text(arg, source, string_values) || unread_group_prefix(arg, source, string_values) || ""
+            elsif Noir::TreeSitter.node_type(arg) == "identifier"
+              child = Noir::TreeSitter.node_text(arg, source)
+            end
+          end
+          if (name = child) && (prefix = path) && (prefix.lchop(UNREAD_PREFIX).empty? || prefix.lchop(UNREAD_PREFIX).starts_with?('/'))
+            mounts << {name, Noir::TreeSitter.node_text(operand, source), prefix.rstrip('/'), top}
+          end
+        end
+      end
+      function_level = (params | top_level).select { |name| declarations[name] == 1 }.to_set
+      mounts.select! do |(child, _, _, _)|
+        built.includes?(child) && declarations[child] == 1 && mounts.count { |(other, _, _, _)| other == child } == 1
+      end
+      children = mounts.map(&.[0]).to_set
+      # Parents first: a mounted parent resolves before its children.
+      8.times do
+        progressed = false
+        mounts.each do |(child, parent, path, top)|
+          next if result.has_key?(child)
+          if children.includes?(parent)
+            next unless result.has_key?(parent)
+          else
+            next unless function_level.includes?(parent) || (top && own_declarations[parent] == 1)
+          end
+          result[child] = "#{result[parent]? || local_groups[parent]? || ""}#{path}"
+          progressed = true
+        end
+        break unless progressed
+      end
+      result
     end
 
     # Classify a call_expression so `walk_chi` knows whether to descend
@@ -423,14 +641,14 @@ module Noir
       if name == config.prefix_method
         # (string, closure) -> push prefix. This also handles gf's
         # `.Group("/api", func(){...})`.
-        if chi_first_string_arg(call, source, string_values) && chi_closure_arg(call)
+        if chi_scope_prefix(call, source, string_values) && chi_closure_arg(call)
           return ChiCall::Route
         end
       end
 
       if (mw = config.middleware_method) && name == mw
         if chi_closure_arg(call)
-          if chi_first_string_arg(call, source, string_values)
+          if chi_scope_prefix(call, source, string_values)
             # (string, closure) -> push prefix. Chi's own `Group` takes no
             # path, but wrappers like gitea's `code.gitea.io/gitea/modules/web`
             # expose `m.Group("/path", func(){...})` — a path-scoped group.
@@ -451,6 +669,11 @@ module Noir
         return ChiCall::Bind
       end
 
+      if name == config.controller_bind_method && !chi_first_string_arg(call, source, string_values)
+        return ChiCall::BindController
+      end
+      return ChiCall::BindController if name == config.mount_method
+
       case name
       when "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "ALL",
            "Get", "Post", "Put", "Delete", "Patch", "Head", "Options"
@@ -467,6 +690,10 @@ module Noir
         # `r.HandleFunc("/x", h)` / `r.Handle("/x", h)` — match every
         # HTTP method (chi fans these over the full method set).
         return ChiCall::HandleAll if name == "HandleFunc" || name == "Handle"
+        # gitea's `modules/web` path groups: `m.PathGroup("/*", func(g) {...})`
+        # with `g.MatchPath("GET, HEAD", "/<ref:*>/status", h)` inside.
+        return ChiCall::PathGroup if name == "PathGroup" && chi_first_string_arg(call, source, string_values) && chi_closure_arg(call)
+        return ChiCall::MatchPath if name == "MatchPath"
       end
 
       ChiCall::None
@@ -491,6 +718,7 @@ module Noir
       args = Noir::TreeSitter.field(call, "arguments")
       return unless args
       raw_path = nil
+      unread = false
       handler_text = ""
       Noir::TreeSitter.each_named_arg(args) do |arg|
         case Noir::TreeSitter.node_type(arg)
@@ -500,8 +728,9 @@ module Noir
           # A constant/variable first argument is still the bind path
           # (`s.BindHandler(rootPath, h)`); resolve it before falling
           # back to treating the arg as the handler.
-          if raw_path.nil? && (resolved_path = string_expr_text(arg, source, string_values))
+          if raw_path.nil? && (resolved_path = route_path_text(arg, source, string_values))
             raw_path = resolved_path
+            unread = unread_base?(arg, source, string_values)
           elsif handler_text.empty? && !raw_path.nil?
             handler_text = Noir::TreeSitter.node_text(arg, source)
           end
@@ -521,6 +750,8 @@ module Noir
         raw_path,
         handler_text,
         Noir::TreeSitter.node_start_row(call),
+        offset: LibTreeSitter.ts_node_end_byte(call).to_i,
+        prefix_unresolved: unread,
       )
     end
 
@@ -559,7 +790,7 @@ module Noir
                                        prefix_stack : Array(String),
                                        local_groups : Hash(String, String),
                                        string_values : Hash(String, String) = Hash(String, String).new) : Array(Route)?
-      verbs = [] of Tuple(String, String, Int32, Array(String))
+      verbs = [] of Tuple(String, String, Int32, Int32, Array(String))
       cursor = call
       loop do
         function = Noir::TreeSitter.field(cursor, "function")
@@ -578,8 +809,8 @@ module Noir
           return if verbs.empty?
           base_prefix = local_groups[router_name]? || prefix_stack.join
           resolved = base_prefix.empty? ? raw_path : "#{base_prefix}#{raw_path}"
-          return verbs.reverse.map do |verb, handler_text, row, handler_args|
-            Route.new(router_name, verb, resolved, raw_path, handler_text, row, handler_args: handler_args)
+          return verbs.reverse.map do |verb, handler_text, row, offset, handler_args|
+            Route.new(router_name, verb, resolved, raw_path, handler_text, row, offset: offset, handler_args: handler_args)
           end
         end
 
@@ -588,7 +819,7 @@ module Noir
         if args = Noir::TreeSitter.field(cursor, "arguments")
           Noir::TreeSitter.each_named_arg(args) { |arg| collect_handler_arg_texts(arg, source, handler_args) }
         end
-        verbs << {name.upcase, chi_last_arg_text(cursor, source), Noir::TreeSitter.node_start_row(field), handler_args}
+        verbs << {name.upcase, chi_last_arg_text(cursor, source), Noir::TreeSitter.node_start_row(field), LibTreeSitter.ts_node_end_byte(cursor).to_i, handler_args}
         return unless Noir::TreeSitter.node_type(operand) == "call_expression"
         cursor = operand
       end
@@ -610,11 +841,14 @@ module Noir
     # registration whose FIRST string arg is the HTTP method and second
     # is the route path. The method may be a custom verb registered via
     # `chi.RegisterMethod` (LINK/WOOHOO/...), so it is emitted verbatim.
+    # `gitea_pattern` reads the path as a gitea `MatchPath` pattern, whose
+    # `<name>` / `<name:regex>` placeholders become `{name}`.
     private def decode_chi_methodfunc_call(call : LibTreeSitter::TSNode,
                                            source : String,
                                            prefix_stack : Array(String),
                                            local_groups : Hash(String, String),
-                                           string_values : Hash(String, String) = Hash(String, String).new) : Route?
+                                           string_values : Hash(String, String) = Hash(String, String).new,
+                                           gitea_pattern : Bool = false) : Route?
       function = Noir::TreeSitter.field(call, "function")
       return unless function
       operand = Noir::TreeSitter.field(function, "operand")
@@ -626,10 +860,11 @@ module Noir
       return unless args
       method = nil
       raw_path = nil
+      unread = false
       handler_text = ""
       handler_args = [] of String
       Noir::TreeSitter.each_named_arg(args) do |arg|
-        s = string_expr_text(arg, source, string_values)
+        s = route_path_text(arg, source, string_values)
         if method.nil?
           # First arg is the method: a string ("GET", "WOOHOO", ...) or an
           # `http.MethodDelete` constant.
@@ -639,6 +874,7 @@ module Noir
         elsif raw_path.nil?
           return if s.nil?
           raw_path = s
+          unread = unread_base?(arg, source, string_values)
         else
           handler_text = Noir::TreeSitter.node_text(arg, source) if handler_text.empty?
           collect_handler_arg_texts(arg, source, handler_args)
@@ -647,10 +883,11 @@ module Noir
       return unless (m = method) && (path = raw_path)
       return unless path.starts_with?("/")
       return if handler_text.empty?
+      path = path.gsub(GITEA_PATTERN_PARAM) { |_, match| "{#{match[1]}}" } if gitea_pattern
 
       base_prefix = local_groups[router_name]? || prefix_stack.join
       resolved = base_prefix.empty? ? path : group_join(base_prefix, path)
-      Route.new(router_name, m.upcase, resolved, path, handler_text, Noir::TreeSitter.node_start_row(call), handler_args: handler_args)
+      Route.new(router_name, m.upcase, resolved, path, handler_text, Noir::TreeSitter.node_start_row(call), offset: LibTreeSitter.ts_node_end_byte(call).to_i, handler_args: handler_args, prefix_unresolved: unread)
     end
 
     # Decode `r.HandleFunc("/path", h)` / `r.Handle("/path", h)` — chi
@@ -671,13 +908,15 @@ module Noir
       args = Noir::TreeSitter.field(call, "arguments")
       return unless args
       raw_path = nil
+      unread = false
       handler_text = ""
       handler_args = [] of String
       Noir::TreeSitter.each_named_arg(args) do |arg|
-        s = string_expr_text(arg, source, string_values)
+        s = route_path_text(arg, source, string_values)
         if raw_path.nil?
           return if s.nil?
           raw_path = s
+          unread = unread_base?(arg, source, string_values)
         else
           handler_text = Noir::TreeSitter.node_text(arg, source) if handler_text.empty?
           collect_handler_arg_texts(arg, source, handler_args)
@@ -689,7 +928,24 @@ module Noir
 
       base_prefix = local_groups[router_name]? || prefix_stack.join
       resolved = base_prefix.empty? ? path : group_join(base_prefix, path)
-      Route.new(router_name, "ANY", resolved, path, handler_text, Noir::TreeSitter.node_start_row(call), handler_args: handler_args)
+      Route.new(router_name, "ANY", resolved, path, handler_text, Noir::TreeSitter.node_start_row(call), offset: LibTreeSitter.ts_node_end_byte(call).to_i, handler_args: handler_args, prefix_unresolved: unread)
+    end
+
+    # `group.Bind(ctrl, ...)` as a `BIND` pseudo-route: the path is the
+    # group prefix active at the call, `handler_args` the bound values.
+    private def decode_controller_bind_call(call : LibTreeSitter::TSNode,
+                                            source : String,
+                                            prefix_stack : Array(String),
+                                            local_groups : Hash(String, String)) : Route?
+      operand = Noir::TreeSitter.field(call, "function").try { |fn| Noir::TreeSitter.field(fn, "operand") }
+      router_name = operand.try { |op| chi_router_operand_name(op, source) }
+      args = Noir::TreeSitter.field(call, "arguments")
+      return unless router_name && args
+      bound = [] of String
+      Noir::TreeSitter.each_named_arg(args) { |arg| bound << Noir::TreeSitter.node_text(arg, source) }
+      return if bound.empty?
+      prefix = local_groups[router_name]? || prefix_stack.join
+      Route.new(router_name, "BIND", prefix, "", bound.first, Noir::TreeSitter.node_start_row(call), offset: LibTreeSitter.ts_node_end_byte(call).to_i, handler_args: bound)
     end
 
     # Extract `{prefix, body_block, closure_node}` from a Route/Group call.
@@ -700,7 +956,7 @@ module Noir
                                       source : String,
                                       string_values : Hash(String, String),
                                       expect_prefix : Bool) : Tuple(String, LibTreeSitter::TSNode, LibTreeSitter::TSNode)?
-      prefix = expect_prefix ? chi_first_string_arg(call, source, string_values) : ""
+      prefix = expect_prefix ? chi_scope_prefix(call, source, string_values) : ""
       return if prefix.nil?
       closure = chi_closure_arg(call)
       return unless closure
@@ -720,11 +976,20 @@ module Noir
         # down (e.g. `const apiBase = "/api/v2"` used as `r.Route(apiBase,
         # ...)`). With an empty `string_values` map this still only
         # matches literals, preserving the original behaviour.
-        if s = string_expr_text(arg, source, string_values)
+        if s = path_expr_text(arg, source, string_values)
           return s
         end
       end
       nil
+    end
+
+    # The prefix of a scoped `r.Route(prefix, func(r chi.Router) {...})`:
+    # the first string argument, else, when the call has a closure, its
+    # first argument as an unread prefix (`r.Route(base+"/v1", ...)`).
+    private def chi_scope_prefix(call : LibTreeSitter::TSNode, source : String, string_values : Hash(String, String)) : String?
+      read = chi_first_string_arg(call, source, string_values)
+      return read if read || chi_closure_arg(call).nil?
+      Noir::TreeSitter.field(call, "arguments").try { |args| unread_group_prefix(Noir::TreeSitter.first_named_arg(args), source, string_values) }
     end
 
     private def chi_closure_arg(call : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
@@ -826,6 +1091,7 @@ module Noir
       args = Noir::TreeSitter.field(call, "arguments")
       return unless args
       raw_path = nil
+      unread = false
       path_was_literal = false
       handler_text = ""
       handler_args = [] of String
@@ -840,8 +1106,9 @@ module Noir
           # Resolve a constant/variable/concatenation path argument
           # (`r.Get(tokenPath, h)`, `r.Post(adminPath+"/x", h)`) before
           # treating a non-string arg as the handler.
-          if raw_path.nil? && (resolved_path = string_expr_text(arg, source, string_values))
+          if raw_path.nil? && (resolved_path = route_path_text(arg, source, string_values))
             raw_path = resolved_path
+            unread = unread_base?(arg, source, string_values)
           elsif !raw_path.nil?
             handler_text = Noir::TreeSitter.node_text(arg, source) if handler_text.empty?
             collect_handler_arg_texts(arg, source, handler_args)
@@ -866,11 +1133,13 @@ module Noir
       # `m.Get("", handler)` inside `m.Group("/secrets", func(){...})`.
       # It is accepted only when a group prefix is active and a handler
       # is present, so a value getter (`r.Get("")`) still cannot mint a
-      # route.
+      # route. The same wrapper appends a suffix to the group path the
+      # same way (`m.Get(".diff", h)`, `m.Get(".{ext}", h)` under
+      # `m.Group("/{index}", ...)`), under the same conditions.
       base_prefix = local_groups[router_name]? || prefix_stack.join
       unless raw_path.starts_with?("/")
-        group_root = raw_path.empty? && path_was_literal &&
-                     base_prefix.size > 0 && handler_text.size > 0
+        group_root = (raw_path.empty? || raw_path.starts_with?('.')) && path_was_literal &&
+                     !base_prefix.empty? && !handler_text.empty?
         return unless group_root
       end
 
@@ -898,9 +1167,13 @@ module Noir
         raw_path,
         handler_text,
         Noir::TreeSitter.node_start_row(call),
+        offset: LibTreeSitter.ts_node_end_byte(call).to_i,
         handler_args: handler_args,
+        prefix_unresolved: unread,
       )
     end
+
+    GITEA_PATTERN_PARAM = /<(\w+)(?::[^>]*)?>/
 
     # ---- private helpers --------------------------------------------------
   end

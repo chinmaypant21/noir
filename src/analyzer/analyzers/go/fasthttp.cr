@@ -6,6 +6,8 @@ require "../../engines/go_engine"
 
 module Analyzer::Go
   class Fasthttp < Analyzer
+    include GoTestPath
+    include GoRouteDetails
     analyzer_for "go_fasthttp"
 
     IMPORT_MARKER = "github.com/valyala/fasthttp"
@@ -30,7 +32,7 @@ module Analyzer::Go
         # twins on `GoCalleeExtractor`.
         file_contents = Hash(String, String).new
         go_files.each do |fp|
-          next if GoEngine.go_test_file?(base_relative_path(fp))
+          next if go_test_path?(fp)
           begin
             file_contents[fp] = read_file_content(fp)
           rescue IO::Error
@@ -47,7 +49,7 @@ module Analyzer::Go
         base_paths.each do |current_base_path|
           go_files.each do |path|
             next unless path_under_root?(path, current_base_path)
-            next if GoEngine.go_test_file?(base_relative_path(path))
+            next if go_test_path?(path)
             if File.exists?(path)
               content = read_file_content(path)
               next unless content_matches?(content, IMPORT_MARKER_RE)
@@ -69,30 +71,29 @@ module Analyzer::Go
               end
 
               # Resolve 1-hop callees for every route (see Gin).
-              route_rows = Set(Int32).new
-              routes_by_line.each_key { |row| route_rows << row }
+              route_offsets = ts_routes.map(&.offset).to_set
               external_fns = Noir::GoCalleeExtractor.function_bodies_for_directory(package_function_bodies, File.dirname(path))
               external_methods = Noir::GoCalleeExtractor.method_bodies_for_directory(package_method_bodies, File.dirname(path))
-              callees_by_route = Noir::GoCalleeExtractor.callees_for_routes_if(callees_needed?, content, path, route_rows, external_fns, external_methods)
-              named = Noir::GoNamedHandler.new(content, path, ts_routes, named_scope)
+              callees_by_route = Noir::GoCalleeExtractor.callees_for_routes_if(callees_needed?, content, path, route_offsets, external_fns, external_methods)
+              named = go_named_handler(content, path, ts_routes, named_scope)
 
-              GoEngine.strip_comments(content).each_line.with_index do |line, index|
+              each_route_line(GoEngine.strip_comments(content).lines, routes_by_line) do |line, index, ts_hits|
                 next if named.claim?(index, line)
 
-                details = Details.new(PathInfo.new(path, index + 1))
-
-                if ts_hits = routes_by_line[index]?
+                if ts_hits
                   ts_hits.each do |route|
-                    clean_path = normalize_fasthttp_path(route.path)
+                    details = go_route_details(route, path, content)
+                    clean_path = Noir::URLPath.normalize(route.path, Noir::URLPath::BRACE_OPTIONAL_CONSTRAINT, rooted: false)
                     Noir::TreeSitterGoRouteExtractor.fan_out_verbs(route.verb).each do |verb|
                       endpoint = Endpoint.new(clean_path, verb, details)
-                      if entries = callees_by_route[route.line]?
+                      if entries = callees_by_route[route.offset]?
                         entries.each do |entry|
                           name, callee_path, callee_line = entry
                           endpoint.push_callee(Callee.new(name, path: callee_path, line: callee_line))
                         end
                       end
                       endpoint.handler = named.handler_for(route)
+                      endpoint.resolution = named.resolution_for(route)
                       result << endpoint
                       named.bind(route, endpoint)
                       last_endpoint = endpoint
@@ -114,22 +115,18 @@ module Analyzer::Go
       result
     end
 
-    # Normalize fasthttp/router path-parameter syntax into the canonical
-    # `{name}` placeholder. fasthttp/router accepts optional params
-    # (`{name?}`), inline regex constraints (`{name:[0-9]+}`), and the
-    # two combined (`{name?:[a-zA-Z]+}`). The optimizer's generic
-    # `{name:regex}` stripper only matches identifier-then-colon, so the
-    # `?` optional marker leaks through as part of the param name
-    # (`name?`) and the URL keeps its regex body. Strip both here so the
-    # surfaced URL and the path-param names are clean.
-    private def normalize_fasthttp_path(path : String) : String
-      path.gsub(/\{([a-zA-Z0-9_]+)\??(?::[^{}]+)?\}/) { "{#{$1}}" }
-    end
+    SIMPLE_ROUTER_PATH = /\A(?:[\/\w.~-]|\{\w+\})*\z/
 
     private def add_fasthttp_params(line : String, endpoint : Endpoint)
       return if endpoint.method.empty?
       analyze_param_line(line).each do |param|
         next if param.name.empty?
+        # UserValue is a context lookup. On a fully resolved literal path
+        # with ordinary brace captures, only a matching capture is a path input.
+        if param.param_type == "path" && endpoint.handler && endpoint.resolution.nil? &&
+           endpoint.url.matches?(SIMPLE_ROUTER_PATH) && !endpoint.url.includes?("{#{param.name}}")
+          next
+        end
         unless endpoint.params.any? { |p| p.name == param.name && p.param_type == param.param_type }
           endpoint.params << param
         end
@@ -137,11 +134,8 @@ module Analyzer::Go
     end
 
     # Cheap pre-filter for `analyze_param_line`, called on EVERY line of
-    # every fasthttp file (not just route lines). Union of every literal
-    # substring any of the six scans below requires to possibly match —
-    # a single precompiled `Regex.union` (PCRE2 JIT) pass replaces six
-    # unconditional `String#scan` regex attempts on lines that can't
-    # possibly contain a param accessor.
+    # every fasthttp file (not just route lines). A precompiled union skips
+    # all accessor scans on lines without any of their required substrings.
     PARAM_LINE_SIGNAL_RE = Regex.union(
       "QueryArgs", "PostArgs", "Request.Header", "FormValue", "UserValue",
       "PostBody", ".Request.Body(",
@@ -151,18 +145,10 @@ module Analyzer::Go
       params = [] of Param
       return params unless line.matches?(PARAM_LINE_SIGNAL_RE)
 
-      # QueryArgs().Peek("param") or QueryArgs().Get("param")
-      line.scan(/(?:QueryArgs|PostArgs)\(\)\.(?:Peek|PeekMulti|Get|GetAll)\s*\(\s*"([^"]+)"\s*\)/) do |match|
-        param_name = match[1]
-        param_type = line.includes?("QueryArgs") ? "query" : "form"
-        params << Param.new(param_name, "", param_type)
-      end
-
-      # ctx.QueryArgs().Peek("param")
-      line.scan(/ctx\.(?:QueryArgs|PostArgs)\(\)\.(?:Peek|PeekMulti|Get|GetAll)\s*\(\s*"([^"]+)"\s*\)/) do |match|
-        param_name = match[1]
-        param_type = line.includes?("QueryArgs") ? "query" : "form"
-        params << Param.new(param_name, "", param_type)
+      # QueryArgs().Peek("param") or PostArgs().Peek("param")
+      line.scan(/\b(QueryArgs|PostArgs)\(\)\.(?:Peek|PeekMulti|Get|GetAll)\s*\(\s*"([^"]+)"\s*\)/) do |match|
+        param_type = match[1] == "QueryArgs" ? "query" : "form"
+        params << Param.new(match[2], "", param_type)
       end
 
       # Request.Header.Peek("header")

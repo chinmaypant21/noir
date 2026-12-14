@@ -46,6 +46,9 @@ module Noir
     @@directory_cache = Hash(String, Bool).new
     @@directory_mutex = Mutex.new
 
+    @@dotted_dirs_cache = Hash(String, Array(String)).new
+    @@dotted_dirs_mutex = Mutex.new
+
     # Filesystem-derived memos must not survive into a second scan of a
     # different tree in the same process (`--diff`, library use).
     Noir::ExtractionResultCache.register_clearer do
@@ -54,6 +57,7 @@ module Noir
       @@import_resolution_mutex.synchronize { @@import_resolution_cache.clear }
       @@package_siblings_mutex.synchronize { @@package_siblings_cache.clear }
       @@directory_mutex.synchronize { @@directory_cache.clear }
+      @@dotted_dirs_mutex.synchronize { @@dotted_dirs_cache.clear }
     end
 
     # An import declaration extracted from a source file.
@@ -85,30 +89,64 @@ module Noir
     # `package_name` is empty, the source-root step is skipped (no
     # safe inference possible) — same-directory siblings are still
     # yielded.
+    private def self.source_file?(path : String) : Bool
+      locator = CodeLocator.instance
+      locator.source_file?(path)
+    end
+
     def self.related_files(path : String,
                            package_name : String,
                            imports : Indexable(ImportRef),
                            extension : String,
                            &block : String ->) : Nil
       seen = Set(String).new
-      visit = ->(file : String) do
-        block.call(file) if seen.add?(file)
-      end
+      visit_file(path, seen) { |file| block.call(file) }
 
-      visit.call(path)
-
-      package_dir = File.dirname(path)
-      package_siblings(package_dir, extension).each do |sibling|
+      package_siblings(File.dirname(path), extension).each do |sibling|
         next if sibling == path
-        visit.call(sibling)
+        visit_file(sibling, seen) { |file| block.call(file) }
       end
 
+      import_files(path, package_name, imports, extension, seen) { |file| block.call(file) }
+    end
+
+    # Step 2 of `related_files` for every file of `package_dir`, in the
+    # same order and without skipping any one of them.
+    def self.package_files(package_dir : String, extension : String, & : String ->) : Nil
+      seen = Set(String).new
+      package_siblings(package_dir, extension).each do |sibling|
+        visit_file(sibling, seen) { |file| yield file }
+      end
+    end
+
+    # Step 3 of `related_files` alone: the files `imports` resolve to.
+    def self.import_files(path : String,
+                          package_name : String,
+                          imports : Indexable(ImportRef),
+                          extension : String,
+                          seen : Set(String) = Set(String).new,
+                          & : String ->) : Nil
       return if package_name.empty?
       source_root = source_root_for(path, package_name)
       return unless source_root
 
       imports.each do |imp|
-        resolve_import(source_root, imp, extension).each { |file| visit.call(file) }
+        resolve_import(source_root, imp, extension).each do |candidate|
+          visit_file(candidate, seen) { |file| yield file }
+        end
+      end
+    end
+
+    # `file` as the scan registered it (nothing when the scan holds a file
+    # list and `file` is not on it), at most once per `seen`.
+    def self.visit_file(file : String, seen : Set(String), & : String ->) : Nil
+      locator = CodeLocator.instance
+      if locator.scan_files_active?
+        if registered = locator.source_path?(file)
+          yield registered if seen.add?(registered)
+        end
+      elsif seen.add?(file)
+        yield file
       end
     end
 
@@ -136,13 +174,82 @@ module Noir
       end
 
       sibling_roots = sibling_source_roots(source_root)
-      last_sep = relative.rindex('/')
-      relative_dir = last_sep ? relative[0, last_sep] : ""
       local_roots = [source_root] + sibling_roots
       resolved = [] of String
-      if imp.wildcard?
+      # Roots holding dotted package folders (`com.example/model` for
+      # `com.example.model`) try every spelling under the importing module's
+      # own root, then under its siblings, before any wider root: the nearer
+      # module's package wins whichever way the other one spells it.
+      dotted = dotted_spellings(source_root, local_roots, imp.path)
+      unless dotted.empty?
+        spellings = [relative] + dotted
+        [[source_root], sibling_roots].each do |roots|
+          next if roots.empty?
+          spellings.each do |spelling|
+            resolved = resolve_spelling(roots.first, roots[1..], roots, spelling, imp.wildcard?, extension, wide: false)
+            break unless resolved.empty?
+          end
+          break unless resolved.empty?
+        end
+      end
+      resolved = resolve_spelling(source_root, sibling_roots, local_roots, relative, imp.wildcard?, extension) if resolved.empty?
+
+      @@import_resolution_mutex.synchronize do
+        Noir::ExtractionResultCache.store_capped(@@import_resolution_cache, cache_key, resolved, IMPORT_RESOLUTION_MAX_ENTRIES)
+      end
+    end
+
+    # `dotted_path` spelled under each dotted folder directly below
+    # `local_roots` that is a prefix of it.
+    private def self.dotted_spellings(source_root : String, local_roots : Array(String), dotted_path : String) : Array(String)
+      dotted_package_dirs(source_root, local_roots).compact_map do |folder|
+        if dotted_path == folder
+          folder
+        elsif dotted_path.starts_with?(folder) && dotted_path[folder.size]? == '.'
+          "#{folder}/#{dotted_path[(folder.size + 1)..].tr(".", "/")}"
+        end
+      end
+    end
+
+    # Names of the directories with a dot directly below `local_roots`.
+    # Almost always none; one memoised glob per root, and the union kept
+    # per source root so an import does not revisit every sibling root.
+    private def self.dotted_package_dirs(source_root : String, local_roots : Array(String)) : Array(String)
+      key = "\0#{source_root}" # never a path, so never a `dotted_dirs_below` key
+      @@dotted_dirs_mutex.synchronize do
+        if cached = @@dotted_dirs_cache[key]?
+          return cached
+        end
+      end
+      dirs = local_roots.flat_map { |root| dotted_dirs_below(root) }.uniq!
+      @@dotted_dirs_mutex.synchronize { @@dotted_dirs_cache[key] = dirs }
+    end
+
+    private def self.dotted_dirs_below(root : String) : Array(String)
+      @@dotted_dirs_mutex.synchronize do
+        if cached = @@dotted_dirs_cache[root]?
+          return cached
+        end
+      end
+      dirs = [] of String
+      locator = CodeLocator.instance
+      if locator.scan_files_active?
+        dirs = locator.source_child_directories(root).map { |entry| File.basename(entry) }.select(&.includes?('.')).sort!
+      else
+        safe_glob(root, "*.*") { |entry| dirs << File.basename(entry) if directory?(entry) }
+      end
+      @@dotted_dirs_mutex.synchronize { @@dotted_dirs_cache[root] = dirs }
+    end
+
+    private def self.resolve_spelling(source_root : String, sibling_roots : Array(String), local_roots : Array(String),
+                                      relative : String, wildcard : Bool, extension : String,
+                                      wide : Bool = true) : Array(String)
+      last_sep = relative.rindex('/')
+      relative_dir = last_sep ? relative[0, last_sep] : ""
+      resolved = [] of String
+      if wildcard
         local_roots.each { |root| resolved.concat(files_in(root, relative, extension)) }
-        if resolved.empty?
+        if resolved.empty? && wide
           registered_package_roots(source_root, relative).each { |root| resolved.concat(files_in(root, relative, extension)) }
         end
       else
@@ -155,7 +262,7 @@ module Noir
         resolved = class_files_in([source_root], relative, relative_dir, extension)
         resolved = class_files_in(sibling_roots, relative, relative_dir, extension) if resolved.empty?
         wider_roots = [] of String
-        if resolved.empty?
+        if resolved.empty? && wide
           wider_roots = registered_package_roots(source_root, relative_dir)
           resolved = class_files_in(wider_roots, relative, relative_dir, extension)
         end
@@ -169,10 +276,7 @@ module Noir
           end
         end
       end
-
-      @@import_resolution_mutex.synchronize do
-        Noir::ExtractionResultCache.store_capped(@@import_resolution_cache, cache_key, resolved, IMPORT_RESOLUTION_MAX_ENTRIES)
-      end
+      resolved
     end
 
     private def self.class_files_in(roots : Array(String), relative : String,
@@ -181,7 +285,7 @@ module Noir
       roots.each do |root|
         next unless directory?(File.join(root, relative_dir))
         file = File.join(root, "#{relative}.#{extension}")
-        found << file if File.exists?(file)
+        found << file if source_file?(file)
       end
       found
     end
@@ -203,7 +307,12 @@ module Noir
       end
 
       siblings = [] of String
-      safe_glob(package_dir, "*.#{extension}") { |sibling| siblings << sibling }
+      locator = CodeLocator.instance
+      if locator.scan_files_active?
+        siblings = locator.source_files_in(package_dir).select(&.ends_with?(".#{extension}")).sort!
+      else
+        safe_glob(package_dir, "*.#{extension}") { |sibling| siblings << sibling }
+      end
 
       @@package_siblings_mutex.synchronize do
         Noir::ExtractionResultCache.store_capped(@@package_siblings_cache, cache_key, siblings, PACKAGE_SIBLINGS_MAX_ENTRIES)
@@ -213,6 +322,9 @@ module Noir
     # Memoised `Dir.exists?`. See the call site for why the directory
     # test is an exact short-circuit for the file test.
     private def self.directory?(path : String) : Bool
+      locator = CodeLocator.instance
+      return locator.source_directory?(path) if locator.scan_files_active?
+
       @@directory_mutex.synchronize do
         if cached = @@directory_cache[path]?
           return cached
@@ -233,16 +345,30 @@ module Noir
     # `com.foo` returns `src/main/java`. Returns nil when the package
     # path doesn't actually trail the file's directory (the source
     # tree is laid out differently and we can't safely resolve
-    # imports).
+    # imports). javac also accepts a folder that spells several package
+    # segments with dots (`src/main/java/com.example/web` for
+    # `com.example.web`), so a folder may consume more than one segment.
     def self.source_root_for(file_path : String, package_name : String) : String?
       package_segments = package_name.split('.')
-      dir = File.dirname(file_path)
-      dir_segments = dir.split('/')
-      return if dir_segments.size < package_segments.size
-      tail = dir_segments[(dir_segments.size - package_segments.size)..]
-      return unless tail == package_segments
-      root = dir_segments[0, dir_segments.size - package_segments.size].join('/')
+      dir_segments = File.dirname(file_path).split('/')
+      remaining = package_segments.size
+      idx = dir_segments.size
+      while remaining > 0 && idx > 0
+        parts = dir_segments[idx - 1].split('.')
+        break if parts.empty? || parts.size > remaining
+        break unless package_segments[remaining - parts.size, parts.size] == parts
+        remaining -= parts.size
+        idx -= 1
+      end
+      return unless remaining == 0
+      root = dir_segments[0, idx].join('/')
       root.empty? ? "." : root
+    end
+
+    # Whether `file` is where the type `fqn` lives: `com/foo/Bar.java`, or
+    # with package folders spelled with dots (`com.foo/Bar.java`).
+    def self.fqn_file?(file : String, fqn : String, extension : String) : Bool
+      "/#{file}".tr("/", ".").ends_with?(".#{fqn}.#{extension}")
     end
 
     # Gradle/Maven multi-module JVM repos often keep controllers in one
@@ -264,10 +390,18 @@ module Noir
         if (lang == "java" || lang == "kotlin") && segments[-2] == "main" && segments[-3] == "src"
           module_root = segments[0, segments.size - 3].join('/')
           workspace_root = File.dirname(module_root)
-          safe_glob(workspace_root, "*/src/main/#{lang}") do |candidate|
-            next unless Dir.exists?(candidate)
-            candidate_expanded = Noir::PathScope.expand(candidate)
-            roots << candidate if candidate_expanded != expanded
+          locator = CodeLocator.instance
+          if locator.scan_files_active?
+            locator.source_child_directories(workspace_root).sort.each do |dir|
+              candidate = File.join(dir, "src", "main", lang)
+              roots << candidate if candidate != expanded && locator.source_directory?(candidate)
+            end
+          else
+            safe_glob(workspace_root, "*/src/main/#{lang}") do |candidate|
+              next unless Dir.exists?(candidate)
+              candidate_expanded = Noir::PathScope.expand(candidate)
+              roots << candidate if candidate_expanded != expanded
+            end
           end
         end
       end
@@ -412,7 +546,7 @@ module Noir
       # nothing. Mirrors Node's behaviour for fully-qualified
       # `./foo.ts` imports.
       if extensions.any? { |ext| import_specifier.ends_with?(".#{ext}") }
-        return combined if File.exists?(combined)
+        return combined if source_file?(combined)
 
         # TS ESM fallback: a `.js`-family specifier resolves to the
         # sibling `.ts` source when the literal `.js` file is absent.
@@ -424,7 +558,7 @@ module Noir
           base = combined[0...(combined.size - js_ext.size)]
           ts_exts.each do |ts_ext|
             candidate = "#{base}#{ts_ext}"
-            return candidate if File.exists?(candidate)
+            return candidate if source_file?(candidate)
           end
         end
         return
@@ -432,13 +566,13 @@ module Noir
 
       extensions.each do |ext|
         candidate = "#{combined}.#{ext}"
-        return candidate if File.exists?(candidate)
+        return candidate if source_file?(candidate)
       end
 
-      if Dir.exists?(combined)
+      if directory?(combined)
         extensions.each do |ext|
           candidate = File.join(combined, "index.#{ext}")
-          return candidate if File.exists?(candidate)
+          return candidate if source_file?(candidate)
         end
       end
 
@@ -516,6 +650,23 @@ module Noir::ImportGraph::Python
     CODE = 1
   end
 
+  # Stop after six package re-exports.
+  MAX_PACKAGE_REEXPORT_HOPS = 6
+
+  @@symbol_cache = Hash(Tuple(String, String, UInt64), Hash(String, Tuple(String, String))).new
+  @@package_import_cache = Hash(Tuple(String, String), Hash(String, Tuple(String, String))).new
+  @@symbol_mutex = Mutex.new
+  @@root_chains = Hash(String, Array(String)).new
+  @@root_chains_mutex = Mutex.new
+
+  Noir::ExtractionResultCache.register_clearer do
+    @@symbol_mutex.synchronize do
+      @@symbol_cache.clear
+      @@package_import_cache.clear
+    end
+    @@root_chains_mutex.synchronize { @@root_chains.clear }
+  end
+
   # Find every `import` and `from … import …` line in `content`
   # and resolve each name to a `{filepath, package_type}` tuple.
   # Returns an empty hash for files that import nothing
@@ -529,7 +680,7 @@ module Noir::ImportGraph::Python
   def self.find_imported_modules(app_base_path : String,
                                  file_path : String,
                                  content : String? = nil) : Hash(String, Tuple(String, Int32))
-    content = Noir::TextFile.read(file_path) if content.nil?
+    content ||= CodeLocator.instance.read_source(file_path) || ""
 
     file_base_path = file_path
     file_base_path = File.dirname(file_path) if file_path.ends_with? ".py"
@@ -541,7 +692,8 @@ module Noir::ImportGraph::Python
     import_map
   end
 
-  # Map each name an import binds to `{declaring file, original name}`.
+  # Map each name an import binds to `{declaring file, original name}`,
+  # following explicit re-exports through package `__init__.py` files.
   # `from pkg.mod import bp as users_bp` keys `users_bp` to
   # `{pkg/mod.py, "bp"}`, so a caller can find the object where it was
   # declared, under the name it was declared with. A name that binds a
@@ -551,7 +703,25 @@ module Noir::ImportGraph::Python
   def self.find_imported_symbols(app_base_path : String,
                                  file_path : String,
                                  content : String? = nil) : Hash(String, Tuple(String, String))
-    content = Noir::TextFile.read(file_path) if content.nil?
+    content ||= CodeLocator.instance.read_source(file_path) || ""
+
+    key = {app_base_path, file_path, Noir::ExtractionResultCache.source_fingerprint(content)}
+    if cached = @@symbol_mutex.synchronize { @@symbol_cache[key]? }
+      return cached
+    end
+
+    symbols = imported_symbols_from_content(app_base_path, file_path, content)
+    symbols.each do |local, target|
+      next if target[1].empty? || File.basename(target[0]) != "__init__.py"
+      symbols[local] = resolve_package_reexport(app_base_path, target[0], target[1], 0,
+        Set(Tuple(String, String)).new) || target
+    end
+    @@symbol_mutex.synchronize { Noir::ExtractionResultCache.store_capped(@@symbol_cache, key, symbols) }
+  end
+
+  private def self.imported_symbols_from_content(app_base_path : String,
+                                                 file_path : String,
+                                                 content : String) : Hash(String, Tuple(String, String))
     file_dir = file_path.ends_with?(".py") ? File.dirname(file_path) : file_path
 
     symbols = Hash(String, Tuple(String, String)).new
@@ -569,17 +739,112 @@ module Noir::ImportGraph::Python
         name, _, alias_name = spec.strip.partition(/\s+as\s+/)
         next if name.empty? || name == "*"
         local = alias_name.empty? ? name : alias_name.strip
-        if from_import.empty?
-          file = resolve_module_file(package_path, name)
-          symbols[local] = {file, ""} if file
-        elsif file = resolve_module_file(package_path, module_dotted.empty? ? name : "#{module_dotted}.#{name}")
-          symbols[local] = {file, ""}
-        elsif file = resolve_module_file(package_path, module_dotted)
-          symbols[local] = {file, name}
+        target = imported_symbol_target(package_path, module_dotted, from_import.empty?, name)
+        if target.nil? && !from_import.starts_with?(".") &&
+           (rest = root_package_relative(package_path, from_import.empty? ? name : module_dotted))
+          target = from_import.empty? ? imported_symbol_target(package_path, "", true, rest) : imported_symbol_target(package_path, rest, false, name)
         end
+        symbols[local] = target if target
       end
     end
     symbols
+  end
+
+  # `{file, original name}` for one name an import statement binds:
+  # `plain` is a bare `import name`; otherwise `name` comes from the
+  # `module_dotted` module (empty for `from . import name`).
+  private def self.imported_symbol_target(package_path : String, module_dotted : String,
+                                          plain : Bool, name : String) : Tuple(String, String)?
+    if plain
+      file = resolve_module_file(package_path, name)
+      return file ? {file, ""} : nil
+    end
+    if file = resolve_module_file(package_path, module_dotted.empty? ? name : "#{module_dotted}.#{name}")
+      {file, ""}
+    elsif file = resolve_module_file(package_path, module_dotted)
+      {file, name}
+    end
+  end
+
+  private def self.resolve_package_reexport(app_base_path : String,
+                                            file_path : String,
+                                            name : String,
+                                            depth : Int32,
+                                            visited : Set(Tuple(String, String))) : Tuple(String, String)?
+    return if name.empty? || File.basename(file_path) != "__init__.py" || depth >= MAX_PACKAGE_REEXPORT_HOPS
+
+    key = {file_path, name}
+    return if visited.includes?(key)
+    visited << key
+
+    cache_key = {app_base_path, file_path}
+    imports = @@symbol_mutex.synchronize { @@package_import_cache[cache_key]? }
+    unless imports
+      source = CodeLocator.instance.read_source(file_path) || return
+      imports = imported_symbols_from_content(app_base_path, file_path, source)
+      @@symbol_mutex.synchronize do
+        Noir::ExtractionResultCache.store_capped(@@package_import_cache, cache_key, imports)
+      end
+    end
+    target = imports[name]?
+    return unless target
+
+    resolve_package_reexport(app_base_path, target[0], target[1], depth + 1, visited) || target
+  end
+
+  # `dotted` relative to `base` when it names `base` through the package
+  # chain above it and that chain's parent lies outside the scan. A scan
+  # rooted at the package directory `myapp/` reads `from myapp.api.deps
+  # import X` as `api.deps`; one rooted at the subpackage `src/pkg/api/`
+  # reads `pkg.api.views` as `views`, since the directories where those
+  # names resolve were not scanned. `base` must be a package (hold an
+  # `__init__.py`): a plain directory that happens to be named `fastapi`
+  # says nothing about `fastapi.security`. Any tail of the chain counts
+  # (`api.views` too), longest first. Nil when no tail matches, when the
+  # parent is scanned (it resolves from there), or when `base` has an
+  # entry named like the first segment (it resolves as written). A bare
+  # `myapp` gives `""`, the package itself. Callers retry with the result
+  # only after the path failed as written, and keep it only if it resolves.
+  def self.root_package_relative(base : String, dotted : String) : String?
+    return if dotted.empty?
+    segments = dotted.split('.')
+    return if segments.any?(&.empty?)
+    candidate = File.join(base, segments[0])
+    return if python_directory?(candidate) || python_file?("#{candidate}.py")
+
+    chain = root_package_chain(base)
+    chain.size.times do |start|
+      tail = chain[start..]
+      next unless segments.size >= tail.size && segments[0, tail.size] == tail
+      return segments[tail.size..].join('.')
+    end
+    nil
+  end
+
+  # Package names from the outermost package above `base` down to `base`
+  # (`["pkg", "api"]` for `src/pkg/api/`), empty when `base` is not a
+  # package or its parent is scanned. The directories above the scan are
+  # only probed for `__init__.py`, never read.
+  private def self.root_package_chain(base : String) : Array(String)
+    normalized = Noir::PathScope.normalize_root(base)
+    key = "#{normalized}\0#{CodeLocator.instance.scan_base_paths.join('\0')}"
+    if cached = @@root_chains_mutex.synchronize { @@root_chains[key]? }
+      return cached
+    end
+
+    chain = [] of String
+    parent = File.dirname(normalized)
+    parent_scanned = CodeLocator.instance.scan_base_paths.any? { |scan_base| Noir::PathScope.under_root?(parent, scan_base) }
+    if !parent_scanned && python_file?(File.join(base, "__init__.py"))
+      dir = normalized
+      chain << File.basename(dir)
+      while parent != dir && File.file?(File.join(parent, "__init__.py"))
+        chain.unshift(File.basename(parent))
+        dir = parent
+        parent = File.dirname(dir)
+      end
+    end
+    @@root_chains_mutex.synchronize { @@root_chains[key] = chain }
   end
 
   # The `.py` file a dotted module path names under `package_path`: the
@@ -590,29 +855,63 @@ module Noir::ImportGraph::Python
     segments = dotted.empty? ? [] of String : dotted.split(".")
     segments.each_with_index do |segment, index|
       candidate = File.join(dir, segment)
-      if index == segments.size - 1 && File.file?("#{candidate}.py")
+      if index == segments.size - 1 && python_file?("#{candidate}.py") && exact_entry?(dir, "#{segment}.py")
         return "#{candidate}.py"
-      elsif File.directory?(candidate)
+      elsif python_directory?(candidate) && exact_entry?(dir, segment)
         dir = candidate
       else
         return
       end
     end
     init = File.join(dir, "__init__.py")
-    File.file?(init) ? init : nil
+    python_file?(init) ? init : nil
+  end
+
+  # Python matches module names case-sensitively; a case-insensitive file
+  # system (macOS, Windows) would otherwise let `from .models import
+  # Order` bind the module `order.py` instead of the re-exported class.
+  @@dir_entries = Hash(String, Set(String)).new
+  @@dir_entries_mutex = Mutex.new
+
+  private def self.python_file?(path : String) : Bool
+    locator = CodeLocator.instance
+    locator.source_file?(path)
+  end
+
+  private def self.python_directory?(path : String) : Bool
+    locator = CodeLocator.instance
+    locator.scan_files_active? ? locator.source_directory?(path) : File.directory?(path)
+  end
+
+  private def self.exact_entry?(dir : String, name : String) : Bool
+    # The registry's keys preserve case, even on case-insensitive filesystems.
+    return true if CodeLocator.instance.scan_files_active?
+
+    entries = @@dir_entries_mutex.synchronize { @@dir_entries[dir]? }
+    unless entries
+      entries = begin
+        Dir.children(dir).to_set
+      rescue File::Error
+        Set(String).new
+      end
+      @@dir_entries_mutex.synchronize { @@dir_entries[dir] = entries }
+    end
+    entries.includes?(name)
   end
 
   # Yield every `import` / `from … import …` statement as `{from part,
   # comma-separated names}` (the from part is empty for a plain
   # `import`). Indented imports count too: an app factory routinely
   # imports its blueprints inside `create_app()`.
-  private def self.each_import_statement(content : String, &) : Nil
+  def self.each_import_statement(content : String, &) : Nil
     # A parenthesised import still waiting for its `)`: the `from` part
     # and the names collected so far. Collected per line with comments
     # cut first, so neither a `(`/`)` in a `#` comment nor a CRLF
     # terminator can shift where the name list starts or stops.
     open_from : String? = nil
     open_names = String::Builder.new
+    # An import line ending in `\`, waiting for the rest of its statement.
+    continued : String? = nil
     content.each_line do |raw_line|
       if from = open_from
         code = strip_import_comment(raw_line)
@@ -626,7 +925,23 @@ module Noir::ImportGraph::Python
         next
       end
 
+      if head = continued
+        raw_line = head + raw_line.lstrip
+        continued = nil
+      end
       line = raw_line.lstrip
+      # `from m import A, \` goes on with `B` on the next line: join the
+      # physical lines first, as Python does, or every name after the break
+      # is dropped. Only an import line starts a join, so a `\` in a string
+      # or a comment elsewhere never pulls in the line after it.
+      if line.starts_with?("from") || line.starts_with?("import")
+        code = strip_import_comment(line).rstrip
+        if code.ends_with?('\\')
+          continued = "#{code.rchop} "
+          next
+        end
+      end
+
       from_import = ""
       imports = ""
 
@@ -637,9 +952,10 @@ module Noir::ImportGraph::Python
           imports = match[2]
         end
       elsif line.starts_with?("import")
-        line.scan(/import\s*([^'"\s\\]*)/) do |match|
-          next if match.size != 2
-          imports = match[1]
+        # `import a.b`, `import a.b as c`, `import a, b as c`: the alias is
+        # the name the module is bound to.
+        if match = line.match(/\Aimport\s+([^'"\\;]*)/)
+          imports = match[1].rstrip
         end
       end
 
@@ -676,9 +992,12 @@ module Noir::ImportGraph::Python
                                       from_import : String,
                                       imports : String) : Nil
     package_path = app_base_path
-    # `..` resolves to file's parent dir; `.` to file's dir.
+    absolute = !from_import.starts_with?(".")
+    # `..` resolves to file's parent dir; `.` to file's dir. The parent is
+    # taken lexically, not as `dir/..`: the resolved path is compared with
+    # the scanned file paths, which never spell `..`.
     if from_import.starts_with?("..")
-      package_path = File.join(file_base_path, "..")
+      package_path = File.dirname(file_base_path)
       from_import = from_import[2..]
     elsif from_import.starts_with?(".")
       package_path = file_base_path
@@ -688,7 +1007,7 @@ module Noir::ImportGraph::Python
     imports.split(",").each do |import|
       import = import.strip
       if import.starts_with?("..")
-        package_path = File.join(file_base_path, "..")
+        package_path = File.dirname(file_base_path)
       elsif import.starts_with?(".")
         package_path = file_base_path
       end
@@ -697,6 +1016,16 @@ module Noir::ImportGraph::Python
       dotted_as_names = "#{from_import}.#{import}" unless from_import.empty?
 
       import_package_map = find_imported_package(package_path, dotted_as_names)
+      if import_package_map.empty? && absolute && !import.starts_with?(".") &&
+         (rest = root_package_relative(app_base_path, dotted_as_names))
+        import_package_map = rest.empty? ? import_package_map : find_imported_package(app_base_path, rest)
+        if import_package_map.empty? && !rest.includes?('.')
+          # `from myapp import app` / `import myapp`: a name the root package
+          # binds, reported with no file as a scan from the parent reports it.
+          bound, _, alias_name = (rest.empty? ? dotted_as_names : rest).partition(/\s+as\s+/)
+          import_package_map = [{alias_name.empty? ? bound.strip : alias_name.strip, "", PackageType::CODE}]
+        end
+      end
       next if import_package_map.empty?
       import_package_map.each do |name, filepath, package_type|
         import_map[name] = {filepath, package_type}
@@ -737,10 +1066,10 @@ module Noir::ImportGraph::Python
       travel_package_path = File.join(package_path, names)
 
       py_guess = "#{travel_package_path}.py"
-      if File.directory?(travel_package_path)
+      if python_directory?(travel_package_path)
         package_path = travel_package_path
         is_positive_travel = true
-      elsif dotted_as_names_split.size - 2 <= index && File.exists?(py_guess)
+      elsif dotted_as_names_split.size - 2 <= index && python_file?(py_guess)
         py_path = py_guess
         is_positive_travel = true
       else
@@ -758,7 +1087,7 @@ module Noir::ImportGraph::Python
           import, alias_name = import.split(" as ")
         end
 
-        package_type = File.exists?(File.join(package_path, "#{import}.py")) ? PackageType::FILE : PackageType::CODE
+        package_type = python_file?(File.join(package_path, "#{import}.py")) ? PackageType::FILE : PackageType::CODE
 
         if alias_name.nil?
           package_map << {import, py_path, package_type}

@@ -6,7 +6,9 @@ sort_by = "weight"
 
 +++
 
-스캔마다 쓰는 옵션을 `config.yaml`에 적어 두면 매번 다시 입력하지 않아도 됩니다.
+{% mascot(mood="fix") %}
+스캔할 때마다 같은 옵션을 입력하고 있어? 자주 쓰는 옵션은 `config.yaml`에 한 번만 적어 둬.
+{% end %}
 
 ## 파일 위치
 
@@ -24,7 +26,7 @@ sort_by = "weight"
 noir scan . --config-file ./ci/noir.yaml
 ```
 
-`noir config`로 설정 파일을 직접 다룰 수도 있습니다.
+설정 파일은 `noir config`로 다룹니다.
 
 ```bash
 noir config init   # 기본 설정 생성 (여러 번 실행해도 안전)
@@ -102,7 +104,7 @@ noir scan /path/to/my/project -f json -u https://api.example.com --exclude-codes
 
 ## 키 참고
 
-`noir config init`은 지원하는 모든 키에 주석을 단 파일을 만듭니다. 위 예시는 그중 일부만 골라 보여 줍니다. CLI 플래그는 항상 설정 파일보다 우선합니다. 아래 키 이름은 생성된 파일과 같습니다. v0의 `send_es` / `send_proxy` 같은 옛 이름도 읽히지만, v1 이름으로 바꿔 두세요.
+`noir config init`은 지원하는 모든 키에 주석을 단 파일을 만듭니다. 위 예시는 그중 일부만 골라 보여 줍니다. 아래 키 이름은 생성된 파일과 같습니다. v0의 `send_es` / `send_proxy` 같은 옛 이름도 읽히지만, v1 이름으로 바꿔 두세요.
 
 ### 스캔 경로와 범위
 
@@ -114,7 +116,7 @@ noir scan /path/to/my/project -f json -u https://api.example.com --exclude-codes
 | `techs` | CSV | `-t` / `--techs` | 자동 탐지에 더해 분석기 집합에 기술 추가 |
 | `only_techs` | CSV | `--only-techs` | 실행할 기술 탐지기 제한 |
 | `exclude_techs` | CSV | `--exclude-techs` | 탐지 후 최종 집합에서 기술 제거 |
-| `concurrency` | int | `--concurrency` / `NOIR_CONCURRENCY` | 워커 수 (기본값: CPU 수, 4–32 범위로 제한). 우선순위: 플래그 > `NOIR_CONCURRENCY` > 설정 파일 > 기본값 |
+| `concurrency` | int | `--concurrency` / `NOIR_CONCURRENCY` | 워커 수 (기본값: CPU 수, 4-32 범위로 제한). 우선순위: 플래그 > `NOIR_CONCURRENCY` > 설정 파일 > 기본값 |
 
 ### 출력
 
@@ -157,6 +159,7 @@ noir scan /path/to/my/project -f json -u https://api.example.com --exclude-codes
 | `passive_scan_no_update_check` | bool | `--passive-scan-no-update-check` | 업데이트 확인 건너뛰기 |
 | `all_taggers` | bool | `-T` / `--use-all-taggers` | 모든 태거 활성화 |
 | `use_taggers` | CSV | `--use-taggers` | 선택한 태거만 활성화 |
+| `tagger_rules_path` | list | `--tagger-rules` | 커스텀 YAML 태그 규칙 파일 또는 디렉터리(항상 실행) |
 
 ### 프로브와 내보내기
 

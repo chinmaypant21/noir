@@ -7,6 +7,10 @@ sort_by = "weight"
 +++
 
 ## 발표
+
+### 하이라이트: OWASP Korea Day 2026 - Noir 핸즈온 워크숍
+참가자들이 Noir에 직접 기여한 오프라인 워크숍입니다. [핸즈온 후기 읽기](@/blog/owasp-korea-day-2026/index.ko.md)
+
 ### 하이라이트: OWASP Seoul (2025년 8월) - Open Source Gardening
 OWASP Seoul 밋업에서 OWASP Noir와 개발 과정을 소개한 발표입니다.
 

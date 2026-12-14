@@ -12,11 +12,25 @@ require "../../func_spec.cr"
 # Java analyzer in the directory composed paths with `Helper.join_paths`;
 # only the two Spring analyzers fell through to the global.
 expected_endpoints = [
+  Endpoint.new("/servlet/tenant-info", "GET"),
+  Endpoint.new("/portal/external", "GET"),
+  Endpoint.new("/portal/choice", "GET"),
   Endpoint.new("/portal", "GET"),
   Endpoint.new("/portal/users", "POST"),
 ]
 
-FunctionalTester.new("fixtures/java/spring_context_bare/", {
+tester = FunctionalTester.new("fixtures/java/spring_context_bare/", {
   :techs     => 1,
   :endpoints => expected_endpoints.size,
-}, expected_endpoints).perform_tests
+}, expected_endpoints)
+tester.perform_tests
+
+describe "spring_context_bare route resolution", tags: "functional" do
+  it "records the evidence for each reported route" do
+    tester.endpoints.find! { |ep| ep.url == "/servlet/tenant-info" }.resolution.should eq({"prefix" => "unresolved"})
+    tester.endpoints.find! { |ep| ep.url == "/portal/choice" }.resolution.should eq({"prefix" => "unresolved"})
+    tester.endpoints.find! { |ep| ep.url == "/portal/external" }.resolution.should eq({"prefix" => "unresolved"})
+    tester.endpoints.find! { |ep| ep.url == "/portal" }.resolution.should be_nil
+    tester.endpoints.find! { |ep| ep.url == "/portal/users" }.resolution.should be_nil
+  end
+end

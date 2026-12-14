@@ -108,25 +108,32 @@ module Analyzer::Specification
         msg_body = extract_brace_block(content, brace_pos, file_chars)
         next if msg_body.nil?
 
-        fields = [] of Param
-
-        msg_body.each_line do |line|
-          line = line.strip
-          next if line.empty? || line.starts_with?("//") || line.starts_with?("reserved") || line.starts_with?("option")
-          # Skip nested message/enum/oneof declarations
-          next if line.starts_with?("message ") || line.starts_with?("enum ") || line.starts_with?("oneof ")
-          next if line == "}"
-
-          # Match field patterns: [optional|repeated] type name = number;
-          if field_match = line.match(/^\s*(?:optional\s+|repeated\s+|required\s+)?(?:map<[\w.]+\s*,\s*[\w.]+>|[\w.]+)\s+(\w+)\s*=\s*\d+/)
-            fields << Param.new(field_match[1], "", "json")
-          end
-        end
-
-        messages[msg_name] = fields
+        messages[msg_name] = Grpc.message_fields(msg_body)
       end
 
       messages
+    end
+
+    # The fields a message body declares itself. A nested `message`, `enum` or
+    # `extend` block is skipped whole (it is parsed as its own message); a
+    # `oneof` body's members are fields of the enclosing message.
+    def self.message_fields(msg_body : String) : MessageFields
+      fields = [] of Param
+      nested_depth = 0
+      msg_body.each_line do |line|
+        line = line.strip
+        if nested_depth > 0 || line.matches?(/\A(?:message|enum|extend)\b/)
+          nested_depth += line.count('{') - line.count('}')
+          next
+        end
+        next if line.empty? || line.starts_with?("//") || line.matches?(/\A(?:reserved|option|oneof)\b/)
+
+        # [optional|repeated|required] type name = number;
+        if field_match = line.match(/^\s*(?:optional\s+|repeated\s+|required\s+)?(?:map<[\w.]+\s*,\s*[\w.]+>|[\w.]+)\s+(\w+)\s*=\s*\d+/)
+          fields << Param.new(field_match[1], "", "json")
+        end
+      end
+      fields
     end
 
     private def parse_services(content : String, file_path : String, package : String, registry : Hash(String, MessageFields))
@@ -164,14 +171,8 @@ module Analyzer::Specification
       find_matching_delimiter(content.chars, open_pos, open_char, close_char)
     end
 
-    # `chars` overload: the caller owns the materialised character array.
-    #
-    # This used to take the `String` and call `content.chars` itself, which
-    # meant one `Array(Char)` the size of the whole file per message and per
-    # service — O(messages x file size). `kubernetes`' 339 KB
-    # `core/v1/generated.proto` alone paid for ~500 of them. Callers that
-    # scan a buffer repeatedly now build the array once and hand it in.
-    # Positions in and out are CHAR indices, as before.
+    # Reuse the caller's character array across scans of the same file. Input and output
+    # positions are character indices.
     private def find_matching_delimiter(chars : Array(Char), open_pos : Int32, open_char : Char, close_char : Char) : Int32?
       size = chars.size
       depth = 0
@@ -335,7 +336,10 @@ module Analyzer::Specification
     # segments stay, its last wildcard takes the variable's name and earlier
     # ones become `{wildcard}`, `{wildcard2}`, ... (the `oas_common`
     # convention). A pattern without a wildcard (`{name=operations}`) is
-    # requested as the literal itself.
+    # requested as the literal itself. A trailing `**` matches one or more
+    # segments, so its variable is the rest placeholder `{*name}`: `trace`
+    # then maps `/v1/projects/p/secrets/s:setIamPolicy` onto
+    # `/v1/{*resource}:setIamPolicy`.
     private def expand_transcoding_template(path : String) : String
       wildcards = 0
       path.gsub(PATH_TEMPLATE_VARIABLE) do |_, match|
@@ -344,7 +348,7 @@ module Analyzer::Specification
 
         segments.map_with_index do |segment, index|
           if index == last
-            "{#{match[1]}}"
+            segment == "**" ? "{*#{match[1]}}" : "{#{match[1]}}"
           elsif segment == "*" || segment == "**"
             wildcards += 1
             wildcards == 1 ? "{wildcard}" : "{wildcard#{wildcards}}"

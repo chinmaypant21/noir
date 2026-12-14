@@ -3,13 +3,20 @@ require "../../models/endpoint"
 
 @[Noir::TaggerFor(key: "file_upload", name: "FileUpload Tagger", desc: "Identifies file upload endpoints", order: 90)]
 class FileUploadTagger < Tagger
-  # Param names that denote an actual uploaded file regardless of how the
-  # value is carried — a `filename`, an `attachment`, a `multipart`
-  # boundary. Safe to flag on any writable param type.
-  WORDS = Set{
-    "file", "files", "upload", "attachment", "attachments", "document", "documents",
-    "multipart", "content_type", "filename", "content_disposition",
-  }
+  # Param names that denote an uploaded file however the value is carried.
+  WORDS = Set{"file", "upload", "multipart"}
+
+  # Names that denote an uploaded file except as a JSON field. In a JSON
+  # body `files`/`attachment` are references to stored files (a URL list, a
+  # message attachment object), since JSON cannot carry a multipart file.
+  # Rails can report permitted parameters as JSON when a controller renders JSON, even when uploads
+  # arrive as multipart form data. Keep those parameters eligible for the upload tag.
+  FORM_FILE_WORDS = Set{"files", "attachment", "attachments", "document", "documents"}
+
+  # Metadata about a file part. On its own it is an upload only as a form
+  # field beside the part, and not on a download route, where it names the
+  # file to send back.
+  FILE_METADATA_WORDS = Set{"filename", "file_name", "content_type", "content_disposition"}
 
   # Media words that frequently name a *reference* — a profile-image URL,
   # an avatar link — inside a JSON/body payload rather than an uploaded
@@ -31,8 +38,17 @@ class FileUploadTagger < Tagger
   UPLOAD_PATH_PARTS  = Set{
     "upload", "uploads", "attach", "attachment", "attachments",
     "import", "imports", "avatar", "photo", "photos",
-    "file", "files", "image", "images", "picture", "pictures",
+    "image", "images", "picture", "pictures",
   }
+
+  # `file`/`files` is a generic REST noun, so on its own it only marks the
+  # collection itself (`POST /files`), not an item or action under it
+  # (`PATCH /files/:id`, `POST /files/purge`) that renames or prunes.
+  COLLECTION_PATH_PARTS = Set{"file", "files"}
+
+  # A read-side word in the path says the route sends a file out. A URL word
+  # alone must not tag it, though a real file param still does.
+  DOWNLOAD_PATH_PARTS = Set{"download", "downloads", "export", "exports", "zip"}
 
   # `media` is matched only as a whole `/media` path segment, never as a
   # loose sub-token. As a loose token (split on `-`/`_`) it fired on
@@ -43,8 +59,9 @@ class FileUploadTagger < Tagger
   SEGMENT_ONLY_PATH_PARTS = Set{"media"}
 
   private def check_endpoint(endpoint : Endpoint)
-    has_upload_param = endpoint.params.any? { |param| upload_param?(param) }
-    is_upload_url = upload_url?(endpoint.url)
+    rails = endpoint.details.technology == "ruby_rails" || endpoint.details.technologies.includes?("ruby_rails")
+    has_upload_param = endpoint.params.any? { |param| upload_param?(param, endpoint.url, rails) }
+    is_upload_url = upload_url?(endpoint.url, endpoint.method)
     is_upload_method = UPLOAD_METHODS.includes?(endpoint.method.upcase)
     has_multipart_header = endpoint.params.any? { |param| multipart_header?(param) }
 
@@ -56,7 +73,7 @@ class FileUploadTagger < Tagger
     end
   end
 
-  private def upload_param?(param : Param) : Bool
+  private def upload_param?(param : Param, url : String, rails : Bool) : Bool
     return false unless UPLOAD_PARAM_TYPES.includes?(param.param_type)
 
     # A param whose type *is* `file` is a file input regardless of its
@@ -65,12 +82,17 @@ class FileUploadTagger < Tagger
     return true if param.param_type == "file"
 
     name = normalize_param_name(param.name)
-    return true if WORDS.includes?(name) || name.ends_with?("_file") || name.ends_with?("_files")
+    return true if WORDS.includes?(name)
+    if FORM_FILE_WORDS.includes?(name) || name.ends_with?("_file") || name.ends_with?("_files")
+      return rails || param.param_type != "json"
+    end
+    return false unless MEDIA_UPLOAD_PARAM_TYPES.includes?(param.param_type)
+    return !download_url?(url) if FILE_METADATA_WORDS.includes?(name)
 
-    # Media words count as an upload only via multipart carriage. In a
+    # Media words count as an upload only as multipart form data. In a
     # JSON/body payload they are almost always a URL/reference string, so
     # `upload_url?`/`multipart_header?` must corroborate them instead.
-    MEDIA_WORDS.includes?(name) && MEDIA_UPLOAD_PARAM_TYPES.includes?(param.param_type)
+    MEDIA_WORDS.includes?(name)
   end
 
   private def multipart_header?(param : Param) : Bool
@@ -80,9 +102,32 @@ class FileUploadTagger < Tagger
       (name == "content_disposition" && value.includes?("filename="))
   end
 
-  private def upload_url?(url : String) : Bool
+  # An explicit upload word always counts. The weaker `file`/`files` and
+  # `media` nouns are vetoed by a read-side word (`/files/export`).
+  private def upload_url?(url : String, method : String) : Bool
     return true if url_parts(url).any? { |part| UPLOAD_PATH_PARTS.includes?(part) }
-    segment_only_upload?(url)
+    return false if download_url?(url)
+    collection_upload?(url, method) || segment_only_upload?(url)
+  end
+
+  private def download_url?(url : String) : Bool
+    url_parts(url).any? { |part| DOWNLOAD_PATH_PARTS.includes?(part) }
+  end
+
+  # `file`/`files` counts as the last segment (`/user-files`, `/files.json`
+  # included), or, for PUT, the segment before a path parameter
+  # (`PUT /files/:name`, a raw-body upload by name).
+  private def collection_upload?(url : String, method : String) : Bool
+    segments = url.split("?", 2)[0].split("#", 2)[0].downcase.split("/").reject(&.empty?)
+    last = segments.last?
+    return false if last.nil?
+    collection = ->(seg : String) { seg.split(/[-_.]/).any? { |t| COLLECTION_PATH_PARTS.includes?(t) } }
+    return true if collection.call(last)
+    method.upcase == "PUT" && segments.size >= 2 && path_param?(last) && collection.call(segments[-2])
+  end
+
+  private def path_param?(segment : String) : Bool
+    segment.starts_with?(":") || segment.starts_with?("{") || segment.starts_with?("<")
   end
 
   # Whole-segment-only path words: matched against `/`-delimited segments

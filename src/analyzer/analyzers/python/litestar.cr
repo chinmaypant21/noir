@@ -1,4 +1,5 @@
 require "../../engines/python_engine"
+require "./python_helper"
 
 module Analyzer::Python
   class Litestar < PythonEngine
@@ -31,20 +32,11 @@ module Analyzer::Python
     # The same, as the whole default: `x: str = Parameter(header="X")`.
     # Anchored, so a long default is not searched end to end.
     PARAMETER_DEFAULT_LOCATION_REGEX = /\A\s*#{PARAMETER_LOCATION_REGEX}/
-    # Router(path="/prefix", route_handlers=[...])
-    ROUTER_REGEX = /(#{PYTHON_VAR_NAME_REGEX})\s*=\s*Router\s*\(([^)]*)\)/m
-    # Path param: {name} or {name:type}. Litestar uses the :type suffix
-    # as a converter (int, str, uuid, path, float); strip it when
-    # exposing the param.
-    PATH_PARAM_REGEX       = /\{([a-zA-Z_][a-zA-Z0-9_]*)(?::[a-zA-Z_][a-zA-Z0-9_]*)?\}/
-    TYPED_PATH_PARAM_REGEX = /\{([a-zA-Z_][a-zA-Z0-9_]*):[a-zA-Z_][a-zA-Z0-9_]*\}/
-
     # Hoisted out of the per-line/per-param loops: an interpolated regex
     # literal recompiles (PCRE2 JIT) on every evaluation, and these
     # interpolate only constants or fixed sets. The `.to_s` expansion is
     # byte-identical to the previous inline form, so matching behaviour
     # is unchanged.
-    DOTTED_HANDLER_RE   = /(#{PYTHON_VAR_NAME_REGEX})\.(#{PYTHON_VAR_NAME_REGEX})/
     CONTROLLER_CLASS_RE = /^\s*class\s+(#{PYTHON_VAR_NAME_REGEX})\s*\(([^)]*)\)/
     CLASS_HEAD_RE       = /^\s*class\s+(#{PYTHON_VAR_NAME_REGEX})\s*\(/
 
@@ -63,23 +55,45 @@ module Analyzer::Python
       }}
     end
 
-    def analyze
-      external_handler_prefixes = Hash(::String, Hash(::String, ::String)).new do |hash, key|
-        hash[key] = Hash(::String, ::String).new
-      end
+    # Names a `dependencies` mapping provides (`"users_service":
+    # Provide(...)`, or a service helper's `key="users_service"` inside the
+    # `dependencies = ...` statement): a handler parameter so named is
+    # injected, not read from the request. Keys count for handlers in the
+    # declaring file, or everywhere when that file builds the `Litestar(...)`
+    # app (app-level dependencies).
+    # Exclusions apply file-wide, including same-named query parameters in other controllers.
+    PROVIDE_KEY_RE       = /['"]([A-Za-z_]\w*)['"]\s*:\s*Provide\s*\(/
+    DEPENDENCIES_LINE_RE = /\bdependencies\s*[:=]/
+    DEPENDENCY_KEY_RE    = /\bkey\s*=\s*['"]([A-Za-z_]\w*)['"]/
+    LITESTAR_APP_RE      = /\bLitestar\s*\(/
+    BODY_MODEL_RE        = /\A\s*([A-Z][A-Za-z0-9_]*)\s*\z/
+    MODEL_FIELD_RE       = /^([A-Za-z_]\w*)\s*:\s*(.+)$/
+    FORM_ENCODING_RE     = /RequestEncodingType\.(?:URL_ENCODED|MULTI_PART)/
+    # Bases a body model's own fields are complete under; any other base
+    # may contribute fields this pass does not follow.
+    MODEL_ROOT_BASES = Set{"BaseModel", "Struct", "msgspec.Struct", "pydantic.BaseModel", "object", "TypedDict"}
+    # `"file\0name"` of a handler, controller or router -> its prefixes.
+    @handler_prefixes = Hash(::String, Array(::String)).new
+    @dependency_keys = Hash(::String, Set(::String)).new
+    @app_dependency_keys = Set(::String).new
+    @model_fields = Hash(Tuple(::String, ::String), Array(::String)?).new
+    @model_fields_mutex = Mutex.new
 
-      # Pass 1 (sequential): build cross-file handler prefix map.
+    def analyze
+      edges = [] of Tuple(::String, ::String, ::String)
+      routers = Set(::String).new
+
+      # Pass 1 (sequential): the project-wide router graph.
       each_python_source do |path, current_base_path|
         source = read_file_content(path)
         next unless source.includes?("litestar")
 
-        import_modules = find_imported_modules(current_base_path, path, source)
-        collect_external_handler_prefixes(source, collect_router_prefixes(source), import_modules).each do |handler_path, handler_map|
-          handler_map.each do |handler_name, prefix|
-            external_handler_prefixes[handler_path][handler_name] = prefix
-          end
-        end
+        collect_dependency_keys(path, source)
+        collect_router_edges(path, current_base_path, source, routers, edges)
       end
+      children = edges.map(&.[2]).to_set
+      routers.each { |router| @handler_prefixes[router] = [""] unless children.includes?(router) }
+      propagate_mount_prefixes(@handler_prefixes, edges) { |parent_prefix, router_path| "#{parent_prefix}#{router_path}" }
 
       # Pass 2 (parallel): per-file route extraction is independent once
       # the prefix map is frozen.
@@ -87,7 +101,7 @@ module Analyzer::Python
         source = read_file_content(path)
         next unless source.includes?("litestar")
 
-        analyze_file(path, source, current_base_path, external_handler_prefixes[path]? || Hash(::String, ::String).new)
+        analyze_file(path, source, current_base_path)
       end
 
       Fiber.yield
@@ -96,11 +110,8 @@ module Analyzer::Python
 
     private def analyze_file(path : ::String,
                              source : ::String,
-                             definition_base_path : ::String,
-                             handler_prefix_overrides : Hash(::String, ::String))
+                             definition_base_path : ::String)
       lines = source.split("\n")
-      router_prefixes = collect_router_prefixes(source)
-      handler_routers = collect_handler_to_router(source, router_prefixes)
       controller_prefixes = collect_controller_prefixes(lines)
 
       lines.each_with_index do |line, line_index|
@@ -137,11 +148,11 @@ module Analyzer::Python
           end
 
           handler_name, handler_line = find_handler(lines, line_index)
-          prefix = handler_name ? handler_prefix_overrides[handler_name]? || handler_routers[handler_name]? || "" : ""
+          prefixes = handler_name ? litestar_prefixes(path, handler_name) : [""]
           if hl = handler_line
             if controller_info = controller_for_handler(lines, hl, controller_prefixes)
               controller_name, controller_prefix = controller_info
-              prefix = "#{handler_routers[controller_name]? || ""}#{controller_prefix}"
+              prefixes = litestar_prefixes(path, controller_name).map { |prefix| "#{prefix}#{controller_prefix}" }
             end
           end
 
@@ -168,14 +179,13 @@ module Analyzer::Python
                               [] of Callee
                             end
 
-          route_paths.each do |route_path|
-            full_path = "#{prefix}#{route_path}"
-            full_path = "/#{full_path}" unless full_path.starts_with?("/")
-            full_path = full_path.gsub(/\/+/, "/")
-            full_path = full_path.gsub(TYPED_PATH_PARAM_REGEX) { |_| "{#{$~[1]}}" }
+          prefixes.flat_map { |prefix| route_paths.map { |route_path| "#{prefix}#{route_path}" } }.uniq!.each do |full_path|
+            full_path = Noir::URLPath.normalize(full_path, collapse: true)
+            # `{p:path}` stays: it spans `/`, so it is not `{p}`.
+            full_path = Noir::URLPath.strip_type_converters(full_path)
 
-            path_params = extract_path_params(full_path)
-            handler_params = handler_line ? extract_handler_params(lines, handler_line, full_path, handler_body) : [] of Param
+            path_params = Noir::URLPath.params(full_path, Noir::URLPath::BRACE_CONVERTER, unique: true)
+            handler_params = handler_line ? extract_handler_params(lines, handler_line, full_path, handler_body, source, path, definition_base_path) : [] of Param
 
             methods.uniq.each do |method|
               params = [] of Param
@@ -232,110 +242,101 @@ module Analyzer::Python
       {nil, nil}
     end
 
-    # Collect Router(path="/prefix") assignments. The key is the router
-    # variable name; the value is the prefix.
-    private def collect_router_prefixes(source : ::String) : Hash(::String, ::String)
-      prefixes = Hash(::String, ::String).new
-      source.scan(ROUTER_REGEX) do |match|
-        next if match.size < 3
-        name = match[1]
-        body = match[2]
-        prefix_match = body.match(/path\s*=\s*[rf]?['"]([^'"]*)['"]/)
-        prefix_match ||= body.match(/^\s*[rf]?['"]([^'"]*)['"]/)
-        prefixes[name] = prefix_match ? prefix_match[1] : ""
+    # A `X = Router(` / `Litestar(` call (or a bare `Router(`), up to its `(`.
+    ROUTER_CALL_RE   = /(?:\b(#{PYTHON_VAR_NAME_REGEX})\s*(?::[^=\n]*)?=\s*)?\b(Router|Litestar)\s*\(/
+    HANDLER_REF_RE   = /\A[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\z/
+    INLINE_ROUTER_RE = /\ARouter\s*\(/
+
+    # Record every `Router(...)` / `Litestar(...)` call of `path` as a node
+    # `"file\0name"` (`"file\0@offset"` when unassigned), with an edge
+    # {router, router path, entry} per `route_handlers` entry. An entry is
+    # resolved to where it is declared: a local name, a name imported from
+    # another module, `module.name`, or an inline `Router(...)`.
+    private def collect_router_edges(path : ::String, base_path : ::String, source : ::String,
+                                     routers : Set(::String), edges : Array(Tuple(::String, ::String, ::String))) : Nil
+      return unless source.includes?("Router") || source.includes?("Litestar")
+      symbols = nil
+      call_end = -1
+      source.scan(ROUTER_CALL_RE) do |match|
+        next if match.byte_begin(0) < call_end
+        open = match.byte_end(0) - 1
+        body = python_call_body(source, open) || next
+        call_end = open + body.bytesize + 1
+        symbols ||= Noir::ImportGraph::Python.find_imported_symbols(base_path, path, source)
+        node = "#{path}\0#{match[1]? || "@#{match.byte_begin(0)}"}"
+        record_router_node(path, node, match[2] == "Litestar", body, symbols, routers, edges)
       end
-      prefixes
     end
 
-    # Walk each Router(...) block and map handler-function names in
-    # route_handlers to the router's prefix, so handler endpoints inherit
-    # the prefix when the route is registered on a Router.
-    private def collect_handler_to_router(source : ::String, router_prefixes : Hash(::String, ::String)) : Hash(::String, ::String)
-      mapping = Hash(::String, ::String).new
-      source.scan(ROUTER_REGEX) do |match|
-        next if match.size < 3
-        router_name = match[1]
-        body = match[2]
-        prefix = router_prefixes[router_name]? || ""
-        handlers_match = body.match(/route_handlers\s*=\s*\[([^\]]*)\]/m)
-        next unless handlers_match
-        handlers_match[1].scan(/([a-zA-Z_][a-zA-Z0-9_]*)/) do |m|
-          name = m[1]
-          next if name == "route_handlers"
-          mapping[name] = prefix unless mapping.has_key?(name)
+    private def record_router_node(path : ::String, node : ::String, app : Bool, body : ::String,
+                                   symbols : Hash(::String, Tuple(::String, ::String)),
+                                   routers : Set(::String), edges : Array(Tuple(::String, ::String, ::String))) : Nil
+      routers << node
+      args = split_python_arguments(body)
+      router_path = app ? "" : extract_python_keyword_string(args, "path") || args[0]?.try { |arg| Helper.extract_python_string(arg) } || ""
+      handlers = extract_python_keyword_expression(args, "route_handlers") || return
+      return unless handlers.starts_with?('[') && handlers.ends_with?(']')
+      split_python_arguments(handlers[1...-1]).each_with_index do |raw_entry, index|
+        entry = raw_entry.strip
+        if entry.matches?(INLINE_ROUTER_RE) && entry.ends_with?(')')
+          child = "#{node}/#{index}"
+          record_router_node(path, child, false, entry.sub(INLINE_ROUTER_RE, "")[0...-1], symbols, routers, edges)
+        else
+          child = litestar_handler_node(path, entry, symbols) || next
         end
+        edges << {node, router_path, child}
       end
+    end
 
-      source.scan(/Router\s*\(([^)]*)\)/m) do |match|
-        next if match.size < 2
-        body = match[1]
-        prefix_match = body.match(/path\s*=\s*[rf]?['"]([^'"]*)['"]/)
-        prefix_match ||= body.match(/^\s*[rf]?['"]([^'"]*)['"]/)
-        prefix = prefix_match ? prefix_match[1] : ""
+    private def litestar_handler_node(path : ::String, entry : ::String,
+                                      symbols : Hash(::String, Tuple(::String, ::String))) : ::String?
+      return unless entry.matches?(HANDLER_REF_RE)
+      if dot = entry.rindex('.')
+        target = symbols[entry[0, dot]]? || return
+        return target[1].empty? ? "#{target[0]}\0#{entry[(dot + 1)..]}" : nil
+      end
+      if (target = symbols[entry]?) && !target[1].empty?
+        "#{target[0]}\0#{target[1]}"
+      else
+        "#{path}\0#{entry}"
+      end
+    end
 
-        handlers_match = body.match(/route_handlers\s*=\s*\[([^\]]*)\]/m)
-        next unless handlers_match
-        handlers_match[1].scan(/([a-zA-Z_][a-zA-Z0-9_]*)/) do |m|
-          name = m[1]
-          next if name == "route_handlers"
-          mapping[name] = prefix unless mapping.has_key?(name)
+    # The text between the `(` at byte `open` and its matching `)`,
+    # skipping quoted runs and `#` comments.
+    private def python_call_body(source : ::String, open : Int32) : ::String?
+      bytes = source.to_slice
+      depth = 0
+      quote = 0_u8
+      i = open
+      while i < bytes.size
+        byte = bytes[i]
+        if quote != 0
+          if byte == '\\'.ord
+            i += 1
+          elsif byte == quote
+            quote = 0_u8
+          end
+        elsif byte == '"'.ord || byte == '\''.ord
+          quote = byte
+        elsif byte == '#'.ord
+          while i + 1 < bytes.size && bytes[i + 1] != '\n'.ord
+            i += 1
+          end
+        elsif byte == '('.ord
+          depth += 1
+        elsif byte == ')'.ord
+          depth -= 1
+          return source.byte_slice(open + 1, i - open - 1) if depth == 0
         end
+        i += 1
       end
-
-      mapping
     end
 
-    private def collect_external_handler_prefixes(source : ::String,
-                                                  router_prefixes : Hash(::String, ::String),
-                                                  import_modules : Hash(::String, Tuple(::String, Int32))) : Hash(::String, Hash(::String, ::String))
-      mapping = Hash(::String, Hash(::String, ::String)).new do |hash, key|
-        hash[key] = Hash(::String, ::String).new
-      end
-
-      source.scan(ROUTER_REGEX) do |match|
-        next if match.size < 3
-        router_name = match[1]
-        body = match[2]
-        prefix = router_prefixes[router_name]? || ""
-        map_external_route_handlers(body, prefix, import_modules, mapping)
-      end
-
-      source.scan(/Router\s*\(([^)]*)\)/m) do |match|
-        next if match.size < 2
-        body = match[1]
-        prefix_match = body.match(/path\s*=\s*[rf]?['"]([^'"]*)['"]/)
-        prefix_match ||= body.match(/^\s*[rf]?['"]([^'"]*)['"]/)
-        prefix = prefix_match ? prefix_match[1] : ""
-        map_external_route_handlers(body, prefix, import_modules, mapping)
-      end
-
-      source.scan(/Litestar\s*\(([^)]*)\)/m) do |match|
-        next if match.size < 2
-        map_external_route_handlers(match[1], "", import_modules, mapping)
-      end
-
-      mapping
-    end
-
-    private def map_external_route_handlers(body : ::String,
-                                            prefix : ::String,
-                                            import_modules : Hash(::String, Tuple(::String, Int32)),
-                                            mapping : Hash(::String, Hash(::String, ::String)))
-      handlers_match = body.match(/route_handlers\s*=\s*\[([^\]]*)\]/m)
-      return unless handlers_match
-
-      handlers_match[1].scan(DOTTED_HANDLER_RE) do |handler_match|
-        next if handler_match.size < 3
-        module_name = handler_match[1]
-        handler_name = handler_match[2]
-        import_info = import_modules[module_name]?
-        next unless import_info
-
-        handler_path = import_info.first
-        next if handler_path.empty?
-
-        mapping[handler_path][handler_name] = prefix
-      end
+    # Full prefixes a handler or controller named `name` in `path` is
+    # served under, through every router that lists it.
+    private def litestar_prefixes(path : ::String, name : ::String) : Array(::String)
+      @handler_prefixes["#{path}\0#{name}"]? || [""]
     end
 
     private def collect_controller_prefixes(lines : Array(::String)) : Hash(::String, ::String)
@@ -410,14 +411,76 @@ module Analyzer::Python
       nil
     end
 
-    private def extract_path_params(route_path : ::String) : Array(Param)
-      params = [] of Param
-      route_path.scan(PATH_PARAM_REGEX) do |match|
-        name = match[1]
-        next if params.any? { |p| p.name == name }
-        params << Param.new(name, "", "path")
+    private def collect_dependency_keys(path : ::String, source : ::String) : Nil
+      return unless source.includes?("Provide") || source.includes?("dependencies")
+      keys = Set(::String).new
+      source.scan(PROVIDE_KEY_RE) { |m| keys << m[1] }
+      lines = source.split("\n")
+      lines.each_with_index do |line, index|
+        next unless line.includes?("dependencies") && line.matches?(DEPENDENCIES_LINE_RE)
+        join_until_python_call_closes(lines, index, line).scan(DEPENDENCY_KEY_RE) { |m| keys << m[1] }
       end
-      params
+      return if keys.empty?
+      @dependency_keys[path] = keys
+      @app_dependency_keys.concat(keys) if source.matches?(LITESTAR_APP_RE)
+    end
+
+    private def dependency_key?(path : ::String, name : ::String) : Bool
+      @app_dependency_keys.includes?(name) || !!@dependency_keys[path]?.try(&.includes?(name))
+    end
+
+    # Litestar's `data` argument is the request body: its type's fields are
+    # the params. Nil when the type is not a class found in this file or
+    # one it imports.
+    private def litestar_data_params(type_hint : ::String, default : ::String, source : ::String, path : ::String,
+                                     base_path : ::String) : Array(Param)?
+      location = type_hint.matches?(FORM_ENCODING_RE) || default.matches?(FORM_ENCODING_RE) ? "form" : "json"
+      hint = type_hint.includes?("Annotated[") ? type_hint.split("Annotated[", 2)[1].split(',', 2)[0] : type_hint
+      model = hint.match(BODY_MODEL_RE).try(&.[1]) || return
+      fields = if source.includes?("class #{model}")
+                 model_field_names(path, source, model)
+               elsif imported = find_imported_modules(base_path, path, source)[model]?
+                 model_field_names(imported[0], read_file_content(imported[0]), model)
+               end
+      fields.try(&.map { |name| Param.new(name, "", location) })
+    end
+
+    # Annotated class-body attributes of `class model` in `file`. Nil, so
+    # the caller keeps a plain `data` param, when the class is not found,
+    # declares no field of its own, or has a base that may add fields.
+    private def model_field_names(file : ::String, source : ::String, model : ::String) : Array(::String)?
+      key = {file, model}
+      @model_fields_mutex.synchronize { return @model_fields[key] if @model_fields.has_key?(key) }
+      fields = read_model_field_names(source, model)
+      @model_fields_mutex.synchronize { @model_fields[key] = fields }
+      fields
+    end
+
+    private def read_model_field_names(source : ::String, model : ::String) : Array(::String)?
+      return unless source.includes?("class #{model}")
+      lines = source.split("\n")
+      header_re = /^\s*class\s+#{Regex.escape(model)}\s*(?:\(([^)]*)\))?\s*:/
+      class_index = lines.index { |line| line.includes?(model) && line.matches?(header_re) } || return
+      header = lines[class_index].match(header_re) || return
+      if bases = header[1]?
+        return unless bases.split(',').map(&.strip).reject(&.empty?).all? { |base| MODEL_ROOT_BASES.includes?(base) }
+      end
+      class_indent = lines[class_index].size - lines[class_index].lstrip.size
+      in_docstring = Helper.docstring_line_flags(lines)
+      body_indent = nil
+      names = [] of ::String
+      ((class_index + 1)...lines.size).each do |i|
+        stripped = lines[i].lstrip
+        next if stripped.empty? || stripped.starts_with?('#') || in_docstring[i]
+        indent = lines[i].size - stripped.size
+        break if indent <= class_indent
+        body_indent ||= indent
+        next unless indent == body_indent
+        next unless field = stripped.match(MODEL_FIELD_RE)
+        next if field[2].lstrip.starts_with?("ClassVar")
+        names << field[1]
+      end
+      names.empty? ? nil : names
     end
 
     # Parse the handler function parameters and its body to collect
@@ -425,24 +488,26 @@ module Analyzer::Python
     # handler body (caller-side `parse_code_block(lines[def..])`), so
     # the analyze loop can share one parse between this and the
     # `build_callees_from` path instead of re-parsing here.
-    private def extract_handler_params(lines : Array(::String), def_line_index : Int32, route_path : ::String, codeblock : ::String?) : Array(Param)
+    private def extract_handler_params(lines : Array(::String), def_line_index : Int32, route_path : ::String, codeblock : ::String?,
+                                       source : ::String = "", path : ::String = "", base_path : ::String = "") : Array(Param)
       params = [] of Param
 
       function_def = parse_function_def(lines, def_line_index)
       if function_def
-        path_param_names = Set(::String).new
-        route_path.scan(PATH_PARAM_REGEX) do |m|
-          path_param_names << m[1]
-        end
+        path_param_names = Noir::URLPath.names(route_path, Noir::URLPath::BRACE_CONVERTER).to_set
 
         function_def.params.each do |fp|
           name = fp.name.strip
           next if name.empty? || name == "self" || name == "cls" || name == "*" || name == "request"
           next if name.starts_with?("*")
           next if path_param_names.includes?(name)
-          next if litestar_dependency_param?(fp)
+          next if litestar_dependency_param?(fp) || dependency_key?(path, name)
 
           type_hint = fp.type.strip
+          if name == "data" && (body = litestar_data_params(type_hint, fp.default, source, path, base_path))
+            body.each { |param| add_unique(params, param) }
+            next
+          end
           if location = type_hint.match(PARAMETER_LOCATION_REGEX) || fp.default.match(PARAMETER_DEFAULT_LOCATION_REGEX)
             add_unique(params, Param.new(location[2], "", location[1]))
             next

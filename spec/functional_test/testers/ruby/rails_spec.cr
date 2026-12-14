@@ -9,9 +9,11 @@ expected_endpoints = [
   ]),
   Endpoint.new("/posts/:id", "GET", [
     Param.new("X-API-KEY", "", "header"),
-    # `params.fetch(:x)` and `params.dig(:top, ...)` read top-level keys too.
+    # `params.fetch(:x)` reads a top-level key; `params.dig(:filter, :status)`
+    # reads the leaf, as `params[:filter][:status]` does.
     Param.new("page", "", "query"),
-    Param.new("filter", "", "query"),
+    Param.new("status", "", "query"),
+    Param.new("id", "", "path"),
   ]),
   Endpoint.new("/posts", "POST", [
     Param.new("title", "", "json"),
@@ -22,14 +24,22 @@ expected_endpoints = [
     Param.new("title", "", "json"),
     Param.new("context", "", "json"),
     Param.new("X-API-KEY", "", "header"),
+    Param.new("id", "", "path"),
   ]),
   Endpoint.new("/posts/:id", "PATCH", [
     Param.new("title", "", "json"),
     Param.new("context", "", "json"),
     Param.new("X-API-KEY", "", "header"),
+    Param.new("id", "", "path"),
   ]),
-  Endpoint.new("/posts/:id", "DELETE"),
-  Endpoint.new("/posts/:id/search", "QUERY"),
+  Endpoint.new("/posts/:id", "DELETE", [Param.new("id", "", "path")]),
+  # `resources` also routes the `new` / `edit` form pages the controller defines.
+  Endpoint.new("/posts/new", "GET"),
+  Endpoint.new("/posts/:id/edit", "GET", [
+    Param.new("X-API-KEY", "", "header"),
+    Param.new("id", "", "path"),
+  ]),
+  Endpoint.new("/posts/:id/search", "QUERY", [Param.new("id", "", "path")]),
   Endpoint.new("/search", "QUERY", [
     Param.new("user_name", "", "cookie"),
     Param.new("login", "", "cookie"),
@@ -55,18 +65,24 @@ expected_endpoints = [
     Param.new("body", "", "form"),
     Param.new("alpha", "", "form"),
     Param.new("beta", "", "form"),
+    Param.new("gamma", "", "form"),
+    Param.new("flag", "", "form"),
+    Param.new("ref", "", "form"),
+    Param.new("pinned", "", "form"),
   ]),
   Endpoint.new("/articles/:id", "PUT", [
     Param.new("one", "", "form"),
     Param.new("tags", "", "form"),
     Param.new("meta", "", "form"),
     Param.new("cat", "", "form"),
+    Param.new("id", "", "path"),
   ]),
   Endpoint.new("/articles/:id", "PATCH", [
     Param.new("one", "", "form"),
     Param.new("tags", "", "form"),
     Param.new("meta", "", "form"),
     Param.new("cat", "", "form"),
+    Param.new("id", "", "path"),
   ]),
   Endpoint.new("/up", "GET"),
   Endpoint.new("/service-worker", "GET"),
@@ -119,10 +135,14 @@ expected_endpoints = [
     Param.new("password", "", "json"),
     Param.new("password_confirmation", "", "json"),
   ]),
-  Endpoint.new("/api/users/auth/:provider", "GET"),
-  Endpoint.new("/api/users/auth/:provider", "POST"),
-  Endpoint.new("/api/users/auth/:provider/callback", "GET"),
-  Endpoint.new("/api/users/auth/:provider/callback", "POST"),
+  Endpoint.new("/api/users/auth/gitlab", "GET"),
+  Endpoint.new("/api/users/auth/gitlab", "POST"),
+  Endpoint.new("/api/users/auth/gitlab/callback", "GET"),
+  Endpoint.new("/api/users/auth/gitlab/callback", "POST"),
+  Endpoint.new("/api/users/auth/github", "GET"),
+  Endpoint.new("/api/users/auth/github", "POST"),
+  Endpoint.new("/api/users/auth/github/callback", "GET", [Param.new("X-Callback-State", "", "header")]),
+  Endpoint.new("/api/users/auth/github/callback", "POST", [Param.new("X-Callback-State", "", "header")]),
 
   # `resources :profiles, param: :username`: the member key is a path
   # segment, and the nested singular resource sees it as `profile_username`.
@@ -152,6 +172,15 @@ it "reads subscript and fetch on bare params only, while attaching Devise sign_i
   login.should_not be_nil
   login.not_nil!.params.map { |p| "#{p.name}:#{p.param_type}" }.should eq(["email:json", "password:json"])
   login.not_nil!.params.map(&.name).should_not contain("remember_token")
+end
+
+it "reads nested and scalar-require params by the key the form sends, never the wrapper", tags: "functional" do
+  create = tester.app.endpoints.find { |endpoint| endpoint.url == "/articles" && endpoint.method == "POST" }
+  create.should_not be_nil
+  names = create.not_nil!.params.map(&.name)
+  names.should_not contain("article")
+  names.should_not contain("thing")
+  names.should_not contain("other")
 end
 
 it "does not carry show's params into create through `render :show`", tags: "functional" do

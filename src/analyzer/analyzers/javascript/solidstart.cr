@@ -29,7 +29,7 @@ module Analyzer::Javascript
       # layout, so a file counts only when its closest package.json is
       # SolidStart's.
       owners = js_package_owners(PACKAGE_MARKERS)
-      return result unless owners.values.includes?(true)
+      return result unless owners.has_value?(true)
 
       parallel_file_scan(EXTENSIONS) do |path|
         relative = src_routes_relative(path) || next
@@ -52,7 +52,7 @@ module Analyzer::Javascript
 
         url = url_for(relative)
         endpoints = verbs.map do |verb|
-          endpoint = file_route_endpoint(url, verb, path, api_method_line(content, verb) || 1)
+          endpoint = file_route_endpoint(url, verb, path, api_method_line(content, path, verb) || 1)
           attach_js_callees(endpoint, Noir::JSCalleeExtractor.callees_for_exported_function(content, path, verb)) if include_callee
           endpoint
         end

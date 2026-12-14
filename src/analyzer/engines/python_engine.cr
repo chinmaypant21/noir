@@ -1,6 +1,8 @@
 require "../../models/analyzer"
 require "../../miniparsers/import_graph"
 require "../../miniparsers/python_callee_extractor"
+require "../../miniparsers/python_literal_table"
+require "../../miniparsers/python_call_bindings"
 require "../../utils/top_level_split"
 require "../../utils/call_fold"
 require "../analyzers/python/python_helper"
@@ -57,18 +59,13 @@ module Analyzer::Python
     #   * `test_*.py`        — unittest / pytest default discovery
     #   * `*_test.py`        — pytest-go style suffix (rare in Python,
     #                          but cheap to include)
+    PYTHON_TEST = Noir::FileRole::Convention.new(:test,
+      path: %r{(?:\A|/)(?:tests?|test_utils|benchmarks?)/},
+      name: /(?:\Atests|\Atest_[\s\S]*|_test)\.py\z/)
+
     def self.python_test_path?(path : String, base_path : String? = nil) : Bool
-      relative_path = path_for_test_convention_match(path, base_path)
-      return true if relative_path.includes?("/tests/")
-      return true if relative_path.starts_with?("tests/")
-      return true if relative_path.includes?("/test/")
-      return true if relative_path.starts_with?("test/")
-      return true if relative_path.includes?("/test_utils/")
-      return true if relative_path.starts_with?("test_utils/")
-      base = File.basename(path)
-      return true if base == "tests.py"
-      return true if base.starts_with?("test_") && base.ends_with?(".py")
-      base.ends_with?("_test.py")
+      relative = Noir::PathScope.relative_under(path, base_path)
+      Noir::FileRole.classify(relative, PYTHON_TEST, filename: path).test?
     end
 
     protected def python_base_path_for(path : String) : String
@@ -89,10 +86,6 @@ module Analyzer::Python
         .map { |f| Noir::PathScope.normalize_root(File.dirname(f)) }.uniq!
       expanded = Noir::PathScope.expand(path)
       dirs.select { |dir| Noir::PathScope.under_normalized_root?(expanded, dir) }.max_by?(&.size) || configured_base_for(path)
-    end
-
-    private def self.path_for_test_convention_match(path : String, base_path : String?) : String
-      Noir::PathScope.relative_under(path, base_path)
     end
 
     # Production `.py` sources from the extension index: drops
@@ -140,6 +133,34 @@ module Analyzer::Python
       else
         parallel_analyze(files) { |path| block.call(path, python_base_path_for(path)) }
       end
+    end
+
+    # Default for per-file adapters (FastHTML, Frappe, Odoo): they
+    # define only `analyze_file(path, base_path) : Array(Endpoint)?`, run here
+    # over every production source with results in input order. Every other
+    # subclass overrides `analyze`.
+    def analyze
+      ordered_parallel_analyze(python_source_files) do |path|
+        analyze_file(path, python_base_path_for(path))
+      end.each { |endpoints| result.concat(endpoints) }
+      result
+    end
+
+    # Join two URL fragments, collapsing the slash at the boundary:
+    # `("/api/v1/", "users")` → `/api/v1/users`. A trailing slash on `own`
+    # is preserved.
+    protected def combine_router_prefixes(parent : ::String, own : ::String) : ::String
+      return parent if own.empty?
+      Noir::URLPath.join(parent, own, :chomp_prefix)
+    end
+
+    # The `/*` wildcard a static-files mount serves under. Adapters whose
+    # path normalisation differs (aiohttp, Sanic, Falcon) override.
+    protected def static_route_path(path : ::String) : ::String
+      normalized = path.gsub(/\/+/, "/")
+      normalized = "/#{normalized}" unless normalized.starts_with?("/")
+      normalized = normalized[0...-1] if normalized.ends_with?("/") && normalized != "/"
+      normalized == "/" ? "/*" : "#{normalized}/*"
     end
 
     # Splits call arguments on top-level commas, keeping every empty part so
@@ -504,7 +525,7 @@ module Analyzer::Python
 
       # Infer indentation size
       indent_size = 0
-      if lines.size > 0
+      unless lines.empty?
         while indent_size < lines[0].size && lines[0][indent_size] == ' '
           # Only spaces, no tabs
           indent_size += 1
@@ -808,7 +829,7 @@ module Analyzer::Python
     # file and the 1-based def line. A method is reported as
     # `Class.method` (Flask `MethodView`, aiohttp `View`), found by walking
     # up to the first less-indented statement.
-    # ponytail: a def nested inside a function reports its bare name.
+    # A function nested in another function is reported by its bare name.
     def handler_at(lines : Array(::String), def_index : Int32, path : ::String) : Handler?
       def_match = lines[def_index]?.try(&.match(/\A(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)/)) || return
       indent, name = def_match[1].size, def_match[2]
@@ -817,7 +838,8 @@ module Analyzer::Python
         line = lines[i]
         i -= 1
         stripped = line.lstrip
-        next if stripped.empty? || stripped.starts_with?('#') || stripped.starts_with?('@') || line.size - stripped.size >= indent
+        # `):` closes a wrapped `class X(\n    Base,\n):` header.
+        next if stripped.empty? || stripped.starts_with?('#') || stripped.starts_with?('@') || stripped.starts_with?(')') || line.size - stripped.size >= indent
         name = "#{$1}.#{name}" if stripped =~ /\Aclass\s+([A-Za-z_]\w*)/
         break
       end
@@ -1152,11 +1174,17 @@ module Analyzer::Python
     def join_until_python_call_closes(lines : Array(::String),
                                       index : Int32,
                                       line : ::String) : ::String
+      python_call_span(lines, index, line)[0]
+    end
+
+    # `join_until_python_call_closes`, plus the index of the last line the
+    # call spans, so a caller can skip the lines it already read.
+    def python_call_span(lines : Array(::String), index : Int32, line : ::String) : Tuple(::String, Int32)
       # Each piece is cut at its `#` comment: joined onto one line, the
       # comment text glued onto the next argument (`add_api_route(  # v2`
       # made the path argument `# v2 "/x"`).
       delta, triple, comment = python_call_line_scan(line, nil)
-      return line unless delta > 0
+      return {line, index} unless delta > 0
       pieces = [line.byte_slice(0, comment)]
       i = index + 1
       while i < lines.size && delta > 0
@@ -1166,7 +1194,7 @@ module Analyzer::Python
         delta += line_delta
         i += 1
       end
-      pieces.join(' ')
+      {pieces.join(' '), i - 1}
     end
 
     # `(` − `)` on one physical line of a call that may span lines, plus
@@ -1277,6 +1305,31 @@ module Analyzer::Python
         i += 1
       end
       {depth, triple, bytes.size}
+    end
+
+    # The literal module-level `name` in `path` (split as `lines`) is bound
+    # to, per `Noir::PythonLiteralTable.module_binding`, when no other
+    # scanned module names it either (`app.MOUNTS["/x"] = ...`).
+    protected def python_module_table(path : ::String, lines : Array(::String), name : ::String) : ::String?
+      word = /\b#{name}\b/
+      others = get_files_by_extension(".py").reject(path)
+      return if others.any? { |other| (content = read_file_content(other)).includes?(name) && content.matches?(word) }
+      Noir::PythonLiteralTable.module_binding(lines, name)
+    end
+
+    # The `def` and calls of the function `name` in every scanned source, as
+    # {file, lines, site}. Nil when any line names it other than as one
+    # call (`Noir::PythonCallBindings.call_sites`).
+    protected def python_call_sites(name : ::String) : Array(Tuple(::String, Array(::String), Noir::PythonCallBindings::Site))?
+      sites = [] of Tuple(::String, Array(::String), Noir::PythonCallBindings::Site)
+      python_source_files.each do |file|
+        content = read_file_content(file)
+        next unless content.includes?(name)
+        lines = content.lines
+        found = Noir::PythonCallBindings.call_sites(lines, name, Helper.docstring_line_flags(lines)) || return
+        found.each { |site| sites << {file, lines, site} }
+      end
+      sites
     end
 
     def strip_python_comment(line : ::String) : ::String

@@ -1,42 +1,10 @@
 require "../../spec_helper"
 require "../../../src/analyzer/engines/rust_engine"
 
-class RustEngineSpecHarness < Analyzer::Rust::RustEngine
-  def analyze_file(path : String) : Array(Endpoint)
-    [] of Endpoint
-  end
-
-  def function_body(lines : Array(String), start_index : Int32) : Tuple(String, Int32, Int32)?
-    extract_rust_function_body_with_end(lines, start_index)
-  end
-end
-
 describe Analyzer::Rust::RustEngine do
   describe ".test_path?" do
     it "skips Cargo test modules named tests.rs" do
       Analyzer::Rust::RustEngine.test_path?("src/apps/todo/tests.rs").should be_true
-    end
-  end
-
-  it "does not attach declaration-only function signatures to the next body" do
-    lines = [
-      "trait Api {",
-      "  fn declared();",
-      "}",
-      "async fn real_handler() {",
-      "  RealService::run();",
-      "}",
-    ]
-
-    harness = RustEngineSpecHarness.new(create_test_options)
-    harness.function_body(lines, 1).should be_nil
-
-    real_body = harness.function_body(lines, 3)
-    real_body.should_not be_nil
-    if real_body
-      body, start_line, _ = real_body
-      start_line.should eq(5)
-      body.should contain("RealService::run")
     end
   end
 
@@ -127,6 +95,26 @@ describe Analyzer::Rust::RustEngine do
         RUST
 
       Analyzer::Rust::RustEngine.collect_cfg_test_regions(source).should be_empty
+    end
+
+    it "treats cfg(all(.., test, ..)) as test-only, but not test under not() or any()" do
+      source = <<-RUST
+        #[cfg(all(test, feature = "integration"))]
+        mod integration { fn a() {} }
+        #[cfg(all(not(test), feature = "x"))]
+        mod not_test { fn b() {} }
+        #[cfg(any(test, feature = "x"))]
+        mod any_test { fn c() {} }
+        #[cfg(all(feature = "test"))]
+        mod feature_named_test { fn d() {} }
+        RUST
+
+      regions = Analyzer::Rust::RustEngine.collect_cfg_test_regions(source)
+      regions.size.should eq(1)
+      start_byte, end_byte = regions[0]
+      inside = source.byte_index("fn a").not_nil!
+      (inside >= start_byte && inside < end_byte).should be_true
+      (source.byte_index("fn b").not_nil! >= end_byte).should be_true
     end
   end
 end

@@ -1,11 +1,39 @@
 require "json"
 require "yaml"
+require "./service_call"
+require "./access"
 
 struct Endpoint
   include JSON::Serializable
   include YAML::Serializable
   property url, method, params, protocol, kind, details, tags, callees, internal
   property ai_context : AIContext?
+
+  protected def on_to_json(json : JSON::Builder)
+    requires = Access.of(self)
+    json.field("requires", requires) unless requires.empty?
+  end
+
+  protected def on_to_yaml(yaml : YAML::Nodes::Builder)
+    requires = Access.of(self)
+    unless requires.empty?
+      "requires".to_yaml(yaml)
+      requires.to_yaml(yaml)
+    end
+  end
+
+  # Distinguishes request-condition variants in serialized service references.
+  @[JSON::Field(ignore_serialize: service_variant.nil?)]
+  @[YAML::Field(ignore_serialize: service_variant.nil?)]
+  property service_variant : String?
+
+  @[JSON::Field(ignore_serialize: calls.empty?)]
+  @[YAML::Field(ignore_serialize: calls.empty?)]
+  property calls : Array(ServiceCall) = [] of ServiceCall
+
+  @[JSON::Field(ignore_serialize: called_by.empty?)]
+  @[YAML::Field(ignore_serialize: called_by.empty?)]
+  property called_by : Array(ServiceEdge) = [] of ServiceEdge
 
   # Non-HTTP mobile deep-link protocols. These endpoints are app URLs you
   # open (myapp://, intent://, verified https app links) or ContentResolver
@@ -41,7 +69,7 @@ struct Endpoint
   # discoverable). The method is the synthetic verb "SEND" — the
   # allow-listed messaging verb the optimizer keeps (matching Spring's
   # `@MessageMapping → SEND`) — and the protocol is "ws", so the existing
-  # WebsocketTagger tags them with no changes. Message/argument fields are
+  # websocket tagger tags them with no changes. Message/argument fields are
   # params (param_type "json").
   #
   # Keyed on the `ws://` / `wss://` URL scheme rather than the protocol so
@@ -54,13 +82,35 @@ struct Endpoint
     @url.starts_with?("ws://") || @url.starts_with?("wss://")
   end
 
+  # Model Context Protocol entry points: what an MCP server offers a client.
+  # One endpoint per tool, resource or prompt, addressed as
+  # `mcp://<server>/tools/<name>`, `mcp://<server>/resources/<name>` or
+  # `mcp://<server>/prompts/<name>`. The method is the synthetic verb "MCP".
+  # Tool and prompt arguments are params of type "json" (they travel as the
+  # JSON-RPC `arguments` object); the variables of a resource URI template
+  # are params of type "path", and the template itself is `metadata["uri"]`.
+  # A client reaches these over JSON-RPC, not as HTTP requests, so they are
+  # handled like CLI endpoints: kept out of HTTP-shaped output and probing,
+  # with the URL kept verbatim by the optimizer.
+  MCP_PROTOCOLS = Set{"mcp"}
+
+  def mcp? : Bool
+    MCP_PROTOCOLS.includes?(@protocol)
+  end
+
+  # Source-declared consumers address a broker destination. Imported
+  # AsyncAPI operations retain their existing address and rendering.
+  def message_consumer? : Bool
+    @kind == "message-consumer" && @method == "SUBSCRIBE"
+  end
+
   # True for endpoints whose URL is not an HTTP path and must be preserved
-  # verbatim — mobile deep-link schemes, CLI command surfaces and realtime
-  # `ws://` event surfaces. The optimizer skips URL normalization for
-  # these, and the HTTP output builders / active deliverers skip them
+  # verbatim — mobile deep-link schemes, CLI command surfaces, MCP tools and
+  # realtime `ws://` event surfaces. The optimizer skips URL normalization
+  # for these, and the HTTP output builders / active deliverers skip them
   # entirely.
   def non_http? : Bool
-    mobile? || cli? || realtime?
+    mobile? || cli? || mcp? || realtime? || message_consumer?
   end
 
   # True when the URL is a regular expression rather than a path: a regex
@@ -80,12 +130,48 @@ struct Endpoint
   @[YAML::Field(ignore_serialize: metadata.nil?)]
   property metadata : Hash(String, String)?
 
-  # The function that serves the route, resolved to its definition (see
+  # The function that serves the route, attributed to a definition (see
   # `Handler`). nil when the analyzer cannot resolve it, and omitted from
   # JSON/YAML then so reports without one are unchanged.
   @[JSON::Field(ignore_serialize: handler.nil?)]
   @[YAML::Field(ignore_serialize: handler.nil?)]
   property handler : Handler?
+
+  # How a claim about the endpoint was read, for the claims that were not
+  # followed to a definition: claim name => `RESOLUTION_HEURISTIC` (matched
+  # by name, shape or proximity) or `RESOLUTION_UNRESOLVED` (the reference
+  # was seen but not followed). A resolved claim is not listed, so an
+  # endpoint with nothing marked has no map and its JSON/YAML is unchanged.
+  # Absence means nothing was marked, not that every claim was verified.
+  # Go marks unread path/group prefixes (`prefix`), guessed handler
+  # definitions (`handler`) and guarded status based only on matches (`guard`).
+  @[JSON::Field(ignore_serialize: !resolution.try(&.present?))]
+  @[YAML::Field(ignore_serialize: !resolution.try(&.present?))]
+  property resolution : Hash(String, String)?
+
+  # Defaults from one registration share this object. Distinct calls can
+  # have the same template URL, even on the same source line.
+  class PrefixTemplate
+    getter url : String
+
+    def initialize(@url)
+    end
+  end
+
+  # Recover this spelling if merging the default loses call-site evidence.
+  @[JSON::Field(ignore: true)]
+  @[YAML::Field(ignore: true)]
+  property prefix_template : PrefixTemplate?
+
+  RESOLUTION_HEURISTIC  = "heuristic"
+  RESOLUTION_UNRESOLVED = "unresolved"
+  RESOLUTION_VALUES     = [RESOLUTION_HEURISTIC, RESOLUTION_UNRESOLVED]
+
+  # Endpoints are value types, but copies may share their resolution map.
+  def mark_resolution(claim : String, how : String = RESOLUTION_UNRESOLVED) : self
+    @resolution = (@resolution || {} of String => String).merge({claim => how})
+    self
+  end
 
   # Per-endpoint context for AI code reviewers: 1-hop callees from the
   # handler body. Best-effort, intentionally incomplete on dynamic
@@ -132,8 +218,20 @@ struct Endpoint
   # Dedup by (name, tagger) like push_callee/push_param do for their
   # collections, so re-tagging the same target (e.g. a match in two
   # code_paths) can't surface a duplicate "auth auth" in the text output.
+  # A second tag from one tagger keeps the first one's text, and both
+  # requirements hold, so the kept tag takes the clauses of both. A tag that
+  # records no requirement still stands for a guard nobody read, so it joins
+  # with its default reading: otherwise the other tag's clauses would pass
+  # for the whole requirement.
   def add_tag(tag : Tag)
-    return if @tags.any? { |existing| existing.name == tag.name && existing.tagger == tag.tagger }
+    if index = @tags.index { |existing| existing.name == tag.name && existing.tagger == tag.tagger }
+      kept = @tags[index]
+      if kept.requires || tag.requires
+        kept.requires = ((kept.requires || Access.of(kept)) + (tag.requires || Access.of(tag))).uniq
+        @tags[index] = kept
+      end
+      return
+    end
     @tags << tag
   end
 
@@ -146,8 +244,15 @@ struct Endpoint
   # `params_to_hash`/`==` already collapse on name+request_type, so deduping
   # here only trims redundant entries.
   def push_param(param : Param)
-    return if @params.any? { |existing| existing.name == param.name && existing.request_type == param.request_type }
-    @params << param
+    if index = @params.index { |existing| existing.name == param.name && existing.request_type == param.request_type }
+      return if param.schema.nil? && param.required.nil?
+      existing = @params[index]
+      existing.schema ||= param.schema
+      existing.required = param.required if existing.required.nil?
+      @params[index] = existing
+    else
+      @params << param
+    end
   end
 
   # Add a callee, deduping by (name, path) and enforcing the
@@ -198,6 +303,31 @@ struct Endpoint
   end
 end
 
+# Shape metadata is optional so inventory from older analyzers and saved
+# reports keeps its existing representation.
+class ParamSchema
+  include JSON::Serializable
+  include YAML::Serializable
+
+  alias Scalar = String | Bool | Int64 | Float64
+
+  getter data_type : String
+  @[JSON::Field(key: "enum")]
+  @[YAML::Field(key: "enum")]
+  getter enum_values : Array(Scalar)?
+  getter properties : Array(Param)?
+  getter items : ParamSchema?
+
+  def initialize(@data_type : String, *, @enum_values : Array(Scalar)? = nil,
+                 @properties : Array(Param)? = nil, @items : ParamSchema? = nil)
+  end
+
+  def detached_copy : ParamSchema
+    ParamSchema.new(@data_type, enum_values: @enum_values.try(&.dup),
+      properties: @properties.try(&.map(&.detached_copy)), items: @items.try(&.detached_copy))
+  end
+end
+
 struct Param
   include JSON::Serializable
   include YAML::Serializable
@@ -217,6 +347,9 @@ struct Param
     @param_type = param_type
     @tags = [] of Tag
   end
+
+  property schema : ParamSchema? = nil
+  property required : Bool? = nil
 
   def name=(name : String)
     @name = Param.scrub(name)
@@ -266,8 +399,30 @@ struct Param
   def detached_copy : Param
     copy = Param.new(@name, @value, @param_type)
     @tags.each { |tag| copy.add_tag(tag) }
+    copy.schema = @schema.try(&.detached_copy)
+    copy.required = @required
     copy
   end
+end
+
+# The source of one contribution to a route. A nil project is unscoped;
+# "." means the project owns the scan root.
+struct Origin
+  include JSON::Serializable
+  include YAML::Serializable
+
+  getter technology : String
+  getter kind : String
+  getter project : String?
+  getter platform : String?
+  getter variant : String?
+  getter application : String?
+
+  def initialize(@technology : String, @kind : String, @project : String? = nil,
+                 @platform : String? = nil, @variant : String? = nil, @application : String? = nil)
+  end
+
+  def_equals_and_hash @technology, @kind, @project, @platform, @variant, @application
 end
 
 struct Details
@@ -290,13 +445,54 @@ struct Details
   #
   # Serialized only when two or more technologies contributed. A single
   # entry would repeat `technology` on every endpoint of every report, so
-  # suppressing it keeps the JSON/YAML/TOML documents byte-identical for the
-  # unmerged majority; a consumer reads `technologies` when present and
-  # falls back to `[technology]` when absent — the same fallback it needs
-  # for output from a Noir that predates the field.
+  # legacy list stays compact. Consumers of reports that predate `origins`
+  # can read `technologies` and fall back to `[technology]`.
   @[JSON::Field(ignore_serialize: technologies.size < 2)]
   @[YAML::Field(ignore_serialize: technologies.size < 2)]
   property technologies : Array(String) = [] of String
+
+  # The project (nearest build manifest: `pyproject.toml`, `package.json`,
+  # `go.mod`, ...) the endpoint's first code path belongs to, relative to the
+  # scan base. It tells apart the same route served by two apps of a
+  # monorepo, which the optimizer already keeps as two endpoints.
+  #
+  # Empty when there is no project to name: no manifest above the source,
+  # the manifest sits at the scan base itself (a single-project scan), or the
+  # endpoint is a declaration (spec, collection). Serialized only when
+  # non-empty for compatibility. `origins` also records root projects,
+  # declaration scopes and every contribution to a merged row.
+  @[JSON::Field(ignore_serialize: project.empty?)]
+  @[YAML::Field(ignore_serialize: project.empty?)]
+  property project : String = ""
+
+  @[JSON::Field(ignore_serialize: origins.empty?)]
+  @[YAML::Field(ignore_serialize: origins.empty?)]
+  property origins : Array(Origin) = [] of Origin
+
+  def contributing_technologies : Array(String)
+    (@origins.map(&.technology) + @technologies + [@technology || ""]).reject(&.empty?).uniq!
+  end
+
+  # AI-only means "ai" is the sole recorded analyzer technology, across
+  # origins and both legacy technology fields. An endpoint folded into a
+  # static result has a static contribution even if it also has AI evidence.
+  def ai_only? : Bool
+    contributing_technologies == ["ai"]
+  end
+
+  def primary_origin : Origin?
+    @origins.find { |origin| origin.technology == @technology } || @origins.first?
+  end
+
+  def origin_identity : {String, String?, String?, String?}
+    origin = primary_origin
+    {origin.try(&.project) || @project, origin.try(&.platform), origin.try(&.application), origin.try(&.variant)}
+  end
+
+  def origin_projects : Array(String)
+    projects = @origins.compact_map(&.project).uniq!
+    projects.empty? && !@project.empty? ? [@project] : projects
+  end
 
   # New details types can be added in the future.
 
@@ -323,6 +519,8 @@ struct Details
       copy.technology = technology
     end
     copy.technologies = @technologies.reject(&.empty?).uniq!.sort!
+    copy.project = @project
+    copy.origins = @origins.dup
     copy
   end
 
@@ -339,16 +537,57 @@ struct Details
   def ==(other : Details) : Bool
     return false if @status_code != other.status_code
     return false if @technology != other.technology
+    return false if @project != other.project
     return false if @code_paths.size != other.code_paths.size
     return false unless @code_paths.all? { |path| other.code_paths.any? { |other_path| path == other_path } }
     true
   end
 end
 
+# Source and registration position of one step in a framework's middleware chain.
+record RouteMiddleware, source : String, file : String, origin : Symbol = :route,
+  handler_position : Bool = false, receiver : String = "", prefix : String? = nil, verb : String = "use",
+  line : Int32? = nil, scope_proven : Bool = false
+
+# A declaration contributing to a handler's authorization. For a composed
+# annotation the location is the definition of the effective annotation and
+# composed_from identifies the annotation applied to the handler or type.
+record RouteAnnotation, name : String, argument : String?, file : String, line : Int32,
+  origin : Symbol, level : Int32 = 0, composed_from : String? = nil, uncertain : Bool = false
+
 struct PathInfo
   include JSON::Serializable
   include YAML::Serializable
   property path, line
+
+  # File-local byte offset used when resolving inputs before optimization.
+  @[JSON::Field(ignore: true)]
+  @[YAML::Field(ignore: true)]
+  property registration_offset : Int32?
+
+  # Ordered, scan-only evidence attached to this registration. An empty
+  # array means the analyzer read the declaration; nil leaves it to the tagger.
+  @[JSON::Field(ignore: true)]
+  @[YAML::Field(ignore: true)]
+  property route_evidence : (Array(RouteMiddleware) | Array(RouteAnnotation))?
+
+  def route_middleware : Array(RouteMiddleware)?
+    @route_evidence.as?(Array(RouteMiddleware))
+  end
+
+  def route_middleware=(chain : Array(RouteMiddleware)?)
+    @route_evidence = chain
+  end
+
+  def route_annotations : Array(RouteAnnotation)?
+    @route_evidence.as?(Array(RouteAnnotation))
+  end
+
+  # The registration arguments were read, but a caller or mount can
+  # supply additional middleware the analyzer could not place.
+  @[JSON::Field(ignore: true)]
+  @[YAML::Field(ignore: true)]
+  property? middleware_scope_unresolved = false
 
   def initialize(@path : String)
     @line = nil
@@ -377,9 +616,41 @@ end
 struct Tag
   include JSON::Serializable
   include YAML::Serializable
-  property name, description, tagger
+  property name : String
+  property description : String
+  property tagger : String
+  @[JSON::Field(emit_null: false)]
+  @[YAML::Field(emit_null: false)]
+  property path : String?
+  @[JSON::Field(emit_null: false)]
+  @[YAML::Field(emit_null: false)]
+  property line : Int32?
+  # What the guard this tag reports requires; nil when its tagger reads none.
+  @[JSON::Field(emit_null: false)]
+  @[YAML::Field(emit_null: false)]
+  property requires : Array(Access::Clause)?
 
-  def initialize(@name : String, @description : String, @tagger : String)
+  def initialize(@name : String, @description : String, @tagger : String, @path : String? = nil, line : Int32? = nil, @requires : Array(Access::Clause)? = nil)
+    @line = line && line > 0 ? line : nil
+  end
+
+  def guard? : Bool
+    return true if name == "auth" || name == "authz"
+    return false if name == "anonymous" || name == "denied"
+    tagger.downcase.ends_with?("_auth")
+  end
+
+  def guard_name : String
+    description.starts_with?("Protected by ") ? description.sub(/^Protected by\s+/, "") : name
+  end
+
+  # Tagger of an access rule a declaration states for its own route (nginx
+  # `auth_basic`, an Ingress `auth-url`, OAS `security`). It names the
+  # technology because the rule belongs to one declaration: the optimizer
+  # keeps it on a merged route only when every declaration of that
+  # technology states one (`Optimizer#merge_declared_access`).
+  def self.declared_access_tagger(technology : String) : String
+    "#{technology}_access"
   end
 end
 
@@ -416,19 +687,64 @@ end
 # `h.Show`, `articles#show`), with its definition site when the analyzer
 # could resolve one. `details.code_paths` is where the route is *declared*;
 # this is where its body *lives* — the file an agent opens next. Best-effort:
-# only analyzers with definition resolution populate it, and a route whose
-# handler is an inline closure has none to name.
-struct Handler
+# Go marks a definition picked without following its reference in
+# `resolution["handler"]`; inline closures can be named `closure`.
+#
+# A class, not a struct: `Endpoint` carries it inline otherwise, and every
+# byte `Endpoint` grows lands in the spec binary's `__crystal_main` frame
+# (one by-value slot per top-level endpoint), which sits at the edge of the
+# 8 MB main stack.
+class Handler
   include JSON::Serializable
   include YAML::Serializable
   property name, path, line
 
+  record Location, name : String, path : String?, line : Int32?, dispatch_path : String? = nil do
+    include JSON::Serializable
+    include YAML::Serializable
+  end
+
+  # The file of the class the route dispatches to, when that is not `path`:
+  # a Rails action defined in a concern or a parent class runs with the
+  # routed controller's callback chain.
+  @[JSON::Field(emit_null: false)]
+  @[YAML::Field(emit_null: false)]
+  property dispatch_path : String? = nil
+
+  # Other definitions or routed controllers recorded before registrations
+  # collapsed into the same endpoint. Keep the primary handler's fields.
+  @[JSON::Field(emit_null: false)]
+  @[YAML::Field(emit_null: false)]
+  property other_locations : Array(Location)? = nil
+
   def initialize(@name : String, @path : String? = nil, @line : Int32? = nil)
   end
 
-  def ==(other : Handler) : Bool
-    @name == other.name && @path == other.path && @line == other.line
+  def location : Location
+    Location.new(@name, @path, @line, @dispatch_path)
   end
+
+  def with_locations_from(other : Handler) : Handler
+    primary = location
+    alternate = other.location
+    return self if alternate == primary && other.other_locations.nil?
+
+    existing = @other_locations || [] of Location
+    additions = [alternate]
+    other.other_locations.try { |locations| additions.concat(locations) }
+    additions.reject! do |candidate|
+      candidate == primary || existing.includes?(candidate) ||
+        (candidate.path.to_s.empty? && candidate.dispatch_path.to_s.empty?)
+    end
+    return self if additions.empty?
+
+    # A handler can be shared by multiple endpoints before optimization.
+    copy = dup
+    copy.other_locations = (existing + additions).uniq!
+    copy
+  end
+
+  def_equals_and_hash @name, @path, @line
 end
 
 struct AIContext

@@ -8,11 +8,9 @@ prev_page_label = "Install Noir"
 
 +++
 
-{% mascot(mood="run") %}
+{% mascot(mood="run", side="left") %}
 Noir is installed. Point it at a project and see what it finds.
 {% end %}
-
-Each step builds on the one before, so follow them in order the first time.
 
 ## Run a Scan
 
@@ -32,7 +30,7 @@ noir scan .
 
 Noir reads the source files, detects which frameworks are in use, and prints every endpoint it finds: methods, paths, parameters, headers, and cookies.
 
-The screenshot also passes `-P` (passive scan for secrets) and `-T` (all taggers), both listed in the [Quick Reference](#quick-reference) below. Without them you get the endpoints only, with no tags or findings.
+The command in the screenshot also passes `-P` (passive scan for secrets) and `-T` (all taggers), both listed in the [Quick Reference](#quick-reference) below. Without them you get the endpoints only, with no tags or findings.
 
 > **v0 compatibility:** the v0 form `noir -b ./app` still works
 > without changes. The router falls back to `scan` for any
@@ -76,7 +74,7 @@ See all available formats with `noir list formats`, or in the [Output Formats](@
 
 ## Save Results to a File
 
-Save the output to a file with `-o`. The report still prints to the terminal as well:
+Save the output to a file with `-o`. The report still prints to the terminal:
 
 ```bash
 noir scan . -f json -o results.json
@@ -114,7 +112,7 @@ noir scan . --exclude-techs express
 noir scan . --exclude-path "*_test.go,vendor/*,**/node_modules/**"
 ```
 
-`--only-techs` and `--techs` look similar but do different things. `--only-techs` limits which detectors run, so the scan is faster and only those techs can be found. `--techs` *adds* techs on top of auto-detection, so their analyzers run even if detection missed them. Use both for "only these techs, and run them even if they weren't detected".
+`--only-techs` limits which detectors run, so the scan is faster and only those techs can be found. `--techs` *adds* techs on top of auto-detection, so their analyzers run even if detection missed them. Use both for "only these techs, and run them even if they weren't detected".
 
 ## Enrich the Output
 
@@ -177,11 +175,11 @@ See [Callee Coverage](@/usage/supported/callee_coverage/index.md) and [AI Contex
 | `--ai-key KEY`        | AI API key (prefer `NOIR_AI_KEY` or `--ai-key-file PATH`: argv is visible in the process list) |
 | `--diff-path <path>`  | Old code path for [Diff Mode](@/usage/more_features/diff/index.md) |
 | `--diff-ref <ref>`    | Git revision to diff against (e.g. `main`, `HEAD~1`; see [Diff Mode](@/usage/more_features/diff/index.md)) |
-| `--fail-on <list>`    | Exit `3` when the diff has any of `added`, `removed`, `changed`, `auth-removed` |
+| `--fail-on <list>`    | Exit `3` when the diff has any of `added`, `removed`, `changed`, `auth-removed`, `access-widened` |
 | `--passive-scan-severity LVL` | Min passive-scan severity (`critical`, `high`, `medium`, or `low`; default `high`) |
 | `-d, --debug`         | Enable debug messages |
 | `--config-file <path>`| Load default options from a YAML config file |
-| `--concurrency <N>`   | Worker count (default: CPU count, clamped to 4–32; or set `NOIR_CONCURRENCY`) |
+| `--concurrency <N>`   | Worker count (default: CPU count, clamped to 4-32; or set `NOIR_CONCURRENCY`) |
 | `--cache-disable`     | Disable the LLM response cache for this run |
 | `--cache-clear`       | Clear the LLM response cache before running |
 | `--strict`            | Exit with code 2 if any analyzer failed or skipped a file (the scan still reports its results) |
@@ -194,9 +192,9 @@ For build details (Crystal / LLVM / target), run `noir version --verbose`. Run `
 
 ---
 
-That's the end of Getting Started. Where to go next:
+Where to go next:
 
-- **[CLI Commands](@/usage/cli_commands/_index.md)**: The full v1 subcommand reference (scan, list, cache, config, rules, and so on)
+- **[CLI Commands](@/usage/cli_commands/_index.md)**: The full v1 subcommand reference (scan, trace, reach, query, list, cache, config, rules, and so on)
 - **[Configurations](@/usage/configurations/configuration_file/index.md)**: Set default options so you don't repeat flags every time
 - **[Output Formats](@/usage/output_formats/_index.md)**: Every output format in detail
 - **[Diff Mode](@/usage/more_features/diff/index.md)**: Compare the attack surface against a path or git revision, and gate CI with `--fail-on`

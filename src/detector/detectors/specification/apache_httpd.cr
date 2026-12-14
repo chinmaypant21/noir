@@ -22,10 +22,9 @@ module Detector::Specification
       "Redirect",
       "RedirectMatch",
     ]
-    APACHE_HINTS = APACHE_DIRECTIVES.flat_map do |directive|
-      hint = directive.lchop("<")
-      [hint, hint.downcase]
-    end
+    APACHE_HINT_RE = /(?:VirtualHost|Location|LocationMatch|Directory|RewriteRule|Alias|ScriptAlias|ProxyPass|ProxyPassMatch|Redirect|RedirectMatch)/i
+    ALIAS_LINE_RE  = /\Aalias[ \t]+(?:"\/[^"]*"|\/\S*)[ \t]+\S/i
+    REDIRECT_RE    = /\Aredirect[ \t]+(?:(?:permanent|temp|seeother|gone|[34]\d\d)[ \t]+)?(?:"\/[^"]*"|\/\S*)(?:[ \t]+\S|[ \t]*\z)/i
 
     def detect(filename : String, file_contents : String) : Bool
       return false unless applicable?(filename)
@@ -46,8 +45,8 @@ module Detector::Specification
     # other server. The content guard below is the authoritative
     # check; this is just a fast skip for paths that scream nginx.
     private def nginx_only?(filename : String) : Bool
-      lower = filename.downcase
-      lower.includes?("/nginx/") || lower.ends_with?("nginx.conf")
+      lower = base_relative_path(filename).downcase
+      lower.includes?("/nginx/") || lower.starts_with?("nginx/") || File.basename(lower) == "nginx.conf"
     end
 
     private def apache_conf?(filename : String) : Bool
@@ -56,7 +55,7 @@ module Detector::Specification
     end
 
     private def apache_shape?(content : String) : Bool
-      return false unless APACHE_HINTS.any? { |directive| content.includes?(directive) }
+      return false unless content.matches?(APACHE_HINT_RE)
 
       content.each_line do |raw|
         line = raw.lstrip
@@ -68,16 +67,26 @@ module Detector::Specification
     end
 
     private def apache_directive?(line : String, directive : String) : Bool
-      return false unless ascii_prefix?(line, directive)
+      return false unless ApacheHttpd.ascii_prefix?(line, directive)
       return true if directive.starts_with?('<')
 
       end_index = directive.size
       return true if end_index >= line.size
+      return false unless line[end_index].whitespace?
 
-      line[end_index].whitespace?
+      stripped = line.rstrip
+      case directive
+      when "Alias"
+        !stripped.ends_with?(';') && stripped.matches?(ALIAS_LINE_RE)
+      when "Redirect"
+        !stripped.ends_with?(';') && stripped.matches?(REDIRECT_RE)
+      else
+        true
+      end
     end
 
-    private def ascii_prefix?(value : String, prefix : String) : Bool
+    # Shared with `Analyzer::Specification::ApacheHttpd`.
+    def self.ascii_prefix?(value : String, prefix : String) : Bool
       return false if value.size < prefix.size
 
       prefix.each_byte.each_with_index do |byte, idx|
@@ -87,7 +96,7 @@ module Detector::Specification
       true
     end
 
-    private def ascii_downcase(byte : UInt8) : UInt8
+    private def self.ascii_downcase(byte : UInt8) : UInt8
       if byte >= 65 && byte <= 90
         byte + 32
       else

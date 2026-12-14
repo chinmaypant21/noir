@@ -7,10 +7,12 @@ require "./commands/reach"
 require "./commands/query"
 require "./commands/list"
 require "./commands/cache"
+require "./commands/doctor"
 require "./commands/config"
 require "./commands/rules"
 require "./commands/completion"
 require "./commands/version"
+require "./commands/explain"
 require "./commands/help"
 
 # Top-level subcommand router.
@@ -21,10 +23,12 @@ require "./commands/help"
 #   noir query --no-guard ./app → QueryCommand
 #   noir list techs          → ListCommand
 #   noir cache info          → CacheCommand
+#   noir doctor              → DoctorCommand
 #   noir config show         → ConfigCommand
 #   noir rules update        → RulesCommand
 #   noir completion zsh      → CompletionCommand
 #   noir version             → VersionCommand
+#   noir explain --format    → ExplainCommand
 #   noir help                → HelpCommand
 #
 # Anything else (including the v0 `noir -b ./app` pattern) routes to
@@ -78,7 +82,7 @@ module Noir::CLI::Router
       # A bare word that is neither a known command nor an existing path is
       # almost certainly a mistyped subcommand. Pre-fix this fell through to
       # scan and surfaced the misleading "Base path does not exist: <word>".
-      Noir::CLI.die("Unknown command or non-existent path: '#{head}'.\n" \
+      Noir::CLI.die("Unknown command or non-existent path: '#{head}'.#{Noir::CLI.suggestion(head)}\n" \
                     "Run 'noir help' to see commands, or 'noir scan #{head}' to scan a path.")
     else
       # v0 compat: bare flags or an existing positional path → default to scan.
@@ -130,10 +134,12 @@ module Noir::CLI::Router
     when "query"      then QueryCommand.run(args)
     when "list"       then ListCommand.run(strip_global_flags(args))
     when "cache"      then CacheCommand.run(strip_global_flags(args))
+    when "doctor"     then DoctorCommand.run(strip_global_flags(args))
     when "config"     then ConfigCommand.run(strip_global_flags(args))
     when "rules"      then RulesCommand.run(strip_global_flags(args))
     when "completion" then CompletionCommand.run(strip_global_flags(args))
     when "version"    then VersionCommand.run(strip_global_flags(args))
+    when "explain"    then ExplainCommand.run(strip_global_flags(args))
     when "help"       then HelpCommand.run(strip_global_flags(args))
     else
       # Catalog::NAMES guards this branch — should never be reached.

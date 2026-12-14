@@ -31,7 +31,7 @@ module Analyzer::Javascript
 
     def analyze
       owners = js_package_owners(PACKAGE_MARKERS)
-      return @result unless owners.values.includes?(true)
+      return @result unless owners.has_value?(true)
 
       services = ordered_scan_files(get_files_by_extensions(DEFAULT_EXTENSIONS)) do |path|
         content = read_file_content(path)
@@ -40,7 +40,7 @@ module Analyzer::Javascript
         # The gateway mixin is what serves `settings.routes`; a look-alike
         # object elsewhere is not routed.
         gateway = content.matches?(GATEWAY_IMPORT)
-        Noir::JSObjectConfigExtractor.extract(content, ["name"]).map { |schema| Service.new(path, schema, gateway) }
+        Noir::JSObjectConfigExtractor.extract(content, ["name"], path).map { |schema| Service.new(path, schema, gateway) }
       end.flatten
 
       actions = {} of String => Action

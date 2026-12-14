@@ -72,7 +72,7 @@ module Noir::OutputFormats
   DEFAULT = "plain"
 
   def self.known?(name : String) : Bool
-    NAMES.includes?(name)
+    name == "text" || NAMES.includes?(name)
   end
 
   # Renders the report in `format`, returning false when no builder claims
@@ -90,7 +90,10 @@ module Noir::OutputFormats
                   options : Hash(String, YAML::Any),
                   endpoints : Array(Endpoint),
                   passive_results : Array(PassiveScanResult),
-                  errors : Array(AnalyzerFailure) = [] of AnalyzerFailure) : Bool
+                  errors : Array(AnalyzerFailure) = [] of AnalyzerFailure,
+                  openapi_coverage : Noir::OpenAPICoverage? = nil,
+                  scan_technologies : Array(String)? = nil) : Bool
+    format = "plain" if format == "text"
     {% begin %}
       case format
       {% for builder in OutputBuilder.all_subclasses.select(&.annotation(Noir::OutputFormat)) %}
@@ -99,6 +102,10 @@ module Noir::OutputFormats
         # variable holding the class, and reusing it for the instance makes
         # the two impossible to tell apart when reading the expansion.
         renderer = {{ builder }}.new(options)
+        if renderer.is_a?(OutputBuilderJson)
+          renderer.openapi_coverage = openapi_coverage
+          renderer.scan_technologies = scan_technologies
+        end
         renderer.analyzer_failures = errors
         renderer.print(endpoints, passive_results)
       {% end %}

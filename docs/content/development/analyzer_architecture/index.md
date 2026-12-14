@@ -8,7 +8,9 @@ sort_by = "weight"
 
 Noir scans a project in two phases. A **detector** decides which frameworks are present, then an **analyzer** extracts endpoints for each detected framework. This page shows how the analyzer side is laid out and how to add a new framework.
 
+{% mascot(mood="inspect") %}
 If you only want to add a framework, start at [Adding a new framework](#adding-a-new-framework). The sections before it describe the structure your code plugs into.
+{% end %}
 
 ## Pipeline overview
 
@@ -25,7 +27,7 @@ project files
   Optimizer, Taggers, Passive scan, Output formatter
 ```
 
-A detector does a cheap match (usually on a manifest file like `go.mod`, `package.json`, `Gemfile`) and returns a boolean. An analyzer does the heavy work: walks the source tree, parses route declarations, extracts parameters.
+A detector does a cheap match (usually on a manifest file like `go.mod`, `package.json`, `Gemfile`) and returns a boolean. An analyzer does the heavy work: it walks the source tree, parses route declarations and extracts parameters.
 
 ## The 3-layer analyzer
 
@@ -41,10 +43,12 @@ Every analyzer has three layers. Keep them separate: a framework adapter should 
 
 Get your file set from the engine or from the detector-built indexes (`get_files_by_extension`, `CodeLocator#files_by_basename`). Walking a directory yourself skips subtree pruning, `--exclude-path`, the media filter and the content cache.
 
-**Reference implementations.** No single file is the whole model yet. Take the walk from one and the body from the other:
+**Reference implementation.** [`javascript/hapi.cr`](https://github.com/owasp-noir/noir/blob/main/src/analyzer/analyzers/javascript/hapi.cr) is the model, at under 90 lines. It inherits `JavascriptEngine` and drives the walk with `ordered_scan_files(get_files_by_extensions(JS_EXTENSIONS))`, so it gets the worker pool, content cache and per-file error isolation for free, and per-file results come back in input order. For each file it calls `Noir::TreeSitterHapiExtractor.extract_routes` and only maps the result onto `Endpoint`s and `Param`s.
 
-- **The walk (L0)**: [`javascript/hono.cr`](https://github.com/owasp-noir/noir/blob/main/src/analyzer/analyzers/javascript/hono.cr) inherits `JavascriptEngine` and drives the walk with `ordered_scan_files(get_files_by_extensions(DEFAULT_EXTENSIONS))`. It gets the worker pool, content cache and per-file error isolation for free, and per-file results come back in input order. Don't copy its body: it still carries its own regex passes next to the extractor call.
-- **The body (L1 → L2)**: [`javascript/hapi.cr`](https://github.com/owasp-noir/noir/blob/main/src/analyzer/analyzers/javascript/hapi.cr) is about 65 lines. It rides `JavascriptEngine` with the same `ordered_scan_files` walk, calls `Noir::TreeSitterHapiExtractor.extract_routes`, and only maps the result onto `Param`s. `javascript/elysia.cr`, `javascript/adonisjs.cr`, `kotlin/http4k.cr` and `java/spark.cr` have the same body, but don't copy their walk: those four extend `Analyzer` directly and loop over `all_files` themselves.
+Other files match it on one layer only:
+
+- **Same walk (L0), different body**: [`javascript/hono.cr`](https://github.com/owasp-noir/noir/blob/main/src/analyzer/analyzers/javascript/hono.cr) drives the same `ordered_scan_files` walk. Don't copy its body: it still carries its own regex passes next to the extractor call.
+- **Extractor-backed body, different walk**: `javascript/elysia.cr`, `javascript/adonisjs.cr`, `kotlin/http4k.cr` and `java/spark.cr` also get their routes from an extractor. Don't copy their walk: those four extend `Analyzer` directly and loop over `all_files` themselves.
 
 ## Current coverage
 
@@ -181,35 +185,21 @@ What to take from this example:
 
 There is **no registration list to edit**. The analyzer and detector registries come from the classes themselves: `initialize_analyzers` (`src/analyzer/analyzer.cr`) and `build_detector_list` (`src/detector/detector.cr`) each sweep `all_subclasses` and read the name off `analyzer_for` / `detector_for`. Both lists used to be hand-maintained, and a forgotten entry produced no error and no failing spec, just a component that never ran.
 
-What's left is the catalog entry: a new file at the same relative path as the analyzer and the detector.
+Add the analyzer’s technology key to the YAML catalog for its language. The optional `context` flags declare callee and guard support.
 
-```crystal
-# src/techs/catalog/go/hertz.cr
-#
-# The directory is the language, the filename matches the analyzer's, and the
-# constant is that filename upcased. `NoirTechs::TECHS` is macro-derived from
-# every constant under `NoirTechs::Catalog`, so there is no list to append to
-# and two people adding frameworks never touch the same file.
-module NoirTechs::Catalog::Go
-  HERTZ = {
-    :go_hertz => {
-      :framework => "Hertz",
-      :language  => "Go",
-      :similar   => ["hertz", "go-hertz", "go_hertz", "cloudwego"],
-      :supported => {
-        :endpoint => true,
-        :method   => true,
-        :params   => { :query => true, :path => true, :body => true, :header => true, :cookie => true },
-        :static_path => false,
-        :websocket   => false,
-      },
-      # Optional. Declares which AI-context capabilities this tech supports;
-      # CALLEE_SUPPORTED_TECHS and AI_CONTEXT_GUARD_SUPPORTED_TECHS are derived
-      # from these flags rather than hand-listed.
-      :context => { :callee => true, :guards => true },
-    },
-  }
-end
+```yaml
+# src/techs/catalog/go.yml
+go_hertz:
+  framework: "Hertz"
+  language: "Go"
+  similar: ["hertz", "go-hertz", "go_hertz", "cloudwego"]
+  supported:
+    endpoint: true
+    method: true
+    params: {query: true, path: true, body: true, header: true, cookie: true}
+    static_path: false
+    websocket: false
+  context: {callee: true, guards: true}
 ```
 
 `spec/unit_test/techs/registry_integrity_spec.cr` checks the three-way link in both directions: every analyzer and detector has a catalog entry, and every catalog entry is backed by both. A missing catalog entry fails there rather than at runtime.
@@ -230,33 +220,28 @@ The fixture should cover realistic patterns: path params, query/form/header/cook
 
 ### 5. Spec
 
-Create `spec/functional_test/testers/{language}/{framework}_spec.cr`:
+Create `spec/functional_test/testers/{language}/{framework}_spec.yml`. Use a Crystal tester when the fixture needs custom assertions or setup.
 
-```crystal
-require "../../func_spec.cr"
-
-expected_endpoints = [
-  Endpoint.new("/ping", "GET", [
-    Param.new("name", "", "query"),
-    Param.new("age", "", "query"),
-  ]),
-  Endpoint.new("/submit", "POST", [
-    Param.new("username", "", "form"),
-    Param.new("password", "", "form"),
-    Param.new("User-Agent", "", "header"),
-  ]),
-  # ... etc
-]
-
-FunctionalTester.new("fixtures/go/hertz/", {
-  :techs     => 1,
-  :endpoints => expected_endpoints.size,
-}, expected_endpoints).perform_tests
+```yaml
+fixture: fixtures/go/hertz/
+counts: {techs: 1, endpoints: 2}
+endpoints:
+  - url: "/ping"
+    method: GET
+    params:
+      - {name: name, type: query}
+      - {name: age, type: query}
+  - url: "/submit"
+    method: POST
+    params:
+      - {name: username, type: form}
+      - {name: password, type: form}
+      - {name: User-Agent, type: header}
 ```
 
 The tester checks that:
 - The detector finds exactly 1 tech (your framework).
-- The analyzer produces exactly N endpoints (`expected_endpoints.size`).
+- The analyzer produces exactly the number of endpoints in `counts.endpoints`.
 - For each expected endpoint, an endpoint with the same URL and method exists in the output.
 - For each expected param, a param with the same `name` and `param_type` is attached to that endpoint.
 
@@ -276,7 +261,8 @@ just check                 # crystal tool format --check + ameba
 Output formats and taggers register the same way: you annotate the class, and there is no list to edit.
 
 - **Output format**: create `src/output_builder/{format}.cr` and annotate the class with `@[Noir::OutputFormat(name: "{format}", description: "…", order: 40)]`. `src/output_builder/formats.cr` builds the `-f` help text, `noir list formats` and the render dispatch from it. Add `spec/unit_test/output_builder/{format}_spec.cr`.
-- **Tagger**: create `src/tagger/taggers/{name}.cr` (or `src/tagger/framework_taggers/{language}/{name}.cr` for a framework auth tagger, which inherits `FrameworkTagger`) and annotate it with `@[Noir::TaggerFor(key: "{name}", name: "…", desc: "…", order: 180)]`. `key` becomes the `--use-taggers` value. `order` fixes the order taggers run in, and so the order their tags are appended, so append a new value instead of renumbering. A missing annotation is not a compile error, but `registry_integrity_spec.cr` fails and names the class. Add a spec under `spec/unit_test/tagger/`.
+- **Tag rule**: when a tagger only matches keywords (URL segments, parameter names, types and values, method, protocol), add `src/tagger/rules/{key}.yml` instead of a class. The file is the registration, and its `examples` are its test; `src/tagger/rules/README.md` describes the format.
+- **Tagger**: create `src/tagger/taggers/{name}.cr` (or `src/tagger/framework_taggers/{language}/{name}.cr` for a framework auth tagger, which inherits `FrameworkTagger`) and annotate it with `@[Noir::TaggerFor(key: "{name}", name: "…", desc: "…", order: 180)]`. `key` becomes the `--use-taggers` value. `order` fixes the order taggers run in, and with it the order their tags are appended, so append a new value instead of renumbering. A missing annotation is not a compile error, but `registry_integrity_spec.cr` fails and names the class. Add a spec under `spec/unit_test/tagger/`.
 
 ## Adding a new language engine
 
@@ -337,9 +323,9 @@ Once an extractor outgrows one file, split it into a directory of part files beh
 
 ## Execution model note
 
-In short: workers can finish in any order, so an analyzer's result must not depend on that order.
+Workers can finish in any order, so an analyzer's result must not depend on that order.
 
-`parallel_analyze` workers (and everything built on it: `scan_files`, `parallel_file_scan`) are fibers on Crystal's default execution context. That context runs one scheduler, but when a worker sits in a slow syscall the runtime can hand the scheduler to another thread. Workers still run one at a time. However, a fiber can resume on a different thread, and the order they finish in changes from run to run.
+`parallel_analyze` workers (and everything built on it: `scan_files`, `parallel_file_scan`) are fibers on Crystal's default execution context. That context runs one scheduler, but when a worker sits in a slow syscall the runtime can hand the scheduler to another thread. Workers still run one at a time, but a fiber can resume on a different thread, and the order they finish in changes from run to run.
 
 Fibers on `Noir::WorkerThreads` are different: that pool really runs in parallel, so keep it to pure work that touches no shared state.
 
@@ -353,8 +339,7 @@ Some older analyzers still append to a shared `result` from inside the walk. Don
 
 ## Where to look next
 
-- Walk (L0) reference: [`javascript/hono.cr`](https://github.com/owasp-noir/noir/blob/main/src/analyzer/analyzers/javascript/hono.cr)
-- Thin adapter (L2) reference: [`javascript/hapi.cr`](https://github.com/owasp-noir/noir/blob/main/src/analyzer/analyzers/javascript/hapi.cr)
+- Reference adapter (walk and body): [`javascript/hapi.cr`](https://github.com/owasp-noir/noir/blob/main/src/analyzer/analyzers/javascript/hapi.cr)
 - Shared file-walk base: [`engines/file_scan_engine.cr`](https://github.com/owasp-noir/noir/blob/main/src/analyzer/engines/file_scan_engine.cr)
 - Engine + extractor pair: [`engines/go_engine.cr`](https://github.com/owasp-noir/noir/blob/main/src/analyzer/engines/go_engine.cr) + [`miniparsers/go_route_extractor_ts.cr`](https://github.com/owasp-noir/noir/blob/main/src/miniparsers/go_route_extractor_ts.cr)
 - Custom-shape example: [`javascript/express.cr`](https://github.com/owasp-noir/noir/blob/main/src/analyzer/analyzers/javascript/express.cr) (pre-phase + closure state)

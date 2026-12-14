@@ -33,9 +33,20 @@ class ApiDocsTagger < Tagger
   # source used `-`, `_`, or no separator at all.
   DOC_SEGMENTS_NORMALIZED = DOC_SEGMENTS.map(&.gsub(/[-_]/, "")).to_set
 
+  # `openapi` also prefixes business routes of an "Open API" product
+  # (`/v1/open-api/items`), so it marks a document only as the last path
+  # segment (`/openapi`, `/openapi.json`), above a spec file
+  # (`/openapi/v1.json`), or directly above a format name as the last
+  # segment (`/openapi/json`). Not above a path parameter: that is an
+  # "Open API" resource (`/v1/open-api/{itemId}`).
+  NAMESPACE_DOC_SEGMENTS = Set{"openapi", "openapi3"}
+  SPEC_EXTENSIONS        = Set{"json", "yaml", "yml"}
+
   private def check_endpoint(endpoint : Endpoint)
+    return if static_asset_url?(endpoint.url)
+
     segments = doc_segments(endpoint.url)
-    check = segments.any? { |seg| DOC_SEGMENTS_NORMALIZED.includes?(seg.gsub(/[-_]/, "")) } ||
+    check = segments.any? { |seg| doc_segment?(seg.gsub(/[-_]/, ""), endpoint.url) } ||
             api_schema?(segments)
 
     if check
@@ -49,24 +60,42 @@ class ApiDocsTagger < Tagger
   end
 
   private def doc_segments(url : String) : Array(String)
-    url.downcase.split(/[\/.]+/, remove_empty: true)
+    Noir::URLPath.tag_path(url).split(/[\/.]+/, remove_empty: true)
+  end
+
+  private def doc_segment?(segment : String, url : String) : Bool
+    return false unless DOC_SEGMENTS_NORMALIZED.includes?(segment)
+    return true unless NAMESPACE_DOC_SEGMENTS.includes?(segment)
+
+    path = Noir::URLPath.tag_path(url).split("/", remove_empty: true)
+    last = path.last? || ""
+    parts = last.split(".")
+    return true if parts[0].gsub(/[-_]/, "") == segment
+
+    path.size >= 2 && path[-2].gsub(/[-_]/, "") == segment &&
+      (SPEC_EXTENSIONS.includes?(last) || (parts.size > 1 && SPEC_EXTENSIONS.includes?(parts.last)))
   end
 
   # `schema` is too generic to match on its own (GraphQL `/schema`,
   # resource schema routes), so only flag the drf-spectacular
   # `/api/schema/` shape: a `schema` segment directly preceded by an
-  # `api`/`openapi` token or a version token (`/api/v1/schema`). This
-  # keeps the documentation endpoint while excluding data-schema
-  # sub-resources like `/api/forms/{id}/schema` that merely return a
-  # JSON Schema for a resource.
+  # `api`/`openapi` token or by `api`/`openapi` + a version token
+  # (`/api/v1/schema`). This keeps the documentation endpoint while
+  # excluding data-schema sub-resources like `/api/forms/{id}/schema` or
+  # `/api/forms/v1/schema` that merely return a JSON Schema for a resource.
   private def api_schema?(segments : Array(String)) : Bool
     idx = segments.index("schema")
-    return false unless idx
-    return false unless segments.includes?("api") || segments.includes?("openapi")
+    return false unless idx && idx > 0
 
-    prev = idx > 0 ? segments[idx - 1] : nil
-    return false unless prev
-    prev == "api" || prev == "openapi" || version_segment?(prev)
+    prev = segments[idx - 1].gsub(/[-_]/, "")
+    return true if prev == "api" || prev == "openapi"
+
+    if version_segment?(prev) && idx >= 2
+      before_ver = segments[idx - 2].gsub(/[-_]/, "")
+      return before_ver == "api" || before_ver == "openapi"
+    end
+
+    false
   end
 
   # A version path token such as `v1`, `v2`, `v10`.

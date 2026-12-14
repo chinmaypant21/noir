@@ -1,22 +1,19 @@
 require "../../../models/analyzer"
 require "../../../miniparsers/kotlin_ktor_route_extractor_ts"
+require "../../../miniparsers/kotlin_parameter_extractor_ts"
 require "../../engines/kotlin_engine"
 
 module Analyzer::Kotlin
   class Ktor < Analyzer
     analyzer_for "kotlin_ktor"
 
-    KOTLIN_EXTENSION = "kt"
-
     def analyze
       include_callee = callees_needed?
-      file_list = all_files()
-      kotlin_files = file_list.select do |path|
-        path.ends_with?(".#{KOTLIN_EXTENSION}") &&
-          File.exists?(path) &&
-          !KotlinEngine.test_path?(base_relative_path(path))
+      kotlin_files = get_files_by_extension(".kt").select do |path|
+        path.ends_with?(".kt") && !KotlinEngine.test_path?(base_relative_path(path))
       end
       file_contents = Hash(String, String).new
+      paths_by_base = Hash(String, Array(String)).new { |hash, base| hash[base] = [] of String }
       string_constants_by_base = Hash(String, Hash(String, String)).new do |hash, key|
         hash[key] = Hash(String, String).new
       end
@@ -25,6 +22,7 @@ module Analyzer::Kotlin
       end
       kotlin_files.each do |path|
         base = configured_base_for(path)
+        paths_by_base[base] << path
         string_constants = string_constants_by_base[base]
         content = file_contents[path] = read_file_content(path)
         Noir::TreeSitterKotlinKtorRouteExtractor.extract_string_constants(content).each do |name, value|
@@ -41,20 +39,37 @@ module Analyzer::Kotlin
         end
       end
 
-      resource_paths_by_base = Hash(String, Hash(String, String)).new
+      resource_paths_by_base = Hash(String, Hash(String, Noir::TreeSitterKotlinKtorRouteExtractor::ResolvedResource)).new
       raw_resources_by_base.each do |base, raw_resources|
-        resource_paths_by_base[base] = Noir::TreeSitterKotlinKtorRouteExtractor.compose_resource_paths(raw_resources)
+        resource_paths_by_base[base] = Noir::TreeSitterKotlinKtorRouteExtractor.compose_resources(raw_resources)
       end
 
+      parsed_by_base = Hash(String, Array(MountPrefixes::Source)).new do |hash, key|
+        hash[key] = [] of MountPrefixes::Source
+      end
       kotlin_files.each do |path|
         content = file_contents[path]
         next unless potential_ktor_route_file?(content)
 
         base = configured_base_for(path)
         string_constants = string_constants_by_base[base]? || Hash(String, String).new
-        resource_paths = resource_paths_by_base[base]? || Hash(String, String).new
-        Noir::TreeSitterKotlinKtorRouteExtractor.extract_routes(content, string_constants, resource_paths, include_callees: include_callee).each do |route|
-          @result << build_endpoint(route, path)
+        resource_paths = resource_paths_by_base[base]? || Hash(String, Noir::TreeSitterKotlinKtorRouteExtractor::ResolvedResource).new
+        module_root = Noir::PathScope.marker_root(path, base, {"/src/main/kotlin/", "/src/"}) || File.dirname(path)
+        parsed_by_base[base] << MountPrefixes::Source.new(path, module_root,
+          Noir::TreeSitterKotlinKtorRouteExtractor.extract_file_routes(content, string_constants, resource_paths, include_callees: include_callee))
+      end
+
+      parsed_by_base.each do |base, files|
+        prefixes = MountPrefixes.new(files)
+        body_fields = receive_type_fields(files, paths_by_base[base], file_contents)
+        files.each do |source|
+          source.file.routes.each_with_index do |route, index|
+            prefixes.for_route(source, index).each do |prefix, guard|
+              endpoint = build_endpoint(mounted(route, prefix), source.path, body_fields)
+              endpoint.add_tag(Tag.new("auth", "Protected by #{guard}", "ktor_auth")) if guard
+              @result << endpoint
+            end
+          end
         end
       end
 
@@ -71,8 +86,289 @@ module Analyzer::Kotlin
       content.matches?(POTENTIAL_KTOR_ROUTE_RE)
     end
 
+    # A route declared in `fun Route.userRoutes()` lives under every prefix
+    # the function is called at: `route("/{year}") { yearBasedRoutes() }`,
+    # with `yearBasedRoutes` in turn calling `userRoutes()`, serves
+    # `/{year}/sign`, not `/sign`. A call inside a non-optional
+    # `authenticate { }` block puts what it mounts behind that block. A call
+    # whose prefix is unknown (`this@routing.userRoutes()`) counts only when
+    # no call places the function; a function with no call seen, or one on
+    # a call cycle, keeps the URL its own routes spell, unguarded. Functions
+    # are matched by name; when one name is declared in several Gradle
+    # modules, call sites in the function's own module win, so two services
+    # that each mount their own `fun Route.api()` keep apart.
+    # Functions with the same name in one module share call sites.
+    class MountPrefixes
+      # Past this many placements for one function, keep its own URL.
+      MAX_PREFIXES = 1024
+      # Past this many nested mounts, a function keeps its own URL.
+      MAX_DEPTH = 2048
+
+      alias Extractor = Noir::TreeSitterKotlinKtorRouteExtractor
+      # A prefix and the authenticate block it is mounted behind, if any.
+      alias Placement = {String, String?}
+      # A function as resolved: its name and the module it is read from.
+      alias Node = {String, String}
+
+      record Source, path : String, module_root : String, file : Extractor::FileRoutes
+      record Site, prefix : String?, caller : String?, guard : String?, module_root : String
+
+      ROOT = [{"", nil}] of Placement
+
+      @sites = Hash(String, Array(Site)).new
+      @memo = Hash(Node, Array(Placement)).new
+      @modules = Hash(String, Set(String)).new
+      @route_functions = Hash(Extractor::FileRoutes, Array(String?)).new
+      @cyclic = Set(Node).new
+
+      def initialize(sources : Array(Source))
+        sources.each do |source|
+          source.file.functions.each { |function| (@modules[function.name] ||= Set(String).new) << source.module_root }
+        end
+        sources.each do |source|
+          file = source.file
+          @route_functions[file] = MountPrefixes.innermost(function_spans(file), file.routes.map(&.byte))
+          next if file.mounts.empty?
+          points = file.mounts.map(&.byte)
+          callers = MountPrefixes.innermost(function_spans(file), points)
+          guards = MountPrefixes.innermost(file.auth_blocks.map { |block| {block.start_byte, block.end_byte, block.description} }, points)
+          file.mounts.each_with_index do |mount, index|
+            next unless @modules.has_key?(mount.name)
+            (@sites[mount.name] ||= [] of Site) << Site.new(mount.prefix, callers[index], guards[index], source.module_root)
+          end
+        end
+        mark_cycles
+      end
+
+      # Placements for the `index`th route of `source`; the bare URL outside
+      # any `Route.` function.
+      def for_route(source : Source, index : Int32) : Array(Placement)
+        return ROOT unless name = @route_functions[source.file][index]?
+        resolve({name, source.module_root})
+      end
+
+      private def function_spans(file : Extractor::FileRoutes) : Array({Int32, Int32, String})
+        file.functions.map { |function| {function.start_byte, function.end_byte, function.name} }
+      end
+
+      # The innermost span (start inclusive, end exclusive) holding each
+      # point, for spans that nest, in one sweep over both sorted lists.
+      def self.innermost(spans : Array({Int32, Int32, String}), points : Array(Int32)) : Array(String?)
+        result = Array(String?).new(points.size, nil)
+        return result if spans.empty?
+        sorted = spans.sort_by { |span| {span[0], -span[1]} }
+        stack = [] of {Int32, Int32, String}
+        next_span = 0
+        (0...points.size).to_a.sort_by! { |index| points[index] }.each do |index|
+          point = points[index]
+          while next_span < sorted.size && sorted[next_span][0] <= point
+            span = sorted[next_span]
+            while (top = stack.last?) && top[1] <= span[0]
+              stack.pop
+            end
+            stack << span
+            next_span += 1
+          end
+          while (top = stack.last?) && top[1] <= point
+            stack.pop
+          end
+          result[index] = stack.last?.try(&.[2])
+        end
+        result
+      end
+
+      # The call sites that place `node`, after the module and
+      # placed-over-unplaced narrowing.
+      @narrowed_sites = Hash(Node, Array(Site)).new
+
+      private def sites_for(node : Node) : Array(Site)
+        @narrowed_sites[node] ||= narrow_sites(node)
+      end
+
+      private def narrow_sites(node : Node) : Array(Site)
+        name, module_root = node
+        sites = @sites[name]? || [] of Site
+        if @modules[name].size > 1
+          local = sites.select { |site| site.module_root == module_root }
+          sites = local unless local.empty?
+        end
+        placed = sites.reject { |site| site.prefix.nil? }
+        placed.empty? ? sites : placed
+      end
+
+      private def caller_node(site : Site) : Node?
+        site.caller.try { |caller| {caller, site.module_root} }
+      end
+
+      # Tarjan's strongly connected components over caller edges, once: a
+      # function on a cycle (a component of several, or one calling itself)
+      # keeps its own URL, so `resolve` below walks a DAG and memoises it all.
+      # Both walks keep their own stacks: a call chain tens of thousands of
+      # functions deep must not overflow the fiber stack.
+      private def mark_cycles
+        index = Hash(Node, Int32).new
+        low = Hash(Node, Int32).new
+        stack = [] of Node
+        on_stack = Set(Node).new
+        @modules.each do |name, roots|
+          roots.each do |root|
+            start = {name, root}
+            next if index.has_key?(start)
+            work = [{start, 0}]
+            index[start] = low[start] = index.size
+            stack << start
+            on_stack << start
+            while frame = work.last?
+              node, next_caller = frame
+              callers = callers_of(node)
+              if next_caller < callers.size
+                work[-1] = {node, next_caller + 1}
+                caller = callers[next_caller]
+                if !index.has_key?(caller)
+                  index[caller] = low[caller] = index.size
+                  stack << caller
+                  on_stack << caller
+                  work << {caller, 0}
+                elsif on_stack.includes?(caller)
+                  low[node] = {low[node], index[caller]}.min
+                end
+                next
+              end
+
+              work.pop
+              if parent = work.last?
+                low[parent[0]] = {low[parent[0]], low[node]}.min
+              end
+              next unless low[node] == index[node]
+              component = [] of Node
+              loop do
+                member = stack.pop
+                on_stack.delete(member)
+                component << member
+                break if member == node
+              end
+              @cyclic.concat(component) if component.size > 1 || callers.includes?(node)
+            end
+          end
+        end
+      end
+
+      @callers = Hash(Node, Array(Node)).new
+      @depth = Hash(Node, Int32).new
+
+      private def callers_of(node : Node) : Array(Node)
+        @callers[node] ||= sites_for(node).compact_map { |site| caller_node(site) }
+      end
+
+      # Post-order over the caller DAG: a function is placed once every caller
+      # it is placed through is.
+      private def resolve(node : Node) : Array(Placement)
+        if cached = @memo[node]?
+          return cached
+        end
+        work = [node]
+        while current = work.last?
+          if @memo.has_key?(current)
+            work.pop
+            next
+          end
+          if @cyclic.includes?(current) || sites_for(current).empty?
+            @memo[current] = ROOT
+            work.pop
+            next
+          end
+          pending = callers_of(current).reject { |caller| @memo.has_key?(caller) }
+          unless pending.empty?
+            work.concat(pending)
+            next
+          end
+
+          depth = callers_of(current).max_of? { |caller| @depth[caller]? || 0 } || 0
+          if depth >= MAX_DEPTH
+            # Past the cap a chain keeps its own URLs rather than growing ever
+            # longer ones (each level copies the prefix above it).
+            @depth[current] = MAX_DEPTH
+            @memo[current] = ROOT
+            work.pop
+            next
+          end
+
+          found = [] of Placement
+          sites_for(current).each do |site|
+            unless prefix = site.prefix
+              found << {"", nil}
+              next
+            end
+            outer = (caller = caller_node(site)) ? @memo[caller] : ROOT
+            outer.each { |head, guard| found << {join(head, prefix), guard || site.guard} }
+          end
+          @depth[current] = depth + 1
+          @memo[current] = merge(found)
+          work.pop
+        end
+        @memo[node]
+      end
+
+      # One placement per prefix; served open by any call site, it is open.
+      private def merge(found : Array(Placement)) : Array(Placement)
+        merged = Hash(String, String?).new
+        found.each do |prefix, guard|
+          merged[prefix] = merged.has_key?(prefix) ? (merged[prefix] && guard) : guard
+        end
+        merged.size > MAX_PREFIXES ? ROOT : merged.to_a
+      end
+
+      def self.join(head : String, tail : String) : String
+        return tail if head.empty?
+        return head if tail.empty? || tail == "/"
+        Extractor.route_scope_join(head, tail)
+      end
+
+      private def join(head : String, tail : String) : String
+        self.class.join(head, tail)
+      end
+    end
+
+    # Resolve models within the configured base. A name with conflicting
+    # declarations maps to nil so the route keeps its body fallback.
+    private def receive_type_fields(files : Array(MountPrefixes::Source),
+                                    paths : Array(String),
+                                    contents : Hash(String, String)) : Hash(String, Array(String)?)
+      found = Hash(String, Array(String)?).new
+      names = files.flat_map do |source|
+        source.file.routes.compact_map { |route| route.body_type.try(&.model_key) }
+      end.to_set
+      return found if names.empty?
+
+      leaves = names.map { |name| Regex.escape(name.split('.').last) }.uniq!
+      declares = /\b(?:class|object)\s+(?:#{leaves.join('|')})\b/
+      paths.each do |path|
+        content = contents[path]
+        next unless content.matches?(declares)
+
+        Noir::TreeSitterKotlinParameterExtractor.each_class_fields(content) do |keys, fields|
+          json_names = fields.reject(&.json_ignored?).map(&.json_name).uniq!
+          keys.each do |key|
+            next unless names.includes?(key)
+            if found.has_key?(key)
+              found[key] = nil unless found[key].try(&.to_set) == json_names.to_set
+            else
+              found[key] = json_names
+            end
+          end
+        end
+      end
+      found
+    end
+
+    private def mounted(route : Noir::TreeSitterKotlinKtorRouteExtractor::Route, prefix : String) : Noir::TreeSitterKotlinKtorRouteExtractor::Route
+      prefix.empty? ? route : route.with_path(MountPrefixes.join(prefix, route.path))
+    end
+
+    # `Routes.ITEM` or `com.example.Routes.ITEM`; a bare name collides
+    # across files too often to share.
     private def fully_qualified_constant?(name : String) : Bool
-      name.count('.') >= 2
+      name.includes?('.')
     end
 
     # The parameter name inside one Ktor placeholder. Ktor spells the
@@ -87,7 +383,8 @@ module Analyzer::Kotlin
       name.empty? ? nil : name
     end
 
-    private def build_endpoint(route : Noir::TreeSitterKotlinKtorRouteExtractor::Route, path : String) : Endpoint
+    private def build_endpoint(route : Noir::TreeSitterKotlinKtorRouteExtractor::Route, path : String,
+                               body_fields : Hash(String, Array(String)?)) : Endpoint
       details = Details.new(PathInfo.new(path, route.line + 1))
       params = [] of Param
       path_param_names = Set(String).new
@@ -103,7 +400,9 @@ module Analyzer::Kotlin
         params << Param.new(name, "", "path")
       end
 
-      if rt = route.receive_type
+      if (key = route.body_type.try(&.model_key)) && (fields = body_fields[key]?) && !fields.empty?
+        fields.each { |name| params << Param.new(name, "", "json") }
+      elsif rt = route.receive_type
         params << Param.new("body", rt, "json")
       elsif route.has_body?
         params << Param.new("body", "", "json")
@@ -120,6 +419,10 @@ module Analyzer::Kotlin
 
       route.form_params.each do |name|
         params << Param.new(name, "", "form")
+      end
+
+      route.cookie_params.each do |name|
+        params << Param.new(name, "", "cookie")
       end
 
       endpoint = Endpoint.new(route.path, route.verb, params, details)

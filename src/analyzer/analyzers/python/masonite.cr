@@ -128,19 +128,19 @@ module Analyzer::Python
 
         case call.verb
         when "get", "post", "put", "patch", "delete", "options"
-          args = split_masonite_args(call.args)
+          args = split_python_arguments(call.args)
           next if args.size < 2
           url = route_string_arg(args, 0, "url")
           next unless url
           endpoints.concat build_endpoints_for_route(prefix, url, HTTP_VERB_METHODS[call.verb], args[1]?, route_file, call.line)
         when "any"
-          args = split_masonite_args(call.args)
+          args = split_python_arguments(call.args)
           next if args.size < 2
           url = route_string_arg(args, 0, "url")
           next unless url
           endpoints.concat build_endpoints_for_route(prefix, url, ANY_METHODS, args[1]?, route_file, call.line)
         when "match"
-          args = split_masonite_args(call.args)
+          args = split_python_arguments(call.args)
           next if args.size < 3
           methods = args[0].scan(/[rf]?['"]([A-Za-z]+)['"]/).map(&.[1].upcase)
           next if methods.empty?
@@ -148,7 +148,7 @@ module Analyzer::Python
           next unless url
           endpoints.concat build_endpoints_for_route(prefix, url, methods, args[2]?, route_file, call.line)
         when "resource"
-          args = split_masonite_args(call.args)
+          args = split_python_arguments(call.args)
           next if args.size < 2
           base = Helper.extract_python_string(args[0])
           controller = Helper.extract_python_string(args[1])
@@ -157,7 +157,7 @@ module Analyzer::Python
             endpoints.concat build_endpoints_for_route(prefix, "#{base}#{suffix}", methods, "#{controller}@#{action}", route_file, call.line)
           end
         when "api"
-          args = split_masonite_args(call.args)
+          args = split_python_arguments(call.args)
           next if args.size < 2
           base = Helper.extract_python_string(args[0])
           controller = Helper.extract_python_string(args[1])
@@ -166,13 +166,13 @@ module Analyzer::Python
             endpoints.concat build_endpoints_for_route(prefix, "#{base}#{suffix}", methods, "#{controller}@#{action}", route_file, call.line)
           end
         when "view"
-          args = split_masonite_args(call.args)
+          args = split_python_arguments(call.args)
           next if args.empty?
           url = route_string_arg(args, 0, "url")
           next unless url
           endpoints.concat build_endpoints_for_route(prefix, url, ["GET"], nil, route_file, call.line)
         when "redirect", "permanent_redirect"
-          args = split_masonite_args(call.args)
+          args = split_python_arguments(call.args)
           next if args.empty?
           url = route_string_arg(args, 0, "url")
           next unless url
@@ -203,8 +203,8 @@ module Analyzer::Python
                                           route_file : ::String,
                                           line : Int32) : Array(Endpoint)
       endpoints = [] of Endpoint
-      full_url = normalize_masonite_path(Helper.normalized_join(prefix, url))
-      path_params = masonite_path_params(url)
+      full_url = Noir::URLPath.normalize(Helper.normalized_join(prefix, url), Noir::URLPath::SIGIL_SEGMENT, collapse: true, trim: true)
+      path_params = Noir::URLPath.names(url, Noir::URLPath::SIGIL_SEGMENT).reject!(&.empty?).map { |name| Param.new(name, "", "path") }
       resolved = controller_raw ? parse_controller_ref(controller_raw) : nil
 
       methods.each do |http_method|
@@ -363,38 +363,6 @@ module Analyzer::Python
       params
     end
 
-    # `@name` (required) / `?name` (optional) segments, each with an
-    # optional `:compiler` suffix (`@id:integer`), are Masonite's path
-    # parameters.
-    private def masonite_path_params(url : ::String) : Array(Param)
-      params = [] of Param
-      url.split('/').each do |segment|
-        next unless segment.starts_with?('@') || segment.starts_with?('?')
-        name = segment[1..].split(':').first
-        next if name.empty?
-        params << Param.new(name, "", "path")
-      end
-      params
-    end
-
-    private def normalize_masonite_path(url : ::String) : ::String
-      segments = url.split('/').map do |segment|
-        if segment.starts_with?('@') || segment.starts_with?('?')
-          "{#{segment[1..].split(':').first}}"
-        else
-          segment
-        end
-      end
-      normalized = Helper.normalize_path(segments.join('/'))
-
-      # Masonite strips a trailing slash from every compiled route except
-      # the bare root (`HTTPRoute.__init__`) — a group whose inner route
-      # is `"/"` (e.g. `Route.group([Route.get("/", ...)],
-      # prefix="/admin/users")`) would otherwise serve `/admin/users`
-      # but Noir would record `/admin/users/`.
-      normalized.size > 1 && normalized.ends_with?("/") ? normalized[0..-2] : normalized
-    end
-
     # Static assets — Masonite maps local directories to URL prefixes via
     # `STATICFILES` in `config/filesystem.py` (default skeleton ships
     # `"storage/static": "static/"`, `"storage/public": "/"`, ...).
@@ -459,17 +427,33 @@ module Analyzer::Python
     # parse of the (possibly deeply nested) route-list literal.
     private def scan_route_calls(content : ::String) : Array(MasoniteCall)
       calls = [] of MasoniteCall
+      lines = content.lines
+      docstrings = Helper.docstring_line_flags(lines)
 
       content.scan(/\bRoute\.([A-Za-z_][A-Za-z0-9_]*)\s*\(/) do |m|
         verb = m[1]
         next unless ROUTE_CALL_VERBS.includes?(verb)
+
+        match_start = m.begin(0)
+        line = content[0, match_start].count('\n') + 1
+        line_idx = line - 1
+
+        if docstrings[line_idx]? || lines[line_idx]?.try(&.lstrip.starts_with?("\"\"\"")) || lines[line_idx]?.try(&.lstrip.starts_with?("'''"))
+          next
+        end
+
+        if line_text = lines[line_idx]?
+          col = match_start - (content[0, match_start].rindex('\n') || -1) - 1
+          if col > 0 && line_text[0, Math.min(col, line_text.size)].includes?('#')
+            next
+          end
+        end
 
         open_index = m.end(0) - 1
         close_index = matching_close(content, open_index, '(', ')')
         next unless close_index
 
         args_text = content[(open_index + 1)...close_index]
-        line = content[0, m.begin(0)].count('\n') + 1
         calls << MasoniteCall.new(verb, args_text, m.begin(0), close_index, line)
       end
 
@@ -548,67 +532,6 @@ module Analyzer::Python
       end
 
       nil
-    end
-
-    # Top-level comma split honoring nested `()`/`[]`/`{}` and quotes.
-    private def split_masonite_args(text : ::String) : Array(::String)
-      parts = [] of ::String
-      current = String::Builder.new
-      paren_depth = 0
-      bracket_depth = 0
-      brace_depth = 0
-      in_quote : Char? = nil
-      escaped = false
-
-      text.each_char do |ch|
-        if in_quote
-          current << ch
-          if escaped
-            escaped = false
-          elsif ch == '\\'
-            escaped = true
-          elsif ch == in_quote
-            in_quote = nil
-          end
-          next
-        end
-
-        case ch
-        when '\'', '"'
-          in_quote = ch
-          current << ch
-        when '('
-          paren_depth += 1
-          current << ch
-        when ')'
-          paren_depth -= 1 if paren_depth > 0
-          current << ch
-        when '['
-          bracket_depth += 1
-          current << ch
-        when ']'
-          bracket_depth -= 1 if bracket_depth > 0
-          current << ch
-        when '{'
-          brace_depth += 1
-          current << ch
-        when '}'
-          brace_depth -= 1 if brace_depth > 0
-          current << ch
-        when ','
-          if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0
-            parts << current.to_s
-            current = String::Builder.new
-          else
-            current << ch
-          end
-        else
-          current << ch
-        end
-      end
-
-      parts << current.to_s
-      parts
     end
   end
 end

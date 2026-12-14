@@ -1,3 +1,4 @@
+require "deque"
 require "../../../utils/utils.cr"
 require "../../../models/analyzer"
 require "../../../llm/adapter"
@@ -33,6 +34,14 @@ module Analyzer::AI
     # `analysis_endpoints` under `--ai-scope unmatched`.
     COVERED_FILES_OPTION = "ai_covered_files"
     URL_AUTHORITY_RE     = /\A[a-zA-Z][a-zA-Z0-9+.\-]*:\/\/[^\/]*/
+    # Retain up to 1 MiB of normalized tool results, evicting the oldest
+    # whole results first. This keeps evidence after chat messages are
+    # pruned without letting --ai-agent-max-steps grow it without limit.
+    AGENT_GROUNDING_MAX_BYTES = 1024 * 1024
+    # `semantic_search` echoes the model's own query terms back on this
+    # line. They are the model's words, not the repository's, so the line
+    # is left out of the grounding evidence.
+    AGENT_QUERY_TERMS_PREFIX = "QUERY_TERMS: "
     # `:id`, `{id}`, `<int:id>`, `[id]`, `*`: not literal text to look for.
     PLACEHOLDER_SEGMENT_RE = /[:{}<>\[\]*]/
     # Ceiling on simultaneous bundle requests, independent of a high
@@ -459,7 +468,9 @@ module Analyzer::AI
       endpoints = call_llm_with_cache(
         kind: "ANALYZE",
         system_prompt: LLM::SYSTEM_ANALYZE,
-        payload: compose_prompt_payload(LLM::PromptOverrides.analyze_prompt, LLM.untrusted(content)),
+        # The path, in the same `- File:` form bundles use: the prompt has the
+        # model judge test and example files by their location.
+        payload: compose_prompt_payload(LLM::PromptOverrides.analyze_prompt, "- File: #{relative_path.to_json}\n#{LLM.untrusted(content)}"),
         format: LLM::ANALYZE_FORMAT,
         adapter: adapter,
         list_key: "endpoints",
@@ -500,12 +511,12 @@ module Analyzer::AI
       end
     end
 
-    # `haystack` is the downcased text the model was shown; nil skips the
-    # grounding check (agent mode, whose reads are not tracked).
-    private def create_endpoint_from_json(ep : JSON::Any, default_path : String?, haystack : String? = nil) : Endpoint?
+    # Both flows ground replies against text shown to the model. Agent
+    # mode supplies the captured tool results, normalized like source.
+    private def create_endpoint_from_json(ep : JSON::Any, default_path : String?, haystack : String) : Endpoint?
       url = extract_endpoint_url(ep)
       return unless plausible_endpoint_url?(url)
-      if haystack && !Unified.grounded?(url, haystack)
+      unless Unified.grounded?(url, haystack)
         logger.debug_sub "AI::Dropping endpoint not found in the analyzed source: #{url}"
         return
       end
@@ -540,10 +551,14 @@ module Analyzer::AI
     # (`UsersController` grounds `/users`, `getUserProfile` grounds
     # `/user-profile`, `admin.php` grounds `/admin.php`). Prefix-composed
     # routes still pass on their own last segment; `/` and all-placeholder
-    # paths have nothing to check and pass. `haystack` must be downcased
+    # paths have nothing to check and pass. The host of an absolute URL is
+    # not checked: whoever writes the scanned file can also write a host
+    # into it, so such a check only costs recall (`http://localhost:3000/x`
+    # when the code says `listen(3000)`). Keeping the model's hosts off the
+    # network is `Deliver#probe_url`'s job. `haystack` must be downcased
     # with `-`/`_` removed.
-    # ponytail: convention-generated segments (Rails `resources` -> `/new`,
-    # `/edit`) are dropped when the static analyzer did not report them.
+    # Convention-generated paths such as Rails `/new` and `/edit` are omitted when absent from the
+    # static results.
     def self.grounded?(url : String, haystack : String) : Bool
       path = url.sub(URL_AUTHORITY_RE, "").split(/[?#]/, 2).first
       literal = path.split('/').reverse_each.find { |seg| !seg.empty? && !seg.matches?(PLACEHOLDER_SEGMENT_RE) }
@@ -582,6 +597,9 @@ module Analyzer::AI
 
     private def analyze_with_agentic_workflow(adapter : LLM::Adapter) : Bool
       messages = agent_bootstrap_messages
+      evidence = Deque(String).new
+      evidence_bytes = 0
+      refinalize_requested = false
       use_native_tools = adapter.supports_native_tool_calling?
       logger.debug_sub "AI agent mode: #{use_native_tools ? "native tool-calling" : "json action fallback"}"
 
@@ -606,7 +624,16 @@ module Analyzer::AI
 
         if action[:action] == "finalize"
           logger.verbose "AI agent action: finalize"
-          if apply_agent_finalize(action[:args])
+          valid, added, dropped = apply_agent_finalize(action[:args], evidence.join('\n'))
+          if valid
+            if added == 0 && dropped > 0 && !refinalize_requested
+              # Nothing the agent reported appears in what its tools returned,
+              # typically a model that finalized before reading anything.
+              # Ask once to read first instead of ending with no endpoints.
+              refinalize_requested = true
+              append_agent_message(messages, "user", "Tool error: none of the #{dropped} finalized endpoints appear in the tool results so far. Read the route files with read_file or grep, then finalize again.")
+              next
+            end
             logger.info "AI agent found #{@result.size} potential endpoints" if @is_verbose
             return true
           end
@@ -616,8 +643,22 @@ module Analyzer::AI
         end
 
         logger.verbose "AI agent tool call: #{action[:action]}(#{action[:args].to_json})"
-        tool_result = run_agent_tool(action[:action], action[:args])
-        append_agent_message(messages, "user", "Tool result (#{action[:action]}):\n#{LLM.untrusted(compact_tool_result(tool_result))}")
+        result = run_agent_tool(action[:action], action[:args])
+        tool_result = compact_tool_result(result)
+        append_agent_message(messages, "user", "Tool result (#{action[:action]}):\n#{LLM.untrusted(tool_result)}")
+        # Errors can echo model-supplied paths or arguments, so they never
+        # count. A result bigger than the whole context budget is pruned the
+        # moment it is appended (messages shrink back to the two fixed ones);
+        # the model never saw it, so it doesn't count either. Results the
+        # model did see stay in `evidence` after later pruning.
+        if messages.size > 2 && !result.starts_with?("ERROR:")
+          snippet = agent_evidence(tool_result).downcase.delete("-_")
+          evidence << snippet
+          evidence_bytes += snippet.bytesize + 1
+          while evidence_bytes > AGENT_GROUNDING_MAX_BYTES
+            evidence_bytes -= evidence.shift.bytesize + 1
+          end
+        end
       end
 
       false
@@ -751,29 +792,42 @@ module Analyzer::AI
       (message["role"]? || "").size + (message["content"]? || "").size + 8
     end
 
-    private def apply_agent_finalize(args : JSON::Any) : Bool
+    # Tool output as grounding evidence: everything the model was shown,
+    # minus lines that only repeat the model's own arguments.
+    private def agent_evidence(tool_result : String) : String
+      return tool_result unless tool_result.includes?(AGENT_QUERY_TERMS_PREFIX)
+      tool_result.lines.reject(&.starts_with?(AGENT_QUERY_TERMS_PREFIX)).join('\n')
+    end
+
+    # {valid, added, dropped}: `valid` is false when the arguments carry no
+    # endpoints array at all.
+    private def apply_agent_finalize(args : JSON::Any, haystack : String) : {Bool, Int32, Int32}
       endpoint_json = args["endpoints"]?
-      return false if endpoint_json.nil?
+      return {false, 0, 0} if endpoint_json.nil?
 
       added = 0
+      dropped = 0
       endpoint_json.as_a.each do |ep|
-        # No file the agent read is known here, so an unresolved `file`
-        # leaves the endpoint without a code path rather than a fake one.
-        if endpoint = create_endpoint_from_json(ep, nil)
+        # Tool output is shared evidence, without a default file for
+        # individual endpoints. A reported file still has to resolve.
+        if endpoint = create_endpoint_from_json(ep, nil, haystack)
           @result << endpoint
           added += 1
+        else
+          dropped += 1
         end
       end
+      logger.info "AI agent: dropped #{dropped} finalized endpoint(s) that do not appear in the tool results" if dropped > 0
 
       confidence = safe_json_int(args, "confidence", -1)
       summary = safe_json_string(args, "summary", "")
       logger.info "AI agent finalized #{added} endpoints (confidence=#{confidence})" if confidence >= 0
       logger.verbose "AI agent summary: #{summary}" unless summary.empty?
 
-      true
+      {true, added, dropped}
     rescue ex : Exception
       logger.debug "Error while finalizing agent output: #{ex.message}"
-      false
+      {false, 0, 0}
     end
 
     private def tool_list_directory(args : JSON::Any) : String
@@ -817,6 +871,10 @@ module Analyzer::AI
           next if excluded_path?(full_path)
 
           if File.directory?(full_path)
+            # `File.symlink?` is false for an NTFS junction, and
+            # `File.directory?` follows it. Without this check the listing
+            # sent to the model is the outside tree's names.
+            next unless path_within_base?(full_path)
             lines << "#{indent}[D] #{agent_relative_path(full_path)}/"
             walk_directory_tree(full_path, depth + 1, max_depth, lines) if depth < max_depth
           else
@@ -884,7 +942,7 @@ module Analyzer::AI
 
       pattern = keywords.map { |keyword| Regex.escape(keyword) }.join("|")
       result = collect_grep_results(pattern, ".", AGENT_DEFAULT_FILE_PATTERN)
-      "QUERY_TERMS: #{keywords.join(", ")}\n#{result}"
+      "#{AGENT_QUERY_TERMS_PREFIX}#{keywords.join(", ")}\n#{result}"
     end
 
     private def collect_grep_results(pattern : String, path : String, file_pattern : String) : String
@@ -895,15 +953,10 @@ module Analyzer::AI
       matches = [] of String
 
       roots.each do |root|
-        glob = if File.directory?(root)
-                 "#{escape_glob_path(root)}/**/#{file_pattern}"
-               else
-                 escape_glob_path(root)
-               end
+        break if matches.size >= AGENT_TOOL_MAX_MATCHES
 
-        Dir.glob(glob).each do |file_path|
+        each_grep_candidate(root, file_pattern) do |file_path|
           break if matches.size >= AGENT_TOOL_MAX_MATCHES
-          next if File.directory?(file_path) || File.symlink?(file_path)
           next if ignore_extensions.includes?(File.extname(file_path)) || sensitive?(file_path)
           next unless path_within_base?(file_path)
           next if excluded_path?(file_path)
@@ -931,6 +984,71 @@ module Analyzer::AI
       summarize_lines(matches, AGENT_TOOL_MAX_MATCHES)
     rescue ex : Regex::Error
       "ERROR: invalid regex pattern (#{ex.message})"
+    end
+
+    # `Dir.glob("root/**/…")` builds the whole match list before the caller
+    # can stop, and Crystal's globber follows an NTFS junction: `File.symlink?`
+    # is false for one, and `follow_symlinks: false` still reports it as a
+    # directory. A junction back to an ancestor, or two junctions per level,
+    # therefore never returns. The detector walk already counts each real
+    # directory; grep has to as well, and it has to refuse a directory whose
+    # real path leaves the scan base before listing it. A symlink entry is
+    # still skipped, which is what `follow_symlinks: false` did. A root that
+    # is itself a file keeps the old literal-path behaviour: `file_pattern`
+    # does not apply.
+    private def each_grep_candidate(root : String, file_pattern : String, &)
+      unless File.directory?(root)
+        yield root unless File.symlink?(root)
+        return
+      end
+
+      # Validate once. A bad pattern used to raise from `Dir.glob` before any
+      # file was read; `File.match?` raises the same `File::BadPatternError`.
+      pattern = "**/#{file_pattern}"
+      File.match?(pattern, "")
+
+      visited = Set(String).new
+      stack = [root]
+      while current = stack.pop?
+        key = directory_visit_key(current)
+        next if key.nil? || !visited.add?(key)
+        next unless current == root || path_within_base?(current)
+
+        begin
+          entries = Dir.children(current)
+        rescue File::Error
+          next
+        end
+
+        entries.sort!.each do |entry|
+          # `Dir.glob` without `MatchOptions::DotFiles` never yields or
+          # descends into a name that starts with `.`.
+          next if entry.starts_with?('.')
+          full_path = File.join(current, entry)
+          begin
+            next if File.symlink?(full_path)
+            if File.directory?(full_path)
+              stack << full_path
+            elsif File.match?(pattern, grep_relative_path(root, full_path))
+              yield full_path
+            end
+          rescue File::Error
+            next
+          end
+        end
+      end
+    end
+
+    private def directory_visit_key(path : String) : String?
+      Noir::PathScope.resolved_directory_key(File.realpath(path))
+    rescue File::Error
+      nil
+    end
+
+    private def grep_relative_path(root : String, path : String) : String
+      prefix = root.ends_with?('/') ? root : "#{root}/"
+      relative = path.starts_with?(prefix) ? path[prefix.size..] : path
+      relative.tr("\\", "/")
     end
 
     private def compose_prompt_payload(prompt_template : String, content : String) : String
@@ -1001,7 +1119,10 @@ module Analyzer::AI
 
       real = resolved_real_path(expanded)
       return false if real.nil?
-      contained_in?(real, @real_base_paths)
+      # Fold case and slashes the way the detector walk does. A base whose
+      # realpath failed is kept as its lexical spelling, which does not
+      # match `File.realpath` of a file underneath it.
+      @real_base_paths.any? { |base| Noir::PathScope.under_resolved_root?(real, base) }
     end
 
     private def contained_in?(path : String, bases : Array(String)) : Bool

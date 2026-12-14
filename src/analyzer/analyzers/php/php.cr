@@ -1,5 +1,7 @@
 require "../../engines/php_engine"
 require "../../../utils/call_fold"
+require "../../../utils/char_offsets"
+require "./php_switch_routes"
 
 module Analyzer::Php
   class Php < PhpEngine
@@ -10,6 +12,14 @@ module Analyzer::Php
     # is measurably slower than a single precompiled `Regex#matches?` call,
     # so one union regex beats seven `includes?` scans per line.
     ALLOW_PATTERNS_RE = Regex.union(["$_GET", "$_POST", "$_REQUEST", "$_SERVER", "$_COOKIE", "$_FILES", "filter_input"])
+
+    # The raw request body: `file_get_contents('php://input')`.
+    PHP_INPUT_READ = %q(file_get_contents\s*\(\s*['"]php://input['"]\s*\))
+    # `$raw = file_get_contents('php://input');`, possibly wrapped in a call
+    # such as `trim(` — captures the variable holding the body.
+    PHP_INPUT_VAR_RE = /\$(\w+)\s*=\s*(?:\w+\s*\(\s*)*#{PHP_INPUT_READ}/
+    # `$data = json_decode(file_get_contents('php://input'), true);`
+    PHP_INPUT_JSON_VAR_RE = /\$(\w+)\s*=\s*json_decode\s*\(\s*#{PHP_INPUT_READ}/
 
     # Directory names that conventionally hold the document root. A
     # directory only counts as one when it *also* contains an
@@ -68,7 +78,7 @@ module Analyzer::Php
     # `.htaccess` files are a few KB; past this size the file is read as not
     # denying anything, as if the check did not exist, which holds the worst
     # case to a few tens of milliseconds.
-    # ponytail: oversized = not denying; a line-oriented scan if a real one needs more
+    # Treat oversized files as having no denial evidence.
     HTACCESS_MAX_BYTES = 16_384
 
     # `<?php`, `?>` and whitespace: what is left of an `index.php` once
@@ -78,6 +88,11 @@ module Analyzer::Php
     # URL with a hidden directory (`.github/`, `.phan/`) in it; `.well-known`
     # is a real served path.
     HIDDEN_DIR_URL_RE = %r{(?:^|/)\.(?!well-known/)[^/]+/}
+
+    LARAVEL_ROUTE_IMPORT_RE = /\buse\s+\\?Illuminate\\Support\\Facades\\Route\s*;/i
+    LARAVEL_ROUTE_CALL_RE   = /\bRoute\s*::\s*(\w+)\s*\(/i
+    LARAVEL_ROUTE_CHAIN_RE  = /\G\s*->\s*(\w+)\s*\(/i
+    LARAVEL_ROUTE_METHOD_RE = /\A(?:get|post|put|patch|delete|options|head|query|any|match|addRoute|group|prefix|middleware|(?:api)?(?:resources?|singleton)|redirect|permanentRedirect|view|inertia|livewire)\z/i
 
     # Document roots discovered in this scan.
     #
@@ -208,7 +223,8 @@ module Analyzer::Php
     # Whichever layout applies, a directory whose `.htaccess` denies it (or
     # disables PHP in it) serves nothing. A deny *above* the document root
     # only protects what lies outside it, so only denies below it count.
-    # Returns {base, path} to hand to `get_relative_path`, or nil.
+    # Returns {base, path, explicit_web_root}, or nil for a file outside the
+    # served tree. The first two values go to `get_relative_path`.
     #
     # Both elements must be in the same shape. Document roots are stored
     # expanded (they are discovered via `File.expand_path`), while `path`
@@ -216,17 +232,17 @@ module Analyzer::Php
     # Mixing the two silently fails to strip the prefix and emits the whole
     # path as the URL, so the doc-root branch pairs the expanded root with
     # the expanded path, and the fallback keeps both as-given.
-    private def php_url_base_for(path : String) : Tuple(String, String)?
+    private def php_url_base_for(path : String) : Tuple(String, String, Bool)?
       expanded = Noir::PathScope.expand(path)
 
       inside = php_web_roots.find { |_, web_root| Noir::PathScope.under_normalized_root?(expanded, web_root) }
       above = inside ? inside[1].size : 0
       return if php_denied_roots.any? { |root| root.size > above && Noir::PathScope.under_normalized_root?(expanded, root) }
-      return {inside[0], expanded} if inside
+      return {inside[0], expanded, true} if inside
 
       return if php_managed_roots.any? { |root| Noir::PathScope.under_normalized_root?(expanded, root) }
 
-      {php_base_path_for(path), path}
+      {php_base_path_for(path), path, false}
     end
 
     def analyze_file(path : String) : Array(Endpoint)
@@ -234,7 +250,7 @@ module Analyzer::Php
 
       resolved = php_url_base_for(path)
       return [] of Endpoint unless resolved
-      url_base, url_path = resolved
+      url_base, url_path, explicit_web_root = resolved
 
       relative_path = get_relative_path(url_base, url_path)
       # Hidden directories hold tooling and caches, not pages.
@@ -244,6 +260,17 @@ module Analyzer::Php
       include_callee = callees_needed?
 
       content = read_file_content(path)
+      # A front controller that routes with `switch ($uri)` is its routes;
+      # `/index.php` itself is not an address of its own then.
+      if routes = switch_route_endpoints(content, path, include_callee)
+        return routes
+      end
+
+      # A partial Laravel checkout may have the route declarations without
+      # the Composer manifest or front controller. Files inside a known
+      # document root still have their own URLs.
+      return endpoints if !explicit_web_root && laravel_route_declarations?(path, content)
+
       params_query = [] of Param
       params_body = [] of Param
       methods = [] of String
@@ -251,22 +278,15 @@ module Analyzer::Php
       # Pure-PHP still emits a GET pseudo-endpoint per file even when no
       # superglobals are present. Only the per-line param walk is gated.
       if content.includes?("$_") || content.includes?("filter_input")
-        # Comments are already gone, so the fold needs no cutting; it joins
-        # a wrapped `filter_input(` / `INPUT_GET,` / `'q'` / `)` read.
-        Noir::CallFold.fold(php_code(content).lines) { |l| l }.each do |line|
-          if line.matches?(ALLOW_PATTERNS_RE)
-            superglobal_matches = line.scan(/\$_(GET|POST|REQUEST|SERVER|COOKIE|FILES)\s*\[\s*['"]([^'"]+)['"]\s*\]/)
-            superglobal_matches.each do |match|
-              apply_param_reference(match[1], match[2], params_query, params_body, methods)
-            end
+        scan_superglobal_reads(php_code(content), params_query, params_body, methods)
+      end
 
-            filter_input_matches = line.scan(/filter_input\s*\(\s*INPUT_(GET|POST|REQUEST|SERVER|COOKIE)\s*,\s*['"]([^'"]+)['"]/)
-            filter_input_matches.each do |match|
-              apply_param_reference(match[1], match[2], params_query, params_body, methods)
-            end
-          end
-        rescue
-          next
+      # A JSON API reads its body from `php://input` instead of `$_POST`.
+      if content.includes?("php://input")
+        json_keys = php_input_json_keys(php_code(content))
+        if json_keys
+          methods << "POST"
+          json_keys.each { |name| params_body << Param.new(name, "", "json") }
         end
       end
 
@@ -304,6 +324,48 @@ module Analyzer::Php
       endpoints
     end
 
+    private def laravel_route_declarations?(path : String, content : String) : Bool
+      return false unless File.basename(path).in?("web.php", "api.php") && File.basename(File.dirname(path)) == "routes"
+      return false unless content.matches?(LARAVEL_ROUTE_IMPORT_RE)
+
+      lexer = Noir::PhpLexer.new(content)
+      code = lexer.masked.join
+      return false unless code.matches?(LARAVEL_ROUTE_IMPORT_RE)
+
+      offsets = Noir::CharOffsets.new(code)
+      code.scan(LARAVEL_ROUTE_CALL_RE) do |call|
+        loop do
+          return true if call[1].matches?(LARAVEL_ROUTE_METHOD_RE)
+
+          # Follow registrar calls such as Route::name(...)->get(...).
+          closing = lexer.matching_delimiter(offsets.end(call) - 1)
+          break unless closing
+          chained = offsets.match(LARAVEL_ROUTE_CHAIN_RE, closing + 1)
+          break unless chained
+          call = chained
+        end
+      end
+      false
+    end
+
+    # Every superglobal read in `code`, which has its comments blanked
+    # already, so the fold needs no cutting; it joins a wrapped
+    # `filter_input(` / `INPUT_GET,` / `'q'` / `)` read.
+    private def scan_superglobal_reads(code : String,
+                                       params_query : Array(Param),
+                                       params_body : Array(Param),
+                                       methods : Array(String))
+      Noir::CallFold.fold(code.lines) { |l| l }.each do |line|
+        if line.matches?(ALLOW_PATTERNS_RE)
+          each_superglobal_read(line) do |source, name|
+            apply_param_reference(source, name, params_query, params_body, methods)
+          end
+        end
+      rescue
+        next
+      end
+    end
+
     private def apply_param_reference(method : String,
                                       param_name : String,
                                       params_query : Array(Param),
@@ -333,6 +395,36 @@ module Analyzer::Php
       end
     end
 
+    # Keys read from a JSON body decoded off `php://input`, in first-seen
+    # order, or nil when the file does not read the request body at all.
+    #
+    #   $data = json_decode(file_get_contents('php://input'), true);
+    #   $data['orderId']            # array style
+    #
+    #   $raw  = file_get_contents('php://input');
+    #   $json = json_decode($raw);
+    #   $json->orderId              # object style
+    #
+    # Only the first level is reported: `$data['customer']['email']` is the
+    # `customer` key. A method call (`$json->toArray()`) is not a key.
+    private def php_input_json_keys(code : String) : Array(String)?
+      json_vars = php_input_json_vars(code)
+      json_vars && php_json_keys(code, json_vars)
+    end
+
+    # Variables holding the decoded JSON body, or nil when `code` does not
+    # read the request body at all.
+    private def php_input_json_vars(code : String) : Array(String)?
+      raw_vars = code.scan(PHP_INPUT_VAR_RE).map(&.[1])
+      json_vars = code.scan(PHP_INPUT_JSON_VAR_RE).map(&.[1])
+      return if raw_vars.empty? && json_vars.empty? && !code.matches?(/#{PHP_INPUT_READ}/)
+
+      raw_vars.uniq.each do |raw|
+        code.scan(/\$(\w+)\s*=\s*json_decode\s*\(\s*\$#{Regex.escape(raw)}\b/) { |m| json_vars << m[1] }
+      end
+      json_vars.uniq
+    end
+
     # Order-preserving dedup of params by (name, param_type).
     # The pure-PHP analyzer accumulates every superglobal reference it sees.
     # For files with repeated references the lists can contain many
@@ -355,7 +447,7 @@ module Analyzer::Php
     end
 
     private def attach_file_callees(endpoints : Array(Endpoint), content : String, path : String)
-      callees = Noir::PhpCalleeExtractor.callees_for_body(executable_file_content(content), path, 1)
+      callees = Noir::PhpCalleeExtractor.callees_for_body(executable_file_content(content), path, 1, php_mode: false)
       endpoints.each do |endpoint|
         attach_php_callees(endpoint, callees)
       end

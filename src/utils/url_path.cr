@@ -1,5 +1,23 @@
 module Noir
   module URLPath
+    # Query keys follow the question mark, whereas route syntax also uses
+    # question marks in optional parameters and regex groups.
+    TAG_QUERY_START = /\?(?=[a-z0-9_.%~-]+(?:\[\])?(?:=|&|\z))/i
+
+    def self.route_pattern(url : String) : String
+      path = url.partition('#')[0]
+      if query = path.index(TAG_QUERY_START)
+        path = path[0...query]
+      end
+      path
+    end
+
+    def self.tag_path(url : String) : String
+      route_pattern(url).downcase
+        .sub(/\A(?:https?|wss?):\/\/[^\/]*/, "")
+        .sub(/\A[a-z][a-z0-9+.-]*:\/\//, "")
+    end
+
     # Join two URL path segments without introducing double slashes.
     #
     # This method is designed for joining route prefixes and paths in web frameworks.
@@ -152,18 +170,44 @@ module Noir
       path.starts_with?("/") ? path : "/#{path}"
     end
 
-    # Routers whose `{name:regex}` constraint picks the route: chi and
-    # gorilla/mux route `/{type:issues}` and `/{type:pulls}` to different
-    # handlers, so the optimizer keeps the constraint in the URL for them
+    # A whole-segment path placeholder in any framework's spelling: `{id}`,
+    # `:id` (Express/Rails/Postman) or `<id>` / `<int:id>` (Flask/Django).
+    # Constraints were stripped by `normalize_url_shape`, except a regex
+    # router's (`{id:[0-9]+}`, `{sha:[a-f0-9]{7,64}}`), which still unifies
+    # with a spec's `{id}`. An optional slot (`{id?}`: Laravel, ASP.NET) is the
+    # slot a spec lists as `{id}`.
+    WHOLE_SEGMENT_PLACEHOLDER_RE = %r{(?<=/)(?:\{([A-Za-z_]\w*)\??(?::(?:[^{}/]|\{[^{}/]*\})+)?\}|:([A-Za-z_]\w*)|<(?:([A-Za-z_]\w*):)?([A-Za-z_]\w*)>)(?=[/?#]|\z)}
+
+    def self.unify_path_placeholders(url : String) : String
+      return url unless url.includes?("/{") || url.includes?("/:") || url.includes?("/<")
+
+      url.gsub(WHOLE_SEGMENT_PLACEHOLDER_RE, "{}")
+    end
+
+    # Parameter names in route order, using the same slots as the dedup key.
+    def self.placeholder_names(url : String, path_names : Array(String)) : Array(String)
+      url.scan(WHOLE_SEGMENT_PLACEHOLDER_RE).map do |match|
+        # Frameworks use both <converter:name> and <name:converter>.
+        # The independent report already identifies which name is a param.
+        match[1]? || match[2]? || (path_names.includes?(match[4]) ? match[4] : match[3]? || match[4])
+      end
+    end
+
+    # Routers whose `{name:regex}` constraint picks the route: chi,
+    # gorilla/mux and Slim (FastRoute) route `/{type:issues}` /
+    # `/{id:[0-9]+}` and `/{type:pulls}` / `/{name}` to different
+    # handlers, and Laravel's `->where()` (written into the URL by its
+    # analyzer) does the same; so the optimizer keeps the constraint for them
     # instead of collapsing both to `/{type}`. Elsewhere `{name:x}` is
-    # usually a type converter (Iris `uint64`, Starlette `path`, ASP.NET
-    # `int`) and is stripped as before.
-    REGEX_PLACEHOLDER_TECHS = Set{"go_chi", "go_mux"}
+    # usually a type converter (Iris `uint64`, ASP.NET `int`) and is
+    # stripped as before; Starlette's `path` becomes the rest-of-path `{*p}`.
+    REGEX_PLACEHOLDER_TECHS = Set{"go_chi", "go_mux", "php_laravel", "php_slim"}
 
     # Such a `{name:regex}` placeholder, the regex allowed one level of its
-    # own braces (`{sha:[a-f0-9]{7,64}}`); `$1` is the name. Path templates
-    # (OAS, Postman) carry only `{name}`.
-    REGEX_PLACEHOLDER_RE = /\{([A-Za-z_][\w-]*):(?:[^{}]|\{[^{}]*\})+\}/
+    # own braces (`{sha:[a-f0-9]{7,64}}`); `$1` is the name. An optional
+    # Laravel parameter keeps its marker (`{page?:.*}`), which is not part of
+    # the name. Path templates (OAS, Postman) carry only `{name}`.
+    REGEX_PLACEHOLDER_RE = /\{([A-Za-z_][\w-]*)\??:(?:[^{}]|\{[^{}]*\})+\}/
 
     # Frameworks whose route syntax spells params `<name>` / `<type:name>` /
     # `<name:type>`. Anywhere else `<...>` is literal path text: Express
@@ -190,8 +234,50 @@ module Noir
     # trailing `$` or `\Z`, and unescape `\.`. Analyzers call this only on
     # routes they know are regexes (Django `re_path`, nginx `location ~`,
     # Traefik `PathRegexp`, ...). A string route keeps a literal `^` or `$`.
+    # A group around the whole anchored pattern (nginx `~ (^/a/(.+)$)`) is
+    # read without it; one around an alternation is not.
     def self.strip_regex_anchors(pattern : String) : String
+      pattern = pattern[1..-2] if pattern.starts_with?("(^") && whole_group?(pattern)
       pattern.lchop('^').sub(/(?:\$|\\Z)\z/, "").gsub("\\.", ".")
+    end
+
+    # True when a `|` outside any group splits the whole pattern.
+    def self.top_level_alternation?(pattern : String) : Bool
+      depth = 0
+      escaped = false
+      pattern.each_char do |ch|
+        if escaped
+          escaped = false
+          next
+        end
+        case ch
+        when '\\' then escaped = true
+        when '('  then depth += 1
+        when ')'  then depth -= 1
+        when '|'  then return true if depth == 0
+        end
+      end
+      false
+    end
+
+    private def self.whole_group?(pattern : String) : Bool
+      depth = 0
+      escaped = false
+      pattern.each_char_with_index do |ch, i|
+        if escaped
+          escaped = false
+          next
+        end
+        case ch
+        when '\\' then escaped = true
+        when '('  then depth += 1
+        when '|'  then return false if depth == 1
+        when ')'
+          depth -= 1
+          return i == pattern.size - 1 if depth == 0
+        end
+      end
+      false
     end
 
     # True when a regex route is not a path anyone can request: pattern
@@ -206,3 +292,5 @@ module Noir
     end
   end
 end
+
+require "./url_path/route_patterns"

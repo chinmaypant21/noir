@@ -31,6 +31,11 @@ describe Noir::TreeSitterMicronautExtractor do
       JAVA
 
     routes = Noir::TreeSitterMicronautExtractor.extract_routes(source)
+    routes_from_root = [] of Noir::TreeSitterMicronautExtractor::Route
+    Noir::TreeSitter.parse_java(source) do |root|
+      routes_from_root = Noir::TreeSitterMicronautExtractor.extract_routes_from(root, source)
+    end
+    routes_from_root.should eq(routes)
     routes.map { |r| {r.verb, r.path, r.method_name} }.should eq([
       {"GET", "/api/books/stats", "stats"},
       {"GET", "/api/books/export", "export"},
@@ -364,6 +369,29 @@ describe Noir::TreeSitterMicronautExtractor do
     implementations = Noir::TreeSitterMicronautExtractor.extract_controller_interface_implementations(source)
     implementations.map { |impl| {impl.class_name, impl.interface_names, impl.paths} }.should eq([
       {"CatalogController", ["CatalogApi"], ["/api"]},
+    ])
+  end
+
+  it "binds an un-annotated scalar to the query or, on a body verb, to the body" do
+    source = <<-JAVA
+      package com.example.api;
+
+      import io.micronaut.http.annotation.*;
+
+      @Controller("/books")
+      public class BookController {
+          @Get("/{id}/pages{/section}")
+          public String pages(Long id, String section, Integer from) { return ""; }
+
+          @Post("/login")
+          public String login(String username, HttpRequest<?> request) { return ""; }
+      }
+      JAVA
+
+    routes = Noir::TreeSitterMicronautExtractor.extract_routes(source)
+    routes.map { |r| {r.verb, r.params.map { |p| {p.name, p.param_type} }} }.should eq([
+      {"GET", [{"from", "query"}]},
+      {"POST", [{"username", "json"}]},
     ])
   end
 end

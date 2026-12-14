@@ -29,6 +29,13 @@ module Analyzer::Mobile
 
     LAUNCHER_ACTION = "android.intent.action.MAIN"
 
+    # Namespace that relative class names (`.Foo`) of the manifest being
+    # parsed expand against; set only for a library module (see
+    # `parse_manifest`), so every other manifest keeps its names verbatim.
+    @class_namespace : String? = nil
+    # Settings directory => {applicationId, build script} of its modules.
+    @application_modules = {} of String => Array({String, String})
+
     def analyze
       locator = CodeLocator.instance
       manifests = locator.all(Noir::LocatorKeys::ANDROID_MANIFEST)
@@ -62,12 +69,24 @@ module Analyzer::Mobile
       package = substitute(attr(manifest, "package") || "", placeholders)
       package = gradle.package_fallback if package.empty?
 
+      # A library module has no applicationId: the manifest merger folds its
+      # components into the application that consumes it. They live in that
+      # package, `${applicationId}` is its id, and relative class names
+      # expand against the library's own namespace.
+      @class_namespace = nil
+      if app_id = gradle.consumer_id
+        @class_namespace = package unless package.empty?
+        package = app_id
+        placeholders["applicationId"] ||= app_id
+      end
+
       seen_urls = Set(String).new
+      overlaid = main_filtered_components(path)
 
       if application = find_child(manifest, "application")
         {"activity", "activity-alias", "service", "receiver"}.each do |component_tag|
           each_child(application, component_tag) do |component|
-            process_component(component, component_tag, package, strings, placeholders, path, seen_urls)
+            process_component(component, component_tag, package, strings, placeholders, path, seen_urls, overlaid)
           end
         end
 
@@ -84,20 +103,29 @@ module Analyzer::Mobile
     private def process_component(component : XML::Node, component_tag : String,
                                   package : String, strings : Hash(String, String),
                                   placeholders : Hash(String, String),
-                                  path : String, seen_urls : Set(String))
+                                  path : String, seen_urls : Set(String),
+                                  overlaid : Set(String))
       # A component explicitly disabled in the manifest can't be launched
       # (until something re-enables it at runtime), so it isn't a live entry
       # point — skip it regardless of how it would otherwise be reached.
       return if attr(component, "enabled") == "false"
 
       exported = bool_attr(component, "exported")
-      component_name = substitute(attr(component, "name") || "", placeholders)
-      handler_name = component_tag == "activity-alias" ? substitute(attr(component, "targetActivity") || component_name, placeholders) : component_name
+      component_name = qualify(substitute(attr(component, "name") || "", placeholders))
+      handler_name = component_tag == "activity-alias" ? qualify(substitute(attr(component, "targetActivity") || component_name, placeholders)) : component_name
+
+      # A guarding permission is recorded, not suppressed: whether another
+      # app can hold it is the reviewer's call.
+      permission = resolve(attr(component, "permission"), strings, placeholders)
 
       filters = [] of XML::Node
       each_child(component, "intent-filter") { |f| filters << f }
 
       if filters.empty?
+        # A source-set stub merging attributes into a src/main component
+        # whose filters live there; src/main reports it. `tools:node="replace"`
+        # drops those filters, so that one is filter-less in its variant.
+        return if overlaid.includes?(attr(component, "name") || "") && attr(component, "node") != "replace"
         # No intent-filter: a filter-less component defaults to NOT exported,
         # so it is reachable from another app only when `exported="true"` is
         # set explicitly — and then an explicit intent naming `package/component`
@@ -106,7 +134,7 @@ module Analyzer::Mobile
         # always declares a MAIN filter, so it never lands here.
         if exported
           emit_explicit_component_endpoint(component_name, handler_name, component_tag,
-            package, resolve(attr(component, "permission"), strings, placeholders), path, seen_urls)
+            package, permission, path, seen_urls)
         end
         return
       end
@@ -136,7 +164,7 @@ module Analyzer::Mobile
           # absent means "old manifest, exported".
           next if attr(component, "exported") == "false"
           emit_filter_endpoints(data_nodes, actions, categories, package, strings,
-            placeholders, path, auto_verify, handler_name, seen_urls)
+            placeholders, path, auto_verify, handler_name, permission, seen_urls)
         elsif attr(component, "exported") != "false"
           # Exported component with an action but no <data>: an IPC surface
           # reachable by explicit/implicit intent. The launcher (MAIN) is
@@ -145,11 +173,42 @@ module Analyzer::Mobile
           # manifest, where a filter-bearing component is exported.
           ipc_actions = actions.reject { |a| a == LAUNCHER_ACTION }
           unless ipc_actions.empty?
-            emit_intent_endpoint(component_name, ipc_actions, categories,
-              package, path, seen_urls)
+            emit_intent_endpoint(component_name, component_tag, ipc_actions, categories,
+              package, permission, path, seen_urls)
           end
         end
       end
+    end
+
+    # Names of the components that the module's src/main manifest declares
+    # with an intent-filter, when `path` is another source set's manifest
+    # (`src/<variant>/AndroidManifest.xml`). The manifest merger folds such
+    # a variant into src/main, so a re-declared component there is an
+    # attribute overlay, not a filter-less component.
+    private def main_filtered_components(path : String) : Set(String)
+      names = Set(String).new
+      source_set = File.dirname(path)
+      src = File.dirname(source_set)
+      return names unless File.basename(src) == "src" && File.basename(source_set) != "main"
+
+      main_path = File.join(src, "main", "AndroidManifest.xml")
+      return names unless CodeLocator.instance.source_file?(main_path)
+
+      main = find_child(Noir::XmlComments.parse(read_file_content(main_path)), "manifest")
+      application = main.try { |node| find_child(node, "application") }
+      return names unless application
+
+      {"activity", "activity-alias", "service", "receiver"}.each do |component_tag|
+        each_child(application, component_tag) do |component|
+          next unless has_child?(component, "intent-filter")
+          name = attr(component, "name")
+          names << name if name
+        end
+      end
+      names
+    rescue
+      # An unreadable src/main must not cost this source set its endpoints.
+      Set(String).new
     end
 
     # Generic/standard schemes carry no app-specific meaning on their own.
@@ -205,7 +264,8 @@ module Analyzer::Mobile
                                       actions : Array(String), categories : Array(String),
                                       package : String, strings : Hash(String, String),
                                       placeholders : Hash(String, String), path : String,
-                                      auto_verify : Bool, via : String, seen_urls : Set(String))
+                                      auto_verify : Bool, via : String, permission : String?,
+                                      seen_urls : Set(String))
       # Insertion-ordered sets: `Array#includes?` dedup was O(n^2) on a
       # filter with thousands of `<data>` elements.
       schemes = Set(String).new
@@ -241,7 +301,9 @@ module Analyzer::Mobile
         protocol = (web && auto_verify) ? "universal-link" : "mobile-scheme"
         endpoint = Endpoint.new(url, "GET", Details.new(PathInfo.new(path)))
         endpoint.protocol = protocol
-        endpoint.metadata = build_metadata(via, actions, categories, host, package)
+        metadata = build_metadata(via, actions, categories, host, package)
+        add_permission(metadata, "permission", permission)
+        endpoint.metadata = metadata
         mark_unresolved(endpoint, url)
         @result << endpoint
       end
@@ -294,16 +356,21 @@ module Analyzer::Mobile
     # Emits an android-intent endpoint for an exported, data-less component,
     # using the synthetic intent:// scheme so the optimizer leaves the URL
     # untouched.
-    private def emit_intent_endpoint(component_name : String, actions : Array(String),
-                                     categories : Array(String), package : String,
-                                     path : String, seen_urls : Set(String))
+    private def emit_intent_endpoint(component_name : String, component_tag : String,
+                                     actions : Array(String), categories : Array(String),
+                                     package : String, permission : String?, path : String,
+                                     seen_urls : Set(String))
       component = component_name.empty? ? package : "#{package}/#{component_name}"
       url = "intent://#{component}"
       return unless seen_urls.add?(url)
 
       endpoint = Endpoint.new(url, "GET", Details.new(PathInfo.new(path)))
       endpoint.protocol = "android-intent"
-      endpoint.metadata = build_metadata("", actions, categories, "", package)
+      metadata = build_metadata("", actions, categories, "", package)
+      # The kind picks the launch verb (`am startservice` / `am broadcast`).
+      metadata["component_type"] = component_tag
+      add_permission(metadata, "permission", permission)
+      endpoint.metadata = metadata
 
       @result << endpoint
     end
@@ -360,7 +427,7 @@ module Analyzer::Mobile
       raw_authorities = attr(provider, "authorities")
       return if raw_authorities.nil? || raw_authorities.empty?
 
-      component_name = substitute(attr(provider, "name") || "", placeholders)
+      component_name = qualify(substitute(attr(provider, "name") || "", placeholders))
 
       metadata = {} of String => String
       # The provider class handles the surface, so surface it as `via` for the
@@ -439,22 +506,14 @@ module Analyzer::Mobile
                                         placeholders : Hash(String, String),
                                         seen_urls : Set(String))
       nav_dir = File.join(File.dirname(manifest_path), "res", "navigation")
-      return unless Dir.exists?(nav_dir)
-
-      glob_under(nav_dir, "*.xml").sort.each do |nav_path|
-        # The walk is its own, so `--exclude-path` has to be applied here:
-        # the detector's filter only covers files that reach an analyzer
-        # through `CodeLocator`.
-        next if excluded_path?(nav_path)
-        begin
-          doc = Noir::XmlComments.parse(read_file_content(nav_path))
-          root = find_child(doc, "navigation")
-          next unless root
-          walk_navigation(root, "", package, strings, placeholders, nav_path, seen_urls)
-        rescue e
-          @logger.debug "Failed to parse navigation graph #{nav_path}: #{e.message}"
-          @logger.debug_sub e
-        end
+      resource_xml_files(nav_dir).each do |nav_path|
+        doc = Noir::XmlComments.parse(read_file_content(nav_path))
+        root = find_child(doc, "navigation")
+        next unless root
+        walk_navigation(root, "", package, strings, placeholders, nav_path, seen_urls)
+      rescue e
+        @logger.debug "Failed to parse navigation graph #{nav_path}: #{e.message}"
+        @logger.debug_sub e
       end
     end
 
@@ -518,13 +577,18 @@ module Analyzer::Mobile
       endpoint = Endpoint.new(url, "GET", Details.new(PathInfo.new(nav_path)))
       endpoint.protocol = protocol
       action = attr(node, "action") || NAV_VIEW_ACTION
-      endpoint.metadata = build_metadata(via, [action], [] of String, host, package)
-
+      metadata = build_metadata(via, [action], [] of String, host, package)
+      # Navigation puts the URI template values in the destination's arguments.
+      # The query key and its argument can differ (e.g. ?from={referrer}).
+      arguments = raw_path.scan(NAV_ARGUMENT_RE).map(&.[1])
       query.split('&').each do |pair|
-        name = pair.partition('=')[0]
+        name, _, value = pair.partition('=')
+        value.scan(NAV_ARGUMENT_RE) { |match| arguments << match[1] }
         endpoint.push_param(Param.new(name, "", "query")) unless name.empty?
       end
 
+      metadata["navigation_arguments"] = arguments.uniq!.join(",") unless arguments.empty?
+      endpoint.metadata = metadata
       mark_unresolved(endpoint, url)
       @result << endpoint
     end
@@ -539,6 +603,8 @@ module Analyzer::Mobile
       getter application_id : String?
       getter namespace : String?
       getter placeholders : Hash(String, String)
+      # applicationId of the application consuming this library module.
+      property consumer_id : String? = nil
 
       def initialize(@application_id, @namespace, @placeholders)
       end
@@ -586,11 +652,77 @@ module Analyzer::Mobile
       return GradleConfig.empty unless gradle_path
 
       begin
-        parse_gradle(read_file_content(gradle_path), gradle_path)
+        content = read_file_content(gradle_path)
+        config = parse_gradle(content, gradle_path)
+        config.consumer_id = consuming_application_id(gradle_path, content) unless config.application_id
+        config
       rescue e
         @logger.debug "Failed to parse gradle file #{gradle_path}: #{e.message}"
         GradleConfig.empty
       end
+    end
+
+    # `com.android.application`, or a plugin alias / convention plugin named
+    # after it (`libs.plugins.android.application`).
+    APPLICATION_PLUGIN_RE = /android[._-]application\b/
+    # An applicationId assignment statement, whatever its value: only an
+    # application module sets one, even to a value the scan can't read.
+    APPLICATION_ID_SET_RE = /(?:^|[{;])[ \t]*applicationId\b(?:\s*[=(]|[ \t]+["'\w$])/m
+    SETTINGS_INCLUDE_RE   = /["']:([\w.\-]+(?::[\w.\-]+)*)["']/
+    SETTINGS_SEARCH_DEPTH = 6
+
+    # The applicationId of the application a library module's manifest
+    # merges into: the only one the settings script includes, or else the
+    # only one whose build script names this module (`project(":lib")`).
+    # Nil for an application module or when the consumer is ambiguous.
+    private def consuming_application_id(gradle_path : String, content : String) : String?
+      return if content.matches?(APPLICATION_PLUGIN_RE) || content.matches?(APPLICATION_ID_SET_RE)
+
+      module_dir = File.dirname(gradle_path)
+      settings_dir = module_dir
+      SETTINGS_SEARCH_DEPTH.times do
+        break if {"settings.gradle.kts", "settings.gradle"}.any? { |name| CodeLocator.instance.source_file?(File.join(settings_dir, name)) }
+        parent = File.dirname(settings_dir)
+        return if parent == settings_dir
+        settings_dir = parent
+      end
+
+      apps = application_modules(settings_dir)
+      ids = apps.map(&.[0]).uniq!
+      return ids.first if ids.size == 1
+
+      module_ref = ":#{Noir::PathScope.relative_under(module_dir, settings_dir).gsub('/', ':')}"
+      users = apps.select { |app| app[1].includes?(%("#{module_ref}")) || app[1].includes?("'#{module_ref}'") }
+      ids = users.map(&.[0]).uniq!
+      ids.size == 1 ? ids.first : nil
+    end
+
+    private def application_modules(settings_dir : String) : Array({String, String})
+      @application_modules[settings_dir] ||= begin
+        apps = [] of {String, String}
+        settings = {"settings.gradle.kts", "settings.gradle"}.map { |name| File.join(settings_dir, name) }.find { |path| CodeLocator.instance.source_file?(path) }
+        if settings
+          read_file_content(settings).scan(SETTINGS_INCLUDE_RE) do |m|
+            module_dir = File.join([settings_dir] + m[1].split(':'))
+            script = {"build.gradle.kts", "build.gradle"}.map { |name| File.join(module_dir, name) }.find { |path| CodeLocator.instance.source_file?(path) }
+            next unless script
+            script_content = read_file_content(script)
+            if app_id = parse_gradle(script_content, script).application_id
+              apps << {app_id, script_content}
+            end
+          end
+        end
+        apps
+      end
+    end
+
+    # Expands a relative class name against `@class_namespace`, as the
+    # manifest merger does for a library module.
+    private def qualify(name : String) : String
+      namespace = @class_namespace
+      return name if namespace.nil? || name.empty?
+      return "#{namespace}#{name}" if name.starts_with?('.')
+      name.includes?('.') ? name : "#{namespace}.#{name}"
     end
 
     # The module build script lives above the manifest (`app/build.gradle`
@@ -601,7 +733,7 @@ module Analyzer::Mobile
       4.times do
         {"build.gradle", "build.gradle.kts"}.each do |name|
           candidate = File.join(dir, name)
-          return candidate if File.exists?(candidate)
+          return candidate if CodeLocator.instance.source_file?(candidate)
         end
         parent = File.dirname(dir)
         break if parent == dir
@@ -686,17 +818,21 @@ module Analyzer::Mobile
       dir = File.dirname(Noir::PathScope.expand(gradle_path))
       BUILDSRC_SEARCH_DEPTH.times do
         buildsrc = File.join(dir, "buildSrc")
-        if Dir.exists?(buildsrc)
-          {"*.kt", "*.kts", "*.gradle"}.each do |pattern|
-            glob_under(buildsrc, "**/#{pattern}").sort.each do |src|
-              next if excluded_path?(src)
-              begin
-                if m = read_file_content(src).match(def_re)
-                  return m[1]
-                end
-              rescue
-                next
+        locator = CodeLocator.instance
+        exists = locator.scan_files_active? ? locator.source_directory?(buildsrc) : Dir.exists?(buildsrc)
+        if exists
+          {".kt", ".kts", ".gradle"}.each do |extension|
+            files = if locator.scan_files_active?
+                      locator.source_files_under(buildsrc, extension)
+                    else
+                      glob_under(buildsrc, "**/*#{extension}").reject { |path| excluded_path?(path) }
+                    end
+            files.sort!.each do |src|
+              if m = read_file_content(src).match(def_re)
+                return m[1]
               end
+            rescue
+              next
             end
           end
           return # buildSrc found but constant absent — stop walking up
@@ -722,11 +858,11 @@ module Analyzer::Mobile
                                package : String) : Hash(String, String)
       metadata = {} of String => String
       metadata["via"] = via unless via.empty?
-      if actions.size > 0
+      unless actions.empty?
         metadata["action"] = actions.first
         metadata["actions"] = actions.join(", ")
       end
-      if categories.size > 0
+      unless categories.empty?
         metadata["category"] = categories.first
         metadata["categories"] = categories.join(", ")
       end
@@ -756,8 +892,10 @@ module Analyzer::Mobile
 
     # The `$` lookbehind keeps an unresolved gradle `${placeholder}` intact
     # (for the unresolved tag) while `{id}` still becomes `:id`.
+    NAV_ARGUMENT_RE = /(?<!\$)\{([^}]+)\}/
+
     private def templatize(path : String) : String
-      path.gsub(/(?<!\$)\{([^}]+)\}/, ":\\1")
+      path.gsub(NAV_ARGUMENT_RE, ":\\1")
     end
 
     # Per-endpoint gate, evaluated for every emitted deep-link/provider URL.
@@ -792,23 +930,27 @@ module Analyzer::Mobile
     private def load_strings(manifest_path : String) : Hash(String, String)
       strings = {} of String => String
       values_dir = File.join(File.dirname(manifest_path), "res", "values")
-      return strings unless Dir.exists?(values_dir)
-
-      glob_under(values_dir, "*.xml").sort.each do |path|
-        next if excluded_path?(path)
-        begin
-          doc = Noir::XmlComments.parse(read_file_content(path))
-          next unless resources = find_child(doc, "resources")
-          each_child(resources, "string") do |node|
-            name = attr(node, "name")
-            strings[name] = node.content if name && !strings.has_key?(name)
-          end
-        rescue e
-          @logger.debug "Failed to parse values file #{path}: #{e.message}"
+      resource_xml_files(values_dir).each do |path|
+        doc = Noir::XmlComments.parse(read_file_content(path))
+        next unless resources = find_child(doc, "resources")
+        each_child(resources, "string") do |node|
+          name = attr(node, "name")
+          strings[name] = node.content if name && !strings.has_key?(name)
         end
+      rescue e
+        @logger.debug "Failed to parse values file #{path}: #{e.message}"
       end
 
       strings
+    end
+
+    private def resource_xml_files(dir : String) : Array(String)
+      locator = CodeLocator.instance
+      if locator.scan_files_active?
+        locator.source_files_in(dir).select(&.ends_with?(".xml")).sort!
+      else
+        glob_under(dir, "*.xml").reject { |path| excluded_path?(path) }.sort!
+      end
     end
 
     private def collect_names(parent : XML::Node, tag : String,

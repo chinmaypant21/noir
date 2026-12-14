@@ -23,7 +23,6 @@ module Analyzer::Typescript
       "UploadedFile"  => {"body", nil},
       "UploadedFiles" => {"body", nil},
     } of String => Tuple(String, String?)
-    PARAM_RE = param_decorator_re(PARAMS.keys)
 
     BOOTSTRAP_RE    = /\b(?:create|use)(?:Express|Koa)Server\s*\(/
     ROUTE_PREFIX_RE = /\broutePrefix\s*:\s*(['"`])([^'"`]+)\1/
@@ -34,6 +33,10 @@ module Analyzer::Typescript
 
     protected def app_root_markers : Array(String)
       ["\"routing-controllers\""]
+    end
+
+    protected def global_prefix_source?(content : String, _path : String) : Bool
+      content.matches?(BOOTSTRAP_RE)
     end
 
     private def extract_global_prefix_config(content : String, _path : String) : GlobalPrefixConfig?

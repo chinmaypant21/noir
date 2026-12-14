@@ -38,8 +38,8 @@ module Noir::TextFile
   # `package.json`) with `File.exists?`, which is true for a FIFO, and opening
   # a FIFO blocks until a writer appears — the scan hung with no output. A
   # missing path still raises, as before.
-  def self.read(path : String) : String
-    return "" unless File.info(path).file?
+  def self.read(path : String, info : File::Info? = nil) : String
+    return "" unless (info || File.info(path)).file?
     content = File.read(path)
     return transcode_utf16(content) if utf16_bom?(content)
     content = strip_utf8_bom(content)
@@ -70,11 +70,7 @@ module Noir::TextFile
   # A lone surrogate and an odd trailing byte are dropped, and so are any
   # further U+FEFF directly after the BOM (a doubled BOM from concatenating
   # tools); an interior U+FEFF is kept, as on the UTF-8 path.
-  #
-  # This used to go through iconv with `invalid: :skip`, which on a lone
-  # surrogate skips one *byte*: every later code unit was then read across
-  # the wrong byte pair, and the rest of the file came out as valid-looking
-  # CJK garbage — one stray surrogate in a comment lost every route below it.
+  # Skip lone surrogates a full code unit at a time to preserve byte alignment.
   def self.transcode_utf16(content : String) : String
     bytes = content.to_slice
     little = bytes[0, 2] == UTF16_LE_BOM
@@ -134,4 +130,16 @@ module Noir::TextFile
   # the re-check is pure overhead. Only pass this for strings that came
   # through `read`, or for slices of one taken at character boundaries.
   MATCH_OPTIONS = Regex::MatchOptions::NO_UTF_CHECK
+
+  # Up to `limit` bytes of `text` from byte `start`, for a bounded look-ahead
+  # past a delimiter. A cut inside a multi-byte character leaves invalid
+  # UTF-8, which PCRE2 refuses to match, so the cut moves back to the
+  # character boundary. `start` must be one itself.
+  def self.byte_window(text : String, start : Int32, limit : Int32) : String
+    finish = Math.min(text.bytesize, start + limit)
+    while finish > start && finish < text.bytesize && (text.byte_at(finish) & 0xC0) == 0x80
+      finish -= 1
+    end
+    finish > start ? text.byte_slice(start, finish - start) : ""
+  end
 end

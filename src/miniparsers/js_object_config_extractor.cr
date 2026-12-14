@@ -21,48 +21,36 @@ module Noir
   # module.exports = { slug: 'posts', fields: [] }
   # ```
   #
-  # TypeScript is parsed with the vendored JavaScript grammar (no
-  # TypeScript grammar is vendored — see `tree_sitter.cr`) after two
-  # narrow annotation strips, below.
+  # TypeScript is parsed with its own grammar (`parse_js_family`), so
+  # `as` / `satisfies` wrappers are peeled off values, not stripped from
+  # the source.
   module JSObjectConfigExtractor
     extend self
-
-    # `export const Posts: CollectionConfig = {` would otherwise parse
-    # with the *type* as the variable name. Line-preserving so the
-    # reported line still matches the original source.
-    DECLARATION_ANNOTATION = /(\b(?:export\s+)?(?:const|let|var)\s+[A-Za-z_$][\w$]*)\s*:\s*[^=\n]+=/
-
-    # `} satisfies CollectionConfig` is Payload's modern idiom and the JS
-    # grammar has no `satisfies` operator.
-    SATISFIES_ASSERTION = /\bsatisfies\s+[A-Za-z_$][\w$.]*(?:<[^>\n]*>)?/
-
-    # Typed handlers inside the config (`handler(this: T, ctx: Context<P>):
-    # string {`, `httpAction(async (ctx, req): Promise<Response> => …)`)
-    # break the JS parse badly enough to lose the enclosing object. Only a
-    # single-line `(...)` followed by an optional return type and `{` / `=>`
-    # is a signature, and only one free of strings, braces, `=`, brackets
-    # (other than `[]`) and `?` (other than `?:`). A condition
-    # (`if (k === "a:b") {`), a destructuring or default parameter, or a
-    # ternary branch (group 1) is left alone.
-    TS_SIGNATURE  = /(\?\s*)?\(((?:[^()\n?'"`{}\[\]=]|\?:|\[\])*)\)(\s*:\s*[A-Za-z_$][\w$.<>\[\]|, ]*?)?(?=\s*(?:\{|=>))/
-    TS_THIS_PARAM = /\bthis\s*:\s*(?:[^,<>]|<[^<>\n]*>)+(?:,\s*)?/
-    TS_PARAM_TYPE = /(?<=[\w$}\]])\??\s*:\s*(?:[^,<>=]|<[^<>\n]*>)+/
-
-    # Deliberately NOT reusing `JSCalleeExtractor`'s normalizer: its
-    # function-parameter rules cannot tell a signature from an object
-    # literal, so `{ path: '/x', handler: 'y' }` is rewritten to
-    # `{ path, handler }` and every value is lost. Only the strips above
-    # are safe on declarative config; all keep line numbers.
-    private def normalize(source : String) : String
-      source.gsub(DECLARATION_ANNOTATION, "\\1 =").gsub(SATISFIES_ASSERTION, "").gsub(TS_SIGNATURE) do |match|
-        $~[1]? ? match : "(#{$~[2].gsub(TS_THIS_PARAM, "").gsub(TS_PARAM_TYPE, "")})"
-      end
-    end
 
     alias ConfigValue = String | Float64 | Bool | Array(ConfigValue) | Hash(String, ConfigValue)?
 
     # Guards against pathological nesting in generated configs.
     MAX_VALUE_DEPTH = 12
+
+    # A spread or computed key may override any earlier property. Keep the
+    # explicit values for consumers that use them as evidence, and track
+    # which keys a later literal assignment resolves again.
+    private class ObjectLiteral < Hash(String, ConfigValue)
+      @keys_after_dynamic_key : Set(String)?
+
+      def dynamic_key!
+        @keys_after_dynamic_key = Set(String).new
+      end
+
+      def []=(key : String, value : ConfigValue)
+        @keys_after_dynamic_key.try &.add(key)
+        super
+      end
+
+      def uncertain?(key : String) : Bool
+        @keys_after_dynamic_key.try { |keys| !keys.includes?(key) } || false
+      end
+    end
 
     struct ConfigObject
       getter data : Hash(String, ConfigValue)
@@ -96,6 +84,23 @@ module Noir
         value.is_a?(Hash(String, ConfigValue)) ? value : nil
       end
 
+      # For optional boolean-or-object settings, an unresolved expression
+      # or spread may enable the flag at runtime. An absent property in a
+      # fully literal object takes the framework default (disabled).
+      def possibly_enabled?(*path : String) : Bool
+        object = @data
+        path.each_with_index do |key, index|
+          return true if object.is_a?(ObjectLiteral) && object.uncertain?(key)
+          return false unless object.has_key?(key)
+          value = object[key]
+          return true if value.nil? # present, but not statically resolved
+          return value != false if index == path.size - 1
+          return false unless value.is_a?(Hash(String, ConfigValue))
+          object = value
+        end
+        false
+      end
+
       def truthy?(key : String) : Bool
         value = @data[key]?
         case value
@@ -109,13 +114,12 @@ module Noir
     # Returns every object literal in `source` carrying all of
     # `required_keys`. Once an object matches, its own subtree is not
     # searched again — otherwise a nested config would surface twice.
-    def extract(source : String, required_keys : Array(String)) : Array(ConfigObject)
+    def extract(source : String, required_keys : Array(String), path : String = "") : Array(ConfigObject)
       found = [] of ConfigObject
       return found if source.empty? || required_keys.empty?
 
-      normalized = normalize(source)
-      Noir::TreeSitter.parse_javascript(normalized) do |root|
-        walk(root, normalized, required_keys, found, 0)
+      Noir::TreeSitter.parse_js_family(source, path) do |root|
+        walk(root, source, required_keys, found, 0)
       end
       found
     end
@@ -141,10 +145,14 @@ module Noir
     end
 
     private def decode_object(node : LibTreeSitter::TSNode, source : String, depth : Int32) : Hash(String, ConfigValue)
-      data = Hash(String, ConfigValue).new
+      data = ObjectLiteral.new
       return data if depth > MAX_VALUE_DEPTH
 
       Noir::TreeSitter.each_named_child(node) do |pair|
+        if Noir::TreeSitter.node_type(pair) == "spread_element"
+          data.dynamic_key!
+          next
+        end
         # `{ path: "/x", handler }`: the key is present, its value unknown.
         if Noir::TreeSitter.node_type(pair) == "shorthand_property_identifier"
           data[Noir::TreeSitter.node_text(pair, source)] = nil
@@ -159,6 +167,10 @@ module Noir
           next
         end
         next unless Noir::TreeSitter.node_type(pair) == "pair"
+        if Noir::TreeSitter.field(pair, "key").try { |key| Noir::TreeSitter.node_type(key) == "computed_property_name" }
+          data.dynamic_key!
+          next
+        end
         key, value = pair_key_value(pair, source)
         next if key.empty?
         data[key] = value ? decode_value(value, source, depth + 1) : nil
@@ -198,6 +210,7 @@ module Noir
     private def decode_value(node : LibTreeSitter::TSNode, source : String, depth : Int32) : ConfigValue
       return if depth > MAX_VALUE_DEPTH
 
+      node = Noir::TreeSitter.unwrap_expression(node)
       case Noir::TreeSitter.node_type(node)
       when "string", "template_string"
         decode_string(node, source)

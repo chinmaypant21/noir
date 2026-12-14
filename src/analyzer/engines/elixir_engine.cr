@@ -1,3 +1,4 @@
+require "../../utils/line_comment"
 require "../../models/analyzer"
 require "./file_scan_engine"
 require "../../miniparsers/elixir_callee_extractor"
@@ -17,7 +18,7 @@ module Analyzer::Elixir
     # `case … do` never balanced and got dropped. Count the opener once:
     # a `do` that isn't the inline `do:` keyword form, plus each `fn`,
     # minus each `end`.
-    protected def elixir_block_depth_delta(line : String) : Int32
+    def self.block_depth_delta(line : String) : Int32
       # Fast reject: most body lines have none of the block keywords, so
       # skip strip_comment + the keyword walk entirely.
       return 0 unless line.includes?("do") || line.includes?("fn") || line.includes?("end")
@@ -38,7 +39,7 @@ module Analyzer::Elixir
     # Count `do`/`fn` openers minus `end` closers on an already
     # string-and-comment-stripped line. Word boundaries match PCRE `\b`
     # over `[A-Za-z0-9_]` (so `end!` still counts as `end`).
-    private def elixir_block_keyword_delta(code : String) : Int32
+    private def self.elixir_block_keyword_delta(code : String) : Int32
       opens = 0
       closes = 0
       i = 0
@@ -85,7 +86,7 @@ module Analyzer::Elixir
       opens - closes
     end
 
-    private def elixir_keyword_at?(code : String, i : Int32, size : Int32, word : String) : Bool
+    private def self.elixir_keyword_at?(code : String, i : Int32, size : Int32, word : String) : Bool
       n = word.size
       return false if i + n > size
       return false unless code[i, n] == word
@@ -95,13 +96,17 @@ module Analyzer::Elixir
       !(c.ascii_alphanumeric? || c == '_')
     end
 
-    private def skip_elixir_word(code : String, i : Int32, size : Int32) : Int32
+    private def self.skip_elixir_word(code : String, i : Int32, size : Int32) : Int32
       while i < size
         c = code[i]
         break unless c.ascii_alphanumeric? || c == '_'
         i += 1
       end
       i
+    end
+
+    protected def elixir_block_depth_delta(line : String) : Int32
+      ElixirEngine.block_depth_delta(line)
     end
 
     # Drop an Elixir line comment while preserving the string literals
@@ -113,28 +118,7 @@ module Analyzer::Elixir
     # No `#` → return the original slice (zero allocation). The common
     # path for route / controller lines.
     protected def strip_trailing_comment(line : String) : String
-      return line unless line.includes?('#')
-
-      in_string = false
-      escaped = false
-      quote = '\0'
-      line.each_char_with_index do |char, i|
-        if in_string
-          if escaped
-            escaped = false
-          elsif char == '\\'
-            escaped = true
-          elsif char == quote
-            in_string = false
-          end
-        elsif char == '"' || char == '\''
-          in_string = true
-          quote = char
-        elsif char == '#'
-          return line[0, i]
-        end
-      end
-      line
+      Noir::LineComment.strip(line, '#')
     end
 
     # ExUnit's conventions are rigid: every test module sits in a file
@@ -145,12 +129,31 @@ module Analyzer::Elixir
     # there, so the check is safe for every Elixir analyzer
     # (Phoenix/Plug/Bandit/Absinthe/Channel). Takes the scan-base-relative
     # path so a checkout under a `test/` ancestor is not wiped.
+    EXUNIT = Noir::FileRole::Convention.new(:test, path: %r{/test/}, name: /_test\.exs\z/)
+
     def self.test_path?(relative_path : String) : Bool
-      relative_path.includes?("/test/") || File.basename(relative_path).ends_with?("_test.exs")
+      Noir::FileRole.classify(relative_path, EXUNIT).test?
     end
 
     protected def elixir_test_path?(path : String) : Bool
       ElixirEngine.test_path?(base_relative_path(path))
+    end
+
+    # Path params of a Plug.Router or Phoenix route, read with their own
+    # segment grammar (`Noir::URLPath::PLUG_SEGMENT_PARAM`). The optimizer's
+    # shared fallback only reads a `:name` or `*name` that starts a segment,
+    # so a param after a literal prefix (`/api/v:version`, `/pre-:slug`,
+    # `/pre*rest`) was dropped. A route with such a segment gets all of its
+    # params here, in route order. Other routes are left to the fallback,
+    # which reads them the same way. Socket and realtime URLs carry topics,
+    # not path params.
+    protected def add_plug_path_params(endpoint : Endpoint) : Nil
+      return if endpoint.protocol == "ws" || endpoint.realtime?
+      url = endpoint.url
+      return unless url.includes?(':') || url.includes?('*')
+      segments = url.scan(Noir::URLPath::PLUG_SEGMENT_PARAM)
+      return unless segments.any? { |segment| !segment[0].starts_with?(':') && !segment[0].starts_with?('*') }
+      Noir::URLPath.add_params(endpoint, url, Noir::URLPath::PLUG_SEGMENT_PARAM)
     end
 
     PLUG_ROUTER_USE_RE = /^\s*use\s+Plug\.Router\b/m

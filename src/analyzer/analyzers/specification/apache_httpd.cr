@@ -1,8 +1,13 @@
+require "../../../utils/line_comment"
 require "../../engines/specification_engine"
+require "../../../detector/detectors/specification/apache_httpd"
 
 module Analyzer::Specification
   class ApacheHttpd < SpecificationEngine
     analyzer_for "apache_httpd"
+
+    # Directive matching shared with the detector.
+    alias Conf = Detector::Specification::ApacheHttpd
 
     METHOD_ANY = "ANY"
 
@@ -24,7 +29,7 @@ module Analyzer::Specification
 
       content.each_line do |raw|
         line_no += 1
-        line = strip_comment(raw).strip
+        line = Noir::LineComment.strip(raw, '#').strip
         next if line.empty?
 
         if block_open?(line, "VirtualHost")
@@ -33,7 +38,7 @@ module Analyzer::Specification
           hosts = [] of String
         elsif directive?(line, "ServerName")
           args = directive_args(line, "ServerName")
-          hosts << args[0] if args.size > 0
+          hosts << args[0] unless args.empty?
         elsif directive?(line, "ServerAlias")
           directive_args(line, "ServerAlias").each { |alias_host| hosts << alias_host }
         elsif location = block_arg(line, "Location")
@@ -177,7 +182,7 @@ module Analyzer::Specification
 
     private def block_close?(line : String, directive : String) : Bool
       return false unless line.starts_with?("</")
-      ascii_prefix?(line, "</#{directive}")
+      Conf.ascii_prefix?(line, "</#{directive}")
     end
 
     private def directive?(line : String, directive : String) : Bool
@@ -186,7 +191,7 @@ module Analyzer::Specification
 
     private def directive_offset(line : String, directive : String) : Int32?
       offset = line.starts_with?('<') ? 1 : 0
-      return unless ascii_prefix?(line[offset..], directive)
+      return unless Conf.ascii_prefix?(line[offset..], directive)
 
       end_index = offset + directive.size
       return offset if end_index >= line.size
@@ -194,24 +199,6 @@ module Analyzer::Specification
       char = line[end_index]
       return offset if char.whitespace? || char == '>'
       nil
-    end
-
-    private def ascii_prefix?(value : String, prefix : String) : Bool
-      return false if value.size < prefix.size
-
-      prefix.each_byte.each_with_index do |byte, idx|
-        return false unless ascii_downcase(value.byte_at(idx)) == ascii_downcase(byte)
-      end
-
-      true
-    end
-
-    private def ascii_downcase(byte : UInt8) : UInt8
-      if byte >= 65 && byte <= 90
-        byte + 32
-      else
-        byte
-      end
     end
 
     private def redirect_status?(value : String) : Bool
@@ -229,7 +216,22 @@ module Analyzer::Specification
     private def skip_rewrite?(pattern : String, target : String) : Bool
       return true if target == "-"
       return true if static_asset_rewrite?(pattern, target)
-      false
+      root_remap?(pattern, target)
+    end
+
+    # `RewriteRule (.*) public/$1` moves the document root and `^(.*)$ $1.br`
+    # picks a pre-compressed copy: both match every URL and hand the same
+    # path on (the target is the capture plus a literal prefix or suffix, not
+    # a script), so they route nothing. A catch-all into `index.php` does.
+    CAPTURE_ONLY_TARGET_RE = /\A[^$]*\$1[^$]*\z/
+    # A server-side script in the target (`index.php/$1`, `app.cgi/$1`,
+    # `dispatch.fcgi/$1`, `app.aspx/$1`) is a front controller, not a remap.
+    SCRIPT_TARGET_RE = /\.(?:php\d?|phtml|cgi|fcgi|pl|py|rb|lua|asp|aspx|jsp|do|action)(?![A-Za-z0-9])/i
+
+    private def root_remap?(pattern : String, target : String) : Bool
+      # A query string (`/?route=$1`) hands the path to the directory index.
+      return false if target.includes?('?') || target.matches?(SCRIPT_TARGET_RE) || !target.matches?(CAPTURE_ONLY_TARGET_RE)
+      Noir::URLPath.strip_regex_anchors(pattern).lstrip('/').in?({"(.*)", ".*", "(.+)", ".+"})
     end
 
     private def static_asset_rewrite?(pattern : String, target : String) : Bool
@@ -245,37 +247,6 @@ module Analyzer::Specification
         return v[1...-1]
       end
       v
-    end
-
-    private def strip_comment(line : String) : String
-      quote = nil.as(Char?)
-      escaped = false
-
-      line.each_char_with_index do |char, idx|
-        if escaped
-          escaped = false
-          next
-        end
-
-        if quote
-          case char
-          when '\\'
-            escaped = true
-          when quote
-            quote = nil
-          end
-          next
-        end
-
-        case char
-        when '"', '\''
-          quote = char
-        when '#'
-          return line[0...idx]
-        end
-      end
-
-      line
     end
 
     private def emit_endpoint(path : String, path_type : String, hosts : Array(String), origin : String, source_path : String, line : Int32, target : String? = nil)

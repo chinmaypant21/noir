@@ -3,6 +3,7 @@ require "../../engines/java_engine"
 require "../../../ext/tree_sitter/tree_sitter"
 require "../../../miniparsers/java_callee_extractor"
 require "../../../miniparsers/java_route_extractor_ts"
+require "../../../miniparsers/jvm_ts_helpers"
 
 module Analyzer::Java
   # JDK built-in HTTP server (`com.sun.net.httpserver.HttpServer`,
@@ -120,11 +121,9 @@ module Analyzer::Java
       return unless path_arg
 
       route_path = resolve_string(path_arg, content, constants)
-      return unless route_path
-      # `createContext("")` is rejected by the JDK at runtime — don't let an
-      # empty literal normalize into a phantom `/` route.
-      return if route_path.strip.empty?
-      route_path = normalize_path(route_path)
+      # The JDK requires '/' as the first character of a context path.
+      return unless route_path && route_path.starts_with?('/')
+      route_path = Noir::URLPath.normalize(route_path.rstrip, rooted: false, collapse: true, trim: true)
       return unless valid_path?(route_path)
 
       line = Noir::TreeSitter.node_start_row(call) + 1
@@ -141,6 +140,7 @@ module Analyzer::Java
       methods = ["GET"]
       header_params = [] of String
       has_body = false
+      json_body_params = [] of String
       callees = [] of Tuple(String, String, Int32)
 
       if body
@@ -149,13 +149,20 @@ module Analyzer::Java
         methods = detected unless detected.empty?
         header_params = detect_headers(body_text)
         has_body = body_text.matches?(RE_BODY)
+        json_body_params = Noir::JvmTsHelpers.extract_json_body_keys(body_text, RE_BODY) if has_body
         callees = Noir::JavaCalleeExtractor.callees_in_body(body, content, path) if include_callee
       end
 
       methods.each do |verb|
         params = [] of Param
         header_params.each { |name| params << Param.new(name, "", "header") }
-        params << Param.new("body", "", "json") if has_body && BODY_VERBS.includes?(verb)
+        if has_body && BODY_VERBS.includes?(verb)
+          if json_body_params.empty?
+            params << Param.new("body", "", "json")
+          else
+            json_body_params.each { |name| params << Param.new(name, "", "json") }
+          end
+        end
 
         endpoint = Endpoint.new(route_path, verb, params, Details.new(PathInfo.new(path, line)))
         callees.each do |entry|
@@ -655,17 +662,7 @@ module Analyzer::Java
       type_text.split('<').first.split('.').last.strip
     end
 
-    private def normalize_path(path : String) : String
-      np = path.strip
-      np = "/#{np}" unless np.starts_with?("/")
-      np = np.gsub(%r{/+}, "/")
-      np = np[0...-1] if np.ends_with?("/") && np != "/"
-      np.empty? ? "/" : np
-    end
-
     private def valid_path?(path : String) : Bool
-      return false if path.empty?
-      return false unless path.starts_with?("/")
       return false if path.includes?(' ')
       path.size <= 200
     end

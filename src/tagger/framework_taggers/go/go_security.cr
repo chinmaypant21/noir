@@ -104,6 +104,7 @@ class GoSecurityTagger < FrameworkTagger
     @middleware_scopes.clear
 
     collect_files_by_extension(".go").each do |file|
+      next if file.ends_with?("_test.go")
       content = read_file(file)
       next if content.nil?
       scan_group_middleware(content)
@@ -161,7 +162,7 @@ class GoSecurityTagger < FrameworkTagger
     end
 
     @middleware_scopes.each do |scope|
-      next unless prefix_covers?(scope[:prefix], endpoint.url)
+      next unless scope_covers?(scope[:prefix], endpoint.url)
 
       # A broad root/global ("/") scope sweeps in static-asset routes (the
       # SPA shell, `/static/*`, favicon, `*.js`/`*.css`) that are either

@@ -18,6 +18,7 @@ expected_endpoints = [
   Endpoint.new("/external/{item_id}", "GET", [
     Param.new("item_id", "", "path"),
     Param.new("q", "", "query"),
+    Param.new("body", "", "json"),
     Param.new("title", "", "json"),
   ]),
   Endpoint.new("/reports/{report_id}", "GET", [
@@ -26,6 +27,7 @@ expected_endpoints = [
   ]),
   Endpoint.new("/reports/{report_id}", "POST", [
     Param.new("report_id", "", "path"),
+    Param.new("body", "", "json"),
     Param.new("title", "", "json"),
   ]),
   Endpoint.new("/api/items", "GET"),
@@ -37,9 +39,13 @@ expected_endpoints = [
   ]),
   Endpoint.new("/admin/reports/{report_id}", "POST", [
     Param.new("report_id", "", "path"),
+    Param.new("body", "", "json"),
     Param.new("title", "", "json"),
   ]),
   Endpoint.new("/internal/status", "GET", [
+    Param.new("region", "", "query"),
+  ]),
+  Endpoint.new("/internal/readiness", "GET", [
     Param.new("region", "", "query"),
   ]),
   Endpoint.new("/accounts/overview", "GET", [
@@ -51,6 +57,10 @@ expected_endpoints = [
     Param.new("window", "", "query"),
   ]),
   Endpoint.new("/programmatic/audit/{entry_id}", "GET", [
+    Param.new("entry_id", "", "path"),
+    Param.new("source", "", "query"),
+  ]),
+  Endpoint.new("/programmatic/audit/{entry_id}", "POST", [
     Param.new("entry_id", "", "path"),
     Param.new("source", "", "query"),
   ]),

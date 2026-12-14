@@ -1,6 +1,8 @@
 require "../../engines/javascript_engine"
 require "../../../miniparsers/js_route_extractor"
 require "../../../miniparsers/import_graph"
+require "../../../miniparsers/js_loop_mount_table"
+require "../../../miniparsers/js_router_bindings"
 require "../../../models/code_locator"
 require "../../../utils/js_literal_scanner"
 require "../../../utils/top_level_split"
@@ -11,6 +13,7 @@ module Analyzer::Javascript
     analyzer_for "js_koa"
 
     def analyze
+      reset_route_recording_index
       result = [] of Endpoint
       static_dirs = [] of Hash(String, String)
       include_callee = callees_needed?
@@ -35,18 +38,13 @@ module Analyzer::Javascript
         content = read_file_content(path)
         next if Noir::JSRouteExtractor.other_shared_extractor_framework?(content, :koa)
         parser_endpoints = Noir::JSRouteExtractor.extract_routes(path, content, @is_debug,
-          include_callees: include_callee)
+          include_callees: include_callee, koa_bindings: true)
         parser_endpoints.each do |endpoint|
           if endpoint.details.code_paths.empty?
             endpoint.details = Details.new(PathInfo.new(path))
           end
 
-          if endpoint.url.includes?(":")
-            endpoint.url.scan(/:(\w+)/) do |m|
-              param = Param.new(m[1], "", "path")
-              endpoint.push_param(param)
-            end
-          end
+          Noir::URLPath.add_params(endpoint, endpoint.url, Noir::URLPath::COLON_WORD)
           result << endpoint
         end
 
@@ -71,35 +69,73 @@ module Analyzer::Javascript
       result
     end
 
-    KOA_USE_CALL_RE   = /(\w+)\.use\s*\(/
-    KOA_PREFIX_ARG_RE = /\A['"]([^'"]+)['"]\z/
-    KOA_ROUTES_ARG_RE = /\A(\w+)\.routes\s*\(\s*\)\z/
-    KOA_BARE_ARG_RE   = /\A(\w+)\z/
+    KOA_USE_CALL_RE     = /(\w+)\.use\s*\(/
+    KOA_PREFIX_ARG_RE   = /\A['"]([^'"]+)['"]\z/
+    KOA_ROUTES_ARG_RE   = /\A(\w+)\.routes\s*\(\s*\)\z/
+    KOA_BARE_ARG_RE     = /\A(\w+)\z/
+    KOA_FACTORY_CALL_RE = /\b(?:const|let|var)\s+(\w+)\s*=\s*(?:await\s+)?(\w+)\s*\(/
+    # koa-mount: `app.use(mount('/api', api))`, `app.use(mount(routes))`.
+    KOA_MOUNT_ARG_RE = /\A\w*[mM]ount\s*\(\s*(?:['"]([^'"]*)['"]\s*,\s*)?(\w+)\s*\)\z/
     # `const api = new Router({ prefix: '/api' })`
     KOA_CTOR_PREFIX_RE = /(\w+)\s*=\s*new\s+\w*Router\s*\(\s*\{[^}]*?\bprefix\s*:\s*['"]([^'"]+)['"]/
+    # A barrel that forwards its default: `export { default } from './x'`,
+    # `module.exports = require('./x')`.
+    KOA_DEFAULT_REEXPORT_RE = /\bexport\s*\{\s*default(?:\s+as\s+default)?\s*\}\s*from\s*['"]([^'"]+)['"]|\bmodule\.exports\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/
+    MAX_KOA_REEXPORT_DEPTH  = 5
 
-    # Resolve koa-router cross-file mount prefixes and seed them into
-    # CodeLocator under each imported child router's file key. Each file
-    # that does the mounting is resolved independently — the common layout
-    # has one aggregator file (`routes/index.js`) wiring every sub-router.
+    # Resolve koa-router / koa-mount cross-file mount prefixes and seed them
+    # into CodeLocator under each mounted file's key. The mounts form one
+    # graph across files: `web.ts` mounts the `api` app at `/api`, `api.ts`
+    # hands its router the app's prefix (`api.use(router.routes())`), and
+    # that router mounts `documents.routes()` at `/`. Nodes are a file (what
+    # its default import names), a named export, or a binding local to one
+    # file; a file's bindings that no in-file mount targets start at the
+    # file's own prefix.
     private def resolve_koa_mount_prefixes
       locator = CodeLocator.instance
+      edges = [] of Tuple(String, String, String)
+      keys = Hash(String, Noir::LocatorKey(Array(String))).new
+
+      # Functions that take a router parameter (`registerBilling(r)`), by
+      # file: a call handing them a router binds the parameter.
+      sources = Hash(String, String).new
+      functions = Hash(String, Array(Noir::JSRouterBindings::FunctionDef)).new
       all_files.each do |path|
         next unless [".js", ".ts", ".mts", ".cts", ".mjs", ".cjs"].any? { |ext| path.ends_with?(ext) }
         content = read_file_content(path)
-        # Cheap gate: the mount chain always pairs `.use(` with `.routes(`.
-        next unless content.includes?(".use(") && content.includes?(".routes(")
         next if Noir::JSRouteExtractor.test_file?(path, content)
         next if Noir::JSRouteExtractor.minified_content?(content)
-        # `.use(/* x */ '/api', router.routes())` must keep its prefix.
-        content = Noir::JSRouteExtractor.strip_js_comments(content)
+        sources[path] = content = Noir::JSRouteExtractor.strip_js_comments(content)
+        defs = Noir::JSRouterBindings.functions(content).reject(&.params.empty?)
+        functions[path] = defs unless defs.empty?
+      rescue e
+        logger.debug "koa router helper scan failed for #{path}: #{e.message}"
+      end
+      # A helper that only hands its router on (`registerAdmin(r)` calling
+      # `registerAudit(r)`) is one once its callee is.
+      helpers = Hash(String, Array(Noir::JSRouterBindings::FunctionDef)).new
+      helper_names = Set(String).new
+      MAX_KOA_REEXPORT_DEPTH.times do
+        found = functions.to_h do |path, defs|
+          {path, defs.select { |func| func.params.any? { |param| Noir::JSRouterBindings.router_param?(sources[path], func, param, helper_names) } }}
+        end.reject { |_, defs| defs.empty? }.transform_keys { |path| Noir::PathScope.expand(path) }
+        names = found.values.flat_map(&.map(&.name)).to_set
+        helpers = found
+        break if names == helper_names
+        helper_names = names
+      end
+
+      sources.each do |path, content|
+        # Cheap gate: a mount chain pairs `.use(` with `.routes(` or `mount(`.
+        mounts = content.includes?(".use(") && (content.includes?(".routes(") || content.includes?("ount("))
+        next unless mounts || helper_names.any? { |name| content.includes?(name) }
 
         # Map local identifiers to the router file they import.
         imports = Hash(String, String).new
         boundary = import_boundary_for(path)
         record_import = ->(var : String, spec : String) do
           resolved = Noir::ImportGraph.resolve_relative_import(path, spec, boundary: boundary)
-          imports[var] = resolved if resolved
+          imports[var] = default_export_file(resolved, boundary) if resolved
         end
         content.scan(/(?:const|let|var)\s+(\w+)\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |m|
           record_import.call(m[1], m[2]) if m.size >= 3
@@ -116,20 +152,54 @@ module Analyzer::Javascript
           next unless resolved
           (m[1]? || m[2]).split(',').each do |item|
             parts = item.strip.split(/\s*:\s*|\s+as\s+/)
-            named_imports[parts.last] = {resolved, parts.first} if parts.all?(&.matches?(/\A[A-Za-z_$][\w$]*\z/))
+            named_imports[parts.last] = named_export_target(resolved, parts.first, boundary) if parts.all?(&.matches?(/\A[A-Za-z_$][\w$]*\z/))
+          end
+        end
+        # A router returned by an imported factory (`const items =
+        # initItemsRouter()`) is that factory's router.
+        content.scan(KOA_FACTORY_CALL_RE) do |m|
+          if file = imports[m[2]]?
+            imports[m[1]] = file
+          elsif named = named_imports[m[2]]?
+            named_imports[m[1]] = named
           end
         end
 
-        # Collect mount edges: parent.use('/prefix', child[.routes()]) and
-        # the no-prefix parent.use(child[.routes()]). Every `child.routes()`
-        # argument is a router (`use('/u', auth, users.routes(),
-        # users.allowedMethods())`); a bare `child` only as the sole router
-        # argument. A `factory()` call (e.g. `bodyParser()`) is middleware.
-        # The parent's own `new Router({ prefix })` precedes the mount path.
+        node_for = ->(var : String) do
+          if file = imports[var]?
+            node = "file:#{Noir::PathScope.expand(file)}"
+            keys[node] ||= Analyzer::Javascript::ExpressConstants.file_key(Noir::PathScope.expand(file))
+            node
+          elsif named = named_imports[var]?
+            node = "export:#{named[0]}##{named[1]}"
+            keys[node] ||= Analyzer::Javascript::ExpressConstants.function_key(Noir::PathScope.expand(named[0]), named[1])
+            node
+          else
+            "local:#{path}##{var}"
+          end
+        end
+
+        # Collect mount edges: parent.use('/prefix', child[.routes()]),
+        # parent.use(mount('/prefix', child)) and the no-prefix forms. Every
+        # `child.routes()` argument is a router (`use('/u', auth,
+        # users.routes(), users.allowedMethods())`); a bare `child` only as
+        # the sole router argument. A `factory()` call (e.g. `bodyParser()`)
+        # is middleware. The parent's own `new Router({ prefix })` precedes
+        # the mount path.
         ctor_prefixes = Hash(String, String).new
         content.scan(KOA_CTOR_PREFIX_RE) { |m| ctor_prefixes[m[1]] = m[2] }
-        edges = [] of Tuple(String, String, String)
+        file_edges = [] of Tuple(String, String, String)
+        # `for (const [p, r] of [['/users', users], …]) tbl.use(p, r.routes())`
+        if mounts
+          Noir::JSLoopMountTable.expand(content, Set(String).new, koa: true).each do |at, loop_mounts|
+            parent = content[at..].match(/\A[A-Za-z_$][\w$]*/).try(&.[0]) || next
+            loop_mounts.each do |mount|
+              file_edges << {parent, Noir::URLPath.join(ctor_prefixes[parent]? || "", mount.prefix), mount.router}
+            end
+          end
+        end
         content.scan(KOA_USE_CALL_RE) do |m|
+          next unless mounts
           args = Noir::JSLiteralScanner.extract_paren_content_at_byte(content, m.byte_end(0)).try(&.content)
           next unless args
           parts = Noir::TopLevelSplit.split(args, ',', Noir::TopLevelSplit::Rules::JS_POSITIONAL_ARGS).map(&.strip)
@@ -140,29 +210,125 @@ module Analyzer::Javascript
           end
           mount = Noir::URLPath.join(ctor_prefixes[m[1]]? || "", mount)
           parts.each do |part|
-            child = part.match(KOA_ROUTES_ARG_RE) || (parts.size == 1 ? part.match(KOA_BARE_ARG_RE) : nil)
-            edges << {m[1], mount, child[1]} if child
+            if mounted = part.match(KOA_MOUNT_ARG_RE)
+              file_edges << {m[1], Noir::URLPath.join(mount, mounted[1]? || ""), mounted[2]}
+            elsif child = part.match(KOA_ROUTES_ARG_RE) || (parts.size == 1 ? part.match(KOA_BARE_ARG_RE) : nil)
+              file_edges << {m[1], mount, child[1]}
+            end
           end
         end
-        next if edges.empty?
+        call_edges = helper_call_edges(path, content, boundary, helpers, imports, named_imports, node_for, keys)
+        next if file_edges.empty? && call_edges.empty?
 
-        prefixes = resolve_mount_edge_prefixes(edges)
-
-        prefixes.each do |router_var, router_prefixes|
-          key = if file = imports[router_var]?
-                  Analyzer::Javascript::ExpressConstants.file_key(Noir::PathScope.expand(file))
-                elsif named = named_imports[router_var]?
-                  Analyzer::Javascript::ExpressConstants.function_key(Noir::PathScope.expand(named[0]), named[1])
-                end
-          next unless key
-          router_prefixes.each do |prefix|
-            next if prefix.empty?
-            locator.push(key, prefix) unless locator.all(key).includes?(prefix)
-          end
+        in_file_children = file_edges.map(&.[2]).to_set
+        file_node = "file:#{Noir::PathScope.expand(path)}"
+        file_edges.each do |parent, mount, child|
+          # `a.use('/x', b.routes())` with `a` imported mounts onto a's file.
+          parent_node = node_for.call(parent)
+          edges << {file_node, "", parent_node} if parent_node.starts_with?("local:") && !in_file_children.includes?(parent)
+          edges << {parent_node, mount, node_for.call(child)}
+        end
+        call_edges.each do |name, parent_node, mount, child_node|
+          edges << {file_node, "", parent_node} if parent_node.starts_with?("local:") && !in_file_children.includes?(name)
+          edges << {parent_node, mount, child_node}
         end
       rescue e
         logger.debug "koa mount prefix resolution failed for #{path}: #{e.message}"
       end
+      return if edges.empty?
+
+      prefixes = resolve_mount_edge_prefixes(edges.uniq)
+      keys.each do |node, key|
+        prefixes[node]?.try &.each do |prefix|
+          next if prefix.empty?
+          locator.push(key, prefix) unless locator.all(key).includes?(prefix)
+        end
+      end
+    end
+
+    # Edges binding a helper's router parameter to each call's argument:
+    # `registerBilling(bill)` mounts `bill`'s own prefix onto the parameter
+    # `r` of `registerBilling`, wherever that function is defined. An
+    # argument that is the caller's own router parameter chains the helpers.
+    # Each edge is {argument name, argument node, mount, parameter node}.
+    private def helper_call_edges(path : String, content : String, boundary : String?,
+                                  helpers : Hash(String, Array(Noir::JSRouterBindings::FunctionDef)),
+                                  imports : Hash(String, String), named_imports : Hash(String, Tuple(String, String)),
+                                  node_for : Proc(String, String), keys : Hash(String, Noir::LocatorKey(Array(String)))) : Array(Tuple(String, String, String, String))
+      result = [] of Tuple(String, String, String, String)
+      # Callee name in this file => {defining file, helper}.
+      targets = Hash(String, Tuple(String, Noir::JSRouterBindings::FunctionDef)).new
+      helpers[Noir::PathScope.expand(path)]?.try &.each { |func| targets[func.name] ||= {path, func} }
+      named_imports.each do |local, (file, name)|
+        func = helpers[Noir::PathScope.expand(file)]?.try(&.find(&.name.==(name))) || next
+        targets[local] = {file, func}
+      end
+      imports.each do |local, file|
+        func = helpers[Noir::PathScope.expand(file)]?.try do |defs|
+          name = sources_default_function(file)
+          defs.find(&.name.==(name))
+        end || next
+        targets[local] = {file, func}
+      end
+      return result if targets.empty?
+
+      defs = Noir::JSRouterBindings.functions(content)
+      decls = Noir::JSRouterBindings.router_decls(content, defs)
+      repeated = decls.map(&.name).tally.select { |_, count| count > 1 }.keys.to_set
+      Noir::JSRouterBindings.calls(content, targets.keys.to_set).each do |call|
+        file, func = targets[call.callee]
+        caller = Noir::JSRouterBindings.enclosing(defs, call.pos)
+        call.args.each_with_index do |arg, i|
+          next unless arg && (param = func.params[i]?)
+          next if param.empty?
+          param_node = "param:#{Noir::PathScope.expand(file)}##{func.name}##{param}"
+          keys[param_node] ||= Analyzer::Javascript::ExpressConstants.param_key(Noir::PathScope.expand(file), func.name, param)
+          if caller && caller.params.includes?(arg)
+            caller_node = "param:#{Noir::PathScope.expand(path)}##{caller.name}##{arg}"
+            keys[caller_node] ||= Analyzer::Javascript::ExpressConstants.param_key(Noir::PathScope.expand(path), caller.name, arg)
+            result << {arg, caller_node, "", param_node}
+          elsif decl = Noir::JSRouterBindings.decl_at(decls, arg, call.pos)
+            # Same-named routers in different functions are different
+            # bindings.
+            node = repeated.includes?(arg) ? "local:#{path}##{arg}@#{decl.pos}" : node_for.call(arg)
+            result << {arg, node, decl.prefix, param_node}
+          elsif imports.has_key?(arg) || named_imports.has_key?(arg)
+            result << {arg, node_for.call(arg), "", param_node}
+          end
+        end
+      end
+      result
+    end
+
+    private def sources_default_function(file : String) : String?
+      Noir::JSRouterBindings.default_function(read_file_content(file))
+    rescue
+      nil
+    end
+
+    # The {file, name} a named import of `name` from `file` resolves to,
+    # followed through `export { a as b } from './x'` barrels.
+    private def named_export_target(file : String, name : String, boundary : String?, depth : Int32 = 0) : Tuple(String, String)
+      return {file, name} if depth >= MAX_KOA_REEXPORT_DEPTH
+      content = Noir::JSRouteExtractor.strip_js_comments(read_file_content(file))
+      specifier, original = Noir::JSRouterBindings.reexport(content, name) || return {file, name}
+      target = Noir::ImportGraph.resolve_relative_import(file, specifier, boundary: boundary) || return {file, name}
+      named_export_target(target, original, boundary, depth + 1)
+    rescue
+      {file, name}
+    end
+
+    # The file whose routes a default import of `file` names, followed
+    # through default re-export barrels.
+    private def default_export_file(file : String, boundary : String?, depth : Int32 = 0) : String
+      return file if depth >= MAX_KOA_REEXPORT_DEPTH
+      content = read_file_content(file)
+      return file unless content.includes?("default") || content.includes?("module.exports")
+      m = Noir::JSRouteExtractor.strip_js_comments(content).match(KOA_DEFAULT_REEXPORT_RE) || return file
+      target = Noir::ImportGraph.resolve_relative_import(file, m[1]? || m[2], boundary: boundary) || return file
+      default_export_file(target, boundary, depth + 1)
+    rescue
+      file
     end
 
     # Match Strapi's declarative route entries: object literals
@@ -210,11 +376,7 @@ module Analyzer::Javascript
 
         details = Details.new(PathInfo.new(path, index + 1))
         endpoint = Endpoint.new(route_path, method, details)
-        if route_path.includes?(":")
-          route_path.scan(/:(\w+)/) do |pm|
-            endpoint.push_param(Param.new(pm[1], "", "path"))
-          end
-        end
+        Noir::URLPath.add_params(endpoint, route_path, Noir::URLPath::COLON_WORD)
         result << endpoint
       end
     end
@@ -276,11 +438,8 @@ module Analyzer::Javascript
         endpoint.details = details
 
         # Extract path parameters from the route_path itself
-        route_path.scan(/:(\w+)/) do |m|
-          endpoint.push_param(Param.new(m[1], "", "path"))
-        end
+        Noir::URLPath.add_params(endpoint, route_path, Noir::URLPath::COLON_WORD)
 
-        # Extract parameters from handler body
         extract_koa_params_from_content(file_content, router_var || "app", match[2], route_path, endpoint)
 
         unless route_recorded_for_file?(result, path, full_path, http_method)

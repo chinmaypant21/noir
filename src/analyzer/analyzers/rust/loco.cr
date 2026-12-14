@@ -12,6 +12,8 @@ module Analyzer::Rust
   class Loco < RustEngine
     analyzer_for "rust_loco"
 
+    PATH_SLOTS = {Noir::URLPath::COLON_WORD, Noir::URLPath::BRACE_REST_WORD}
+
     # Only files inside a crate that depends on `loco-rs`. See
     # `RustEngine#crate_dependencies` — without this every Rust analyzer
     # sees every `.rs` file in the scan.
@@ -21,6 +23,44 @@ module Analyzer::Rust
 
     REST_ACTIONS = Set{"index", "show", "new", "create", "edit", "update", "destroy", "delete"}
     HTTP_VERBS   = Set{"get", "post", "put", "delete", "patch", "head", "options", "trace"}
+
+    # `{file, fn line} => prefix` of each controller `routes()` fn added
+    # under an app-level `AppRoutes::..().prefix("/api").add_route(..)`.
+    @app_prefixes = {} of Tuple(String, Int32) => String
+
+    def analyze
+      @app_prefixes = build_app_prefixes
+      super
+    end
+
+    private def build_app_prefixes : Hash(Tuple(String, Int32), String)
+      index = {} of Tuple(String, Int32) => String
+      scan_target_files.each do |path|
+        next unless scan_accepts?(path)
+        source = read_file_content(path)
+        next unless source.includes?(".add_route(")
+        begin
+          Noir::TreeSitter.parse_rust(source) do |root|
+            walk(root) do |node|
+              next unless Noir::TreeSitter.node_type(node) == "call_expression"
+              fn_node = Noir::TreeSitter.field(node, "function")
+              next unless fn_node && Noir::TreeSitter.node_type(fn_node) == "field_expression"
+              next unless (f = Noir::TreeSitter.field(fn_node, "field")) && Noir::TreeSitter.node_text(f, source) == "add_route"
+              prefix = find_chain_prefix(node, source) || next
+              arg = nil.as(LibTreeSitter::TSNode?)
+              Noir::TreeSitter.each_named_arg(Noir::TreeSitter.field(node, "arguments") || next) { |a| arg ||= a }
+              next unless arg && Noir::TreeSitter.node_type(arg) == "call_expression"
+              callee = Noir::TreeSitter.field(arg, "function") || next
+              file, _, line = resolve_rust_fn(Noir::TreeSitter.node_text(callee, source), path) || next
+              index[{file, line}] = prefix
+            end
+          end
+        rescue e
+          logger.debug "loco app-prefix scan error #{path}: #{e}"
+        end
+      end
+      index
+    end
 
     def analyze_file(path : String) : Array(Endpoint)
       endpoints = [] of Endpoint
@@ -83,7 +123,8 @@ module Analyzer::Rust
           details = Details.new(PathInfo.new(path, Noir::TreeSitter.node_start_row(node) + 1))
           endpoint = Endpoint.new(endpoint_path, http_method, details)
 
-          extract_path_params(endpoint_path, endpoint)
+          Noir::URLPath.add_params(endpoint, endpoint_path, *PATH_SLOTS)
+          endpoint.handler = rust_handler(node, source, path)
           extract_function_params(node, source, endpoint)
           attach_handler_callees(node, source, path, endpoint) if include_callee
 
@@ -131,14 +172,18 @@ module Analyzer::Rust
         # Elsewhere it filters out unrelated `.add(...)` calls.
         next unless route_path.starts_with?("/") || prefix || routes_new_chain?(node, source)
         full_path = absolute_scope_join(prefix, route_path)
+        if app_prefix = enclosing_app_prefix(node, source, path)
+          full_path = absolute_scope_join(app_prefix, full_path)
+        end
         row = call_line(node)
 
         verb_handlers.each do |verb, handler_name|
           details = Details.new(PathInfo.new(path, row))
           endpoint = Endpoint.new(full_path, verb.upcase, details)
-          extract_path_params(full_path, endpoint)
+          Noir::URLPath.add_params(endpoint, full_path, *PATH_SLOTS)
 
           if handler_name && (handler_function = function_index[handler_name.split("::").last]?)
+            endpoint.handler = local_handler(handler_name, function_index, source, path)
             extract_function_params(handler_function, source, endpoint)
             attach_handler_callees(handler_function, source, path, endpoint) if include_callee
           end
@@ -196,6 +241,16 @@ module Analyzer::Rust
       nil
     end
 
+    private def enclosing_app_prefix(node : LibTreeSitter::TSNode, source : String, path : String) : String?
+      return if @app_prefixes.empty?
+      fn_node = node
+      while fn_node = Noir::TreeSitter.parent(fn_node)
+        break if Noir::TreeSitter.node_type(fn_node) == "function_item"
+      end
+      name = fn_node.try { |f| Noir::TreeSitter.field(f, "name") } || return
+      @app_prefixes[{path, Noir::TreeSitter.node_start_row(name) + 1}]?
+    end
+
     # True when the `.add(...)` receiver chain bottoms out at `Routes::new()`.
     private def routes_new_chain?(add_call : LibTreeSitter::TSNode, source : String) : Bool
       node = add_call
@@ -218,22 +273,6 @@ module Analyzer::Rust
       combined = "/#{p.strip('/')}/#{route_path.lstrip('/')}"
       combined = combined.rstrip('/')
       combined.empty? ? "/" : combined
-    end
-
-    private def ensure_leading_slash(route_path : String) : String
-      route_path.starts_with?("/") ? route_path : "/#{route_path}"
-    end
-
-    private def first_identifier_argument(call : LibTreeSitter::TSNode, source : String) : String?
-      args = Noir::TreeSitter.field(call, "arguments")
-      return unless args
-      Noir::TreeSitter.each_named_arg(args) do |child|
-        case Noir::TreeSitter.node_type(child)
-        when "identifier", "scoped_identifier"
-          return Noir::TreeSitter.node_text(child, source)
-        end
-      end
-      nil
     end
 
     # Loco analysers are scoped to `pub async fn` items only — the
@@ -325,22 +364,6 @@ module Analyzer::Rust
           LibTreeSitter.ts_node_end_byte(params).to_i
         end
       source.byte_slice(start_byte, end_byte - start_byte)
-    end
-
-    # Loco/Axum path params come in two flavours: the legacy colon form
-    # (`/:id`) used by the Rails-convention pass and the brace form
-    # (`/{id}`, `/{*rest}`, `/{**path}`) used by modern explicit routes.
-    # Strip any leading capture markers (`*`) so the param name stays
-    # clean.
-    private def extract_path_params(route : String, endpoint : Endpoint)
-      route.scan(/:(\w+)/) do |match|
-        name = match[1]
-        endpoint.push_param(Param.new(name, "", "path")) unless endpoint.params.any? { |p| p.name == name && p.param_type == "path" }
-      end
-      route.scan(/\{\**(\w+)\}/) do |match|
-        name = match[1]
-        endpoint.push_param(Param.new(name, "", "path")) unless endpoint.params.any? { |p| p.name == name && p.param_type == "path" }
-      end
     end
 
     # Loco rides on Axum; extractor types appear in the parameter

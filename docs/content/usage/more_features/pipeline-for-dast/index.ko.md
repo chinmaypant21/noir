@@ -9,7 +9,7 @@ sort_by = "weight"
 Noir가 찾은 엔드포인트 목록을 DAST 파이프라인에 넣으면, 크롤러가 찾은 라우트뿐 아니라 코드에 정의된 모든 라우트를 스캐너가 테스트합니다.
 
 {% mascot(mood="call") %}
-라우트는 내가 찾았으니 스캔은 DAST 도구 몫이야. OpenAPI로 넘기거나 프록시로 바로 밀어 넣으면 돼.
+내가 찾은 라우트를 DAST 도구에 넘겨 볼까? OpenAPI로 내보내거나 프록시를 통해 바로 전달할 수 있어.
 {% end %}
 
 ## 프록시 도구와 연동
@@ -40,4 +40,4 @@ Noir로 OpenAPI 명세를 만든 뒤 ZAP 자동화 프레임워크에 넘깁니�
         -cmd -autorun zap.yaml <any other ZAP options>
     ```
 
-자세한 내용은 ZAP 블로그 글을 참고하세요: [ZAP과 Noir로 DAST 강화하기](https://www.zaproxy.org/blog/2024-11-11-powering-up-dast-with-zap-and-noir/).
+자세한 내용은 ZAP 블로그 글 [ZAP과 Noir로 DAST 강화하기](https://www.zaproxy.org/blog/2024-11-11-powering-up-dast-with-zap-and-noir/)를 참고하세요.

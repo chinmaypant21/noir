@@ -168,6 +168,65 @@ describe Noir::TreeSitterJavaParameterExtractor do
       fields = Noir::TreeSitterJavaParameterExtractor.extract_class_fields(source)["Category"]
       fields.map(&.name).should eq(["id", "name"])
     end
+
+    it "marks the keys a class-level @JsonIgnoreProperties names as JSON-ignored, unless allowSetters keeps them" do
+      source = <<-JAVA
+        @JsonIgnoreProperties({"secret", "internalNote"})
+        class ItemDto {
+            public String name;
+            public String secret;
+            public String internalNote;
+        }
+
+        @JsonIgnoreProperties(value = {"cached_label"}, ignoreUnknown = true)
+        @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
+        class OrderDto {
+            public String title;
+            public String cachedLabel;
+        }
+
+        @JsonIgnoreProperties("token")
+        record LoginDto(String user, String token) {}
+
+        @JsonIgnoreProperties(value = {"password"}, allowSetters = true)
+        class SignupDto {
+            public String user;
+            public String password;
+        }
+        JAVA
+
+      fields = Noir::TreeSitterJavaParameterExtractor.extract_class_fields(source)
+      fields["ItemDto"].select(&.json_ignored?).map(&.name).should eq(["secret", "internalNote"])
+      fields["OrderDto"].select(&.json_ignored?).map(&.name).should eq(["cachedLabel"])
+      fields["LoginDto"].select(&.json_ignored?).map(&.name).should eq(["token"])
+      fields["SignupDto"].select(&.json_ignored?).map(&.name).should eq([] of String)
+    end
+
+    it "marks a @JsonProperty(access = READ_ONLY) property as JSON-ignored, but not a WRITE_ONLY one" do
+      source = <<-JAVA
+        class ItemDto {
+            public String title;
+            @JsonProperty(access = JsonProperty.Access.READ_ONLY)
+            public String stamp;
+            @JsonProperty(value = "pin", access = Access.WRITE_ONLY)
+            public String pin;
+            private String revision;
+            @JsonProperty(access = JsonProperty.Access.READ_ONLY)
+            public String getRevision() { return revision; }
+            private String label;
+            @JsonProperty(access = JsonProperty.Access.READ_ONLY)
+            public void setLabel(String label) { this.label = label; }
+        }
+
+        record OrderDto(String name, @JsonProperty(access = JsonProperty.Access.READ_ONLY) String stamp) {}
+        JAVA
+
+      fields = Noir::TreeSitterJavaParameterExtractor.extract_class_fields(source)
+      fields["ItemDto"].select(&.json_ignored?).map(&.name).should eq(["stamp", "revision", "label"])
+      # The READ_ONLY setter is still a setter for form binding.
+      fields["ItemDto"].find { |field| field.name == "label" }.try(&.has_setter?).should be_true
+      fields["OrderDto"].select(&.json_ignored?).map(&.name).should eq(["stamp"])
+    end
   end
 
   describe ".extract_consumes_from" do
@@ -361,6 +420,106 @@ describe Noir::TreeSitterJavaParameterExtractor do
         .map(&.name).should eq(["nick_name", "age"])
       method_params(controller, "ProfileController", "form", "POST", "form", class_fields)
         .map(&.name).should eq(["displayName", "email", "age"])
+    end
+
+    it "names a primitive boolean isX field by its bean property x" do
+      # Lombok and hand-written accessors for `boolean isPaid` are
+      # `isPaid()` / `setPaid()`, so Jackson and WebDataBinder bind `paid`.
+      # A `Boolean` wrapper gets `getIsGift()` / `setIsGift()`, and
+      # `@JsonProperty` names the JSON key itself. `@Value` has no setters:
+      # its constructor binds the field name. An acronym (`isURL`) keeps
+      # its name, as `Introspector.decapitalize` would not lowercase it.
+      dto_source = <<-JAVA
+        import lombok.Data;
+        import com.fasterxml.jackson.annotation.JsonProperty;
+        @Data
+        class Order {
+            private boolean isPaid;
+            private Boolean isGift;
+            @JsonProperty("isPinned") private boolean isPinned;
+            private boolean active;
+            private boolean isURL;
+        }
+        @Value
+        class Badge {
+            boolean isActive;
+            String label;
+        }
+        class Item {
+            private boolean isHidden;
+            private boolean isFeatured;
+            public boolean isHidden() { return isHidden; }
+            public void setHidden(boolean v) { isHidden = v; }
+            public void setIsFeatured(boolean v) { isFeatured = v; }
+        }
+        JAVA
+      class_fields = Noir::TreeSitterJavaParameterExtractor.extract_class_fields(dto_source)
+
+      controller = <<-JAVA
+        class DemoController {
+            @PostMapping("/orders")
+            public String add(@RequestBody Order req) { return ""; }
+            @GetMapping("/orders")
+            public String list(Order req) { return ""; }
+            @GetMapping("/items")
+            public String items(Item req) { return ""; }
+            @PostMapping("/badges")
+            public String badges(@RequestBody Badge req) { return ""; }
+            @GetMapping("/badges")
+            public String findBadges(Badge req) { return ""; }
+        }
+        JAVA
+
+      method_params(controller, "DemoController", "add", "POST", "json", class_fields)
+        .map(&.name).should eq(["paid", "isGift", "isPinned", "active", "isURL"])
+      method_params(controller, "DemoController", "list", "GET", nil, class_fields)
+        .map(&.name).should eq(["paid", "isGift", "isPinned", "active", "isURL"])
+      method_params(controller, "DemoController", "items", "GET", nil, class_fields)
+        .map(&.name).should eq(["hidden", "isFeatured"])
+      method_params(controller, "DemoController", "badges", "POST", "json", class_fields)
+        .map(&.name).should eq(["isActive", "label"])
+      method_params(controller, "DemoController", "findBadges", "GET", nil, class_fields)
+        .map(&.name).should eq(["isActive", "label"])
+    end
+
+    it "resolves a qualified nested DTO type to the nested class it names" do
+      dto_source = <<-JAVA
+        public class UserDto {
+            public static class Request { public String userName; public String email; }
+        }
+        public class OrderDto {
+            public static class Request { public Long itemId; public int quantity; }
+        }
+        public class Model { public String secret; }
+        JAVA
+      class_fields = Noir::TreeSitterJavaParameterExtractor.extract_class_fields(dto_source)
+
+      controller = <<-JAVA
+        class DemoController {
+            @PostMapping("/users")
+            public String users(@RequestBody UserDto.Request req) { return ""; }
+            @PostMapping("/orders")
+            public String orders(@RequestBody OrderDto.Request req) { return ""; }
+            @PostMapping("/orders/bulk")
+            public String bulk(@RequestBody List<OrderDto.Request> reqs) { return ""; }
+            @GetMapping("/orders/search")
+            public String search(OrderDto.Request req) { return ""; }
+            @GetMapping("/model")
+            public String model(org.example.Model model) { return ""; }
+        }
+        JAVA
+
+      method_params(controller, "DemoController", "users", "POST", "json", class_fields)
+        .map(&.name).should eq(["userName", "email"])
+      method_params(controller, "DemoController", "orders", "POST", "json", class_fields)
+        .map(&.name).should eq(["itemId", "quantity"])
+      method_params(controller, "DemoController", "bulk", "POST", "json", class_fields)
+        .map(&.name).should eq(["itemId", "quantity"])
+      method_params(controller, "DemoController", "search", "GET", nil, class_fields)
+        .map { |p| {p.name, p.param_type} }.should eq([{"itemId", "query"}, {"quantity", "query"}])
+      # A fully-qualified framework type does not bind a project class
+      # that only shares its simple name.
+      method_params(controller, "DemoController", "model", "GET", nil, class_fields).should be_empty
     end
   end
 
@@ -598,7 +757,8 @@ describe Noir::TreeSitterJavaParameterExtractor do
             public void d(String plain, @RequestBody Body body) {}
         }
         JAVA
-      {"a" => {"flag", "query"}, "c" => {"X-T", "header"}, "g" => {"sid", "cookie"}, "d" => {"plain", "form"}}.each do |method, first|
+      # `plain` binds implicitly; next to a JSON body it can only be query (#3271).
+      {"a" => {"flag", "query"}, "c" => {"X-T", "header"}, "g" => {"sid", "cookie"}, "d" => {"plain", "query"}}.each do |method, first|
         params = method_params(source, "C", method, "POST", nil, class_fields)
         params.map { |p| {p.name, p.param_type} }.should eq([first, {"email", "json"}, {"password", "json"}])
       end
@@ -618,7 +778,7 @@ describe Noir::TreeSitterJavaParameterExtractor do
       ])
     end
 
-    it "still lets a method-level consumes form pin a later @RequestBody" do
+    it "does not invent a form field for a raw string body" do
       source = <<-JAVA
         class C {
             @PostMapping(value = "/f", consumes = MediaType.APPLICATION_FORM_URLENCODED_VALUE)
@@ -627,7 +787,25 @@ describe Noir::TreeSitterJavaParameterExtractor do
         JAVA
       no_fields = Hash(String, Array(Noir::TreeSitterJavaParameterExtractor::FieldInfo)).new
       params = method_params(source, "C", "f", "POST", "form", no_fields)
-      params.map { |p| {p.name, p.param_type} }.should eq([{"flag", "query"}, {"body", "form"}])
+      params.map { |p| {p.name, p.param_type} }.should eq([{"flag", "query"}])
+    end
+
+    it "infers literal keys read from a Jackson JsonNode parsed from a raw body" do
+      source = <<-JAVA
+        import com.fasterxml.jackson.databind.JsonNode;
+        import com.fasterxml.jackson.databind.ObjectMapper;
+        class C {
+            ObjectMapper mapper = new ObjectMapper();
+            @PostMapping("/f")
+            public void f(@RequestBody String jsonBody) throws Exception {
+                JsonNode data = mapper.readTree(jsonBody);
+                data.get("paymentKey").asText();
+            }
+        }
+        JAVA
+      no_fields = Hash(String, Array(Noir::TreeSitterJavaParameterExtractor::FieldInfo)).new
+      params = method_params(source, "C", "f", "POST", "json", no_fields)
+      params.map { |p| {p.name, p.param_type} }.should eq([{"paymentKey", "json"}])
     end
   end
 

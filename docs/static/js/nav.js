@@ -27,43 +27,77 @@
   var toggle = document.getElementById("drawerToggle");
   var scrim = document.getElementById("drawerScrim");
   var sidebar = document.getElementById("sidebar");
+  var current = document.querySelector('.docs-sidebar a[aria-current="page"]');
+  var mobile = window.matchMedia("(max-width: 900px)");
+  var background = document.querySelectorAll(".skip-link, main, .site-footer, .docs-toc");
 
   function setDrawer(open) {
     if (open) root.setAttribute("data-drawer", "open");
     else root.removeAttribute("data-drawer");
-    if (toggle) toggle.setAttribute("aria-expanded", String(open));
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.setAttribute("aria-label", open ? toggle.dataset.closeLabel : toggle.dataset.openLabel);
+    sidebar.inert = mobile.matches && !open;
+    background.forEach(function (el) { el.inert = open; });
+    if (open) {
+      var first = current && current.getClientRects().length ? current : sidebar.querySelector("summary, a");
+      if (first) first.focus();
+    }
+  }
+
+  function closeDrawer() {
+    if (!root.hasAttribute("data-drawer")) return;
+    setDrawer(false);
+    toggle.focus();
   }
 
   if (toggle && sidebar) {
     setDrawer(false);
+    mobile.addEventListener("change", function () { setDrawer(false); });
     toggle.addEventListener("click", function () {
-      var open = root.getAttribute("data-drawer") !== "open";
-      setDrawer(open);
-      if (open) {
-        var first = sidebar.querySelector("a, button");
-        if (first) first.focus();
-      }
+      if (root.hasAttribute("data-drawer")) closeDrawer();
+      else setDrawer(true);
     });
+    if (scrim) scrim.addEventListener("click", closeDrawer);
+    document.addEventListener("keydown", function (e) {
+      if (e.key === "Escape" && !document.querySelector("dialog[open]")) closeDrawer();
+    });
+    document.getElementById("searchTrigger").addEventListener("click", closeDrawer);
   }
-  if (scrim) scrim.addEventListener("click", function () { setDrawer(false); });
 
-  document.addEventListener("keydown", function (e) {
-    if (e.key === "Escape" && root.getAttribute("data-drawer") === "open") {
-      setDrawer(false);
-      if (toggle) toggle.focus();
-    }
-  });
+  // Keep auto-generated child links only when the introduction omits them.
+  var list = document.querySelector(".section-list");
+  if (list) {
+    var described = new Set();
+    document.querySelectorAll(".prose a[href]").forEach(function (a) { described.add(a.href); });
+    list.querySelectorAll("a").forEach(function (a) {
+      if (described.has(a.href)) a.closest("li").remove();
+    });
+    if (!list.children.length) list.remove();
+  }
 
   /* ---- Sidebar ----------------------------------------------------------- */
-  /* No collapse handler: the groups are <details>/<summary>, so the browser
-     does the disclosure, keyboard handling and accessible state on its own,
-     and it keeps working with JavaScript disabled.
+  // Keep one version literal for the release script in partials/nav.html.
+  var release = document.querySelector(".docs-release");
+  if (release) {
+    var version = document.createElement("b");
+    version.textContent = document.querySelector(".header-version").textContent;
+    release.querySelector("span").before(version);
+  }
 
-     Which branch starts open is decided server-side in sidebar.html, so the tree
-     never renders fully expanded and then snaps shut. Nothing to do here but
-     bring the current page into view when the open branch is taller than the
-     rail. */
-  var current = document.querySelector('.docs-sidebar a[aria-current="page"]');
+  // The chapter is rendered with the heading. Add a nested overview only
+  // when the current page is inside a subgroup.
+  var subgroup = current && current.closest(".sidebar-subgroup");
+  if (subgroup) {
+    var parent = subgroup.querySelector(".sidebar-sub a");
+    if (parent && parent !== current) {
+      var trail = document.querySelector(".docs-breadcrumb");
+      var link = parent.cloneNode(false);
+      link.textContent = subgroup.querySelector("summary span").textContent;
+      link.prepend(trail.querySelector(".ic").cloneNode(true));
+      trail.append(link);
+    }
+  }
+
   if (current && sidebar && current.offsetTop > sidebar.clientHeight) {
     sidebar.scrollTop = current.offsetTop - sidebar.clientHeight / 2;
   }

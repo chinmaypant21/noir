@@ -255,13 +255,6 @@ module Analyzer::Php
       endpoints
     end
 
-    private def attach_handler_callees(endpoint : Endpoint, body : String?, file_path : String, start_line : Int32?)
-      return unless body && start_line
-
-      callees = Noir::PhpCalleeExtractor.callees_for_body(body, file_path, start_line)
-      attach_php_callees(endpoint, callees)
-    end
-
     private def extract_handler_body_with_end(offsets : Noir::CharOffsets, pos : Int32) : Tuple(String?, Int32, Int32?)
       size = offsets.content.size
       return {nil, pos, nil} unless pos < size
@@ -315,13 +308,9 @@ module Analyzer::Php
       return "" if hostname
 
       normalized = route.gsub("[", "").gsub("]", "")
-      normalized = normalized.gsub(/\{(\w+):[^}]+\}/) { |_| "{#{$~[1]}}" }
-      normalized = normalized.gsub(/:([A-Za-z_]\w*)/) { |_| "{#{$~[1]}}" }
+      normalized = Noir::URLPath.normalize(normalized, *Noir::URLPath::BRACE_THEN_COLON, rooted: false)
       normalized = normalized.gsub(/\{[^A-Za-z_][^}]*\}/, "")
-      normalized = "/" + normalized unless normalized.starts_with?("/")
-      normalized = normalized.gsub(/\/+/, "/")
-      normalized = normalized.chomp('/') if normalized.size > 1
-      normalize_php_interpolation(normalized)
+      normalize_php_interpolation(Noir::URLPath.normalize(normalized, collapse: true, trim: true))
     end
 
     private def normalize_laminas_regex_spec(spec : String) : String

@@ -183,8 +183,92 @@ describe "Noir::GoNamedHandler wrapped handlers and callees" do
   end
 end
 
+describe "Noir::GoNamedHandler middleware path params" do
+  it "credits a middleware path read only to a route whose url has the slot" do
+    seen = attributions(<<-GO)
+      package main
+
+      func Auth() fiber.Handler {
+      \treturn func(c *fiber.Ctx) error {
+      \t\t_ = c.Get("Authorization")
+      \t\t_ = c.Query("redirect")
+      \t\t_ = c.Params("userId")
+      \t\treturn c.Next()
+      \t}
+      }
+
+      func ginAuth(c *gin.Context) {
+      \t_ = c.Param("id")
+      \t_ = c.Query("q")
+      }
+
+      func chiAuth(w http.ResponseWriter, r *http.Request) {
+      \t_ = chi.URLParam(r, "slug")
+      \t_ = r.Header.Get("X-Token")
+      }
+
+      func muxAuth(w http.ResponseWriter, r *http.Request) {
+      \t_ = mux.Vars(r)["name"]
+      }
+
+      func listUsers(c *fiber.Ctx) error { return c.SendString("ok") }
+      func getUser(c *fiber.Ctx) error   { return c.SendString(c.Params("userId")) }
+      func sendEmail(c *fiber.Ctx) error { return c.SendString("ok") }
+      func listP(c *gin.Context)         {}
+      func getP(c *gin.Context)          {}
+      func listItems(w http.ResponseWriter, r *http.Request) {}
+      func showItem(w http.ResponseWriter, r *http.Request)  {}
+      func listMux(w http.ResponseWriter, r *http.Request)   {}
+      func showMux(w http.ResponseWriter, r *http.Request)   {}
+
+      // The handler itself reads `team`. No sibling route slots it, so the
+      // read stays: the prefix may be the part noir could not resolve.
+      func only(c *fiber.Ctx) error { return c.SendString(c.Params("team")) }
+
+      func main() {
+      \tr.GET("/v1/users/", Auth(), listUsers)
+      \tr.GET("/v1/users/:userId", Auth(), getUser)
+      \tr.POST("/v1/auth/send-verification-email", Auth(), sendEmail)
+      \tr.GET("/p", ginAuth, listP)
+      \tr.GET("/p/:id", ginAuth, getP)
+      \tr.GET("/items", chiAuth, listItems)
+      \tr.GET("/items/{slug}", chiAuth, showItem)
+      \tr.GET("/mux", muxAuth, listMux)
+      \tr.GET("/mux/{name}", muxAuth, showMux)
+      \tr.GET("/list", only)
+      }
+      GO
+
+    users = seen["/v1/users/"].join
+    users.should contain(%(c.Get("Authorization")))
+    users.should contain(%(c.Query("redirect")))
+    users.should_not contain(%(Params("userId")))
+
+    email = seen["/v1/auth/send-verification-email"].join
+    email.should contain(%(c.Get("Authorization")))
+    email.should_not contain(%(Params("userId")))
+
+    slotted = seen["/v1/users/:userId"].join
+    slotted.should contain(%(Params("userId")))
+    slotted.should contain(%(c.Get("Authorization")))
+
+    seen["/p"].join.should_not contain(%(Param("id")))
+    seen["/p"].join.should contain(%(c.Query("q")))
+    seen["/p/:id"].join.should contain(%(Param("id")))
+
+    seen["/items"].join.should_not contain(%(URLParam(r, "slug")))
+    seen["/items"].join.should contain(%(Header.Get("X-Token")))
+    seen["/items/{slug}"].join.should contain(%(URLParam(r, "slug")))
+
+    seen["/mux"].join.should_not contain(%(Vars(r)["name"]))
+    seen["/mux/{name}"].join.should contain(%(Vars(r)["name"]))
+
+    seen["/list"].join.should contain(%(Params("team")))
+  end
+end
+
 describe "Noir::GoNamedHandler#handler_for" do
-  it "reports the last argument only: a named handler, never a middleware before a closure" do
+  it "reports the last argument only: a named handler or the closure, never a middleware before a closure" do
     source = <<-GO
       package main
 
@@ -203,9 +287,184 @@ describe "Noir::GoNamedHandler#handler_for" do
     routes = Noir::TreeSitterGoRouteExtractor.extract_routes(source)
     named = Noir::GoNamedHandler.new(source, "main.go", routes)
     by_path = routes.to_h { |r| {r.path, named.handler_for(r)} }
-    by_path["/home"].should be_nil
+    by_path["/home"].should eq(Handler.new("closure", "main.go", 4))
     by_path["/items"].try(&.name).should eq("createItem")
     by_path["/items"].try(&.line).should eq(12)
     by_path["/stream"].try(&.name).should eq("stream.serveHTTP()")
+  end
+end
+
+# Exercise the same handler -> map order every Go adapter uses.
+private def handler_endpoints(source : String, path = "app/routes.go", files = Hash(String, String).new,
+                              imports = Hash(String, String).new) : Hash(String, Endpoint)
+  routes = Noir::TreeSitterGoRouteExtractor.extract_routes(source)
+  named = Noir::GoNamedHandler.new(source, path, routes, Noir::GoNamedHandler.scope(files.merge({path => source}), imports))
+  routes.to_h do |route|
+    ep = Endpoint.new(route.path, route.verb)
+    ep.handler = named.handler_for(route)
+    ep.resolution = named.resolution_for(route)
+    {route.path, ep}
+  end
+end
+
+describe "GoNamedHandler handler resolution (#3567)" do
+  it "leaves inline, same-file, same-package and imported function definitions unmarked" do
+    source = <<-GO
+      package app
+      import api "example/api"
+      func routes() {
+          r.GET("/inline", func(c *gin.Context) {})
+          r.GET("/local", local)
+          r.GET("/sibling", sibling)
+          r.GET("/import", api.Show)
+          r.GET("/missing", api.Missing)
+      }
+      func local(c *gin.Context) {}
+      GO
+    eps = handler_endpoints(source, files: {
+      "app/other.go" => "package app\nfunc sibling(c *gin.Context) {}",
+      "api/api.go"   => "package api\nfunc Show(c *gin.Context) {}",
+    }, imports: {"example/api" => "api"})
+    eps.values.count(&.handler).should eq(4)
+    eps.values.compact_map(&.resolution).should be_empty
+  end
+
+  it "follows receiver types in the registering function, across files and imports" do
+    source = <<-GO
+      package app
+      import api "example/api"
+      func routes() {
+          a := &A{}
+          b := new(B)
+          c := api.C{}
+          r.GET("/a", a.Show)
+          r.GET("/b", b.Show)
+          r.GET("/c", c.Show)
+      }
+      func (a *A) Show(c *gin.Context) {}
+      GO
+    eps = handler_endpoints(source, files: {
+      "app/other.go" => "package app\nfunc (b *B) Show(c *gin.Context) {}",
+      "api/api.go"   => "package api\nfunc (c *C) Show(ctx *gin.Context) {}",
+    }, imports: {"example/api" => "api"})
+    eps.values.count(&.handler).should eq(3)
+    eps.values.compact_map(&.resolution).should be_empty
+  end
+
+  it "follows an explicitly typed package variable" do
+    source = <<-GO
+      package app
+      var h *H
+      func routes() { r.GET("/global", h.Show) }
+      func (h *H) Show(c *gin.Context) {}
+      GO
+    ep = handler_endpoints(source)["/global"]
+    ep.handler.should_not be_nil
+    ep.resolution.should be_nil
+  end
+
+  it "marks a receiver name or a type declaration borrowed from another function" do
+    source = <<-GO
+      package app
+      func routes() {
+          r.GET("/name", h.Show)
+          r.GET("/package", b.Other)
+          r.GET("/untyped-package", z.Last)
+      }
+      func (h *A) Show(c *gin.Context) {}
+      func elsewhere() { b := &B{} }
+      GO
+    eps = handler_endpoints(source, files: {
+      "app/other.go" => "package app\nfunc (b *B) Other(c *gin.Context) {}\nfunc (z *Z) Last(c *gin.Context) {}",
+    })
+    eps.values.each do |ep|
+      ep.handler.should_not be_nil
+      ep.resolution.should eq({"handler" => "heuristic"})
+    end
+  end
+
+  it "marks an imported receiver type borrowed by name from another function" do
+    source = <<-GO
+      package app
+      import api "example/api"
+      func routes() { r.GET("/guess", h.Show) }
+      func elsewhere(h *api.H) {}
+      GO
+    ep = handler_endpoints(source, files: {
+      "api/api.go" => "package api\nfunc (h *H) Show(c *gin.Context) {}",
+    }, imports: {"example/api" => "api"})["/guess"]
+    ep.handler.should eq(Handler.new("h.Show", "api/api.go", 2))
+    ep.resolution.should eq({"handler" => "heuristic"})
+  end
+
+  it "keeps two handlers on the same source row separate" do
+    source = <<-GO
+      package app
+      func routes() { r.GET("/guess", auth(show)); r.GET("/read", show) }
+      func show(c *gin.Context) {}
+      GO
+    eps = handler_endpoints(source)
+    eps["/guess"].resolution.should eq({"handler" => "heuristic"})
+    eps["/read"].resolution.should be_nil
+  end
+
+  it "marks wrapper shape and proximity bindings, preserving the prefix claim" do
+    source = <<-GO
+      package app
+      func routes(base string) {
+          h := func(c *gin.Context) {}
+          bound := factory("x")
+          r.GET("/wrapped", auth(show))
+          r.GET(base+"/closure", h)
+          r.GET("/bound", bound)
+          r.GET("/absent", auth(missing))
+      }
+      func show(c *gin.Context) {}
+      func factory(s string) gin.HandlerFunc {
+          return func(c *gin.Context) {}
+      }
+      GO
+    eps = handler_endpoints(source)
+    ["/wrapped", "/bound"].each { |url| eps[url].resolution.should eq({"handler" => "heuristic"}) }
+    eps["/closure"].resolution.should eq({"prefix" => "unresolved", "handler" => "heuristic"})
+    eps["/absent"].handler.should be_nil
+    eps["/absent"].resolution.should be_nil
+  end
+
+  it "follows a factory's returned closure or typed method, but marks a factory body used as the handler" do
+    source = <<-GO
+      package app
+      func routes() {
+          r.GET("/closure", factory("x"))
+          r.GET("/noargs", factory0())
+          r.GET("/method", methodFactory())
+          r.GET("/method-args", methodFactoryArg("x"))
+          r.GET("/body", unknown())
+          r.GET("/applied", auth(store)(factory("x")))
+          r.GET("/wrapped-call", auth(factory("x")))
+      }
+      func factory(s string) gin.HandlerFunc {
+          return func(c *gin.Context) {}
+      }
+      func factory0() gin.HandlerFunc {
+          return func(c *gin.Context) {}
+      }
+      func methodFactory() http.Handler {
+          h := &H{}
+          return http.HandlerFunc(h.serve)
+      }
+      func methodFactoryArg(s string) http.Handler {
+          h := new(H)
+          return h.serve
+      }
+      func (h *H) serve(c *gin.Context) {}
+      func unknown() gin.HandlerFunc { return nil }
+      GO
+    eps = handler_endpoints(source)
+    ["/closure", "/noargs", "/method", "/method-args"].each do |url|
+      eps[url].handler.should_not be_nil
+      eps[url].resolution.should be_nil
+    end
+    ["/body", "/applied", "/wrapped-call"].each { |url| eps[url].resolution.should eq({"handler" => "heuristic"}) }
   end
 end

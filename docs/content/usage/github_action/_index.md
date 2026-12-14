@@ -6,7 +6,9 @@ sort_by = "weight"
 
 +++
 
+{% mascot(mood="checklist") %}
 Run OWASP Noir in GitHub Actions for endpoint discovery and optional passive security scanning during CI.
+{% end %}
 
 ## Quick Start
 
@@ -27,13 +29,14 @@ jobs:
         uses: owasp-noir/noir@main
         with:
           base_path: '.'
+          output_file: 'noir-results.json'
 
       - name: Display results
-        run: echo '${{ steps.noir.outputs.endpoints }}' | jq .
+        run: jq . noir-results.json
 ~~~
 
 - `base_path`: Directory to analyze (`-b/--base-path`)
-- `endpoints`: The JSON result, for later steps to process
+- `output_file`: Report path relative to the workspace, which later steps read
 
 ## Inputs
 
@@ -43,17 +46,20 @@ jobs:
 | `url` | Base URL for endpoints (equivalent to `-u/--url`) | No | `` |
 | `format` | Output format (`plain`, `yaml`, `json`, `jsonl`, `markdown-table`, `curl`, `httpie`, `oas2`, `oas3`, etc.) | No | `json` |
 | `output_file` | Write results to a file (equivalent to `-o/--output`) | No | `` |
-| `techs` | Technologies to include (equivalent to `-t/--techs`) | No | `` |
+| `techs` | Add comma-separated technologies to those automatically detected (`-t/--techs`) | No | `` |
+| `only_techs` | Restrict automatic detection to comma-separated technologies (`--only-techs`) | No | `` |
 | `exclude_techs` | Technologies to exclude (`--exclude-techs`) | No | `` |
+| `exclude_path` | Skip files and directories matching comma-separated globs relative to `base_path` (`--exclude-path`) | No | `` |
 | `passive_scan` | Enable passive security scan (`-P/--passive-scan`) | No | `false` |
 | `passive_scan_severity` | Minimum severity for passive scan (`critical`, `high`, `medium`, `low`) | No | `high` |
 | `use_all_taggers` | Enable all taggers (`-T/--use-all-taggers`) | No | `false` |
 | `use_taggers` | Enable specific taggers (`--use-taggers`) | No | `` |
-| `include_path` | Add source file paths to `plain` output; JSON always has them (`--include-path`) | No | `false` |
+| `tagger_rules` | Load custom YAML tag rules from one file or directory relative to the workspace (`--tagger-rules`) | No | `` |
+| `include_path` | Add source file paths to `plain` output; JSON always has them (`--include path`) | No | `false` |
 | `verbose` | Verbose output (`--verbose`) | No | `false` |
 | `debug` | Debug output (`-d/--debug`) | No | `false` |
 | `concurrency` | Concurrency level (`--concurrency`) | No | `` |
-| `exclude_codes` | Exclude HTTP response codes (comma‑separated) (`--exclude-codes`) | No | `` |
+| `exclude_codes` | Exclude HTTP response codes (comma-separated) (`--exclude-codes`) | No | `` |
 | `status_codes` | Display HTTP status codes for discovered endpoints (`--status-codes`) | No | `false` |
 | `ai_provider` | AI provider prefix or full custom URL (`--ai-provider`) | No | `` |
 | `ai_model` | AI model name (`--ai-model`) | No | `` |
@@ -65,12 +71,13 @@ jobs:
 | `export_webhook` | POST endpoint catalog as JSON to a webhook URL (`--export-webhook`) | No | `` |
 | `diff_path` | Old code version path for diff analysis (`--diff-path`) | No | `` |
 | `diff_ref` | Git revision to diff the checkout against, e.g. the pull request base; fetched if the checkout lacks it (`--diff-ref`) | No | `` |
-| `fail_on` | Fail the step (exit code `3`) when the diff has any of `added`, `removed`, `changed`, `auth-removed` (`--fail-on`) | No | `` |
+| `fail_on` | Fail the step (exit code `3`) when the diff has any of `added`, `removed`, `changed`, `auth-removed`, `access-widened` (`--fail-on`) | No | `` |
 | `no_log` | Hide execution logs and show only results (`--no-log`) | No | `true` |
 
 **Notes:**
 - Pass boolean options as strings (`'true'`/`'false'`).
 - `output_file` is relative to the workspace. Set it when a later step needs the report file. The step outputs are filled either way.
+- Pass `ai_key` and any URL that carries credentials (`url`, `ai_provider`, `probe_via`, `export_es`, `export_webhook`) from GitHub Secrets, e.g. `export_es: ${{ secrets.NOIR_ES_URL }}`. Before the action runs, the runner prints its inputs in the step's `env:` block and masks only values that come from `secrets.*`. The action hides these credentials in its own command line and error messages, except in `url`, which it prints as given. It cannot reach that block.
 - `status_codes`, `exclude_codes`, `probe` and `probe_via` need `url`. Without it the scan stops with an error.
 - With `jsonl`, the outputs below fold the lines into the same single document `json` produces.
 
@@ -81,14 +88,21 @@ jobs:
 | `endpoints` | The full Noir result document (`{"endpoints":[...],"passive_results":[...],"errors":[...]}`) when `format` is `json` or `jsonl`. Empty for other formats |
 | `passive_results` | A JSON array of passive-scan findings when `format` is `json` or `jsonl`. `[]` when passive scan is off, found nothing, or the format is anything else |
 
-Consuming outputs:
+Consuming results. Set a workspace-relative `output_file` and have later steps read that file. Don't write the output expressions into `run:`: the outputs carry text from the scanned code and from tag descriptions, so one single quote (built-in tag descriptions say "another user's") closes an `echo '...'` early and fails the step, and on an untrusted pull request a crafted value can run commands on the runner. Passing them through `env:` avoids that, but a large report can exceed Linux's per-variable limit (about 128 KiB) and fail the step:
 
 ~~~yaml
+- name: Run OWASP Noir
+  id: noir
+  uses: owasp-noir/noir@main
+  with:
+    base_path: '.'
+    output_file: 'noir-results.json'
+
 - name: Count endpoints
-  run: echo '${{ steps.noir.outputs.endpoints }}' | jq '.endpoints | length'
+  run: jq '.endpoints | length' noir-results.json
 
 - name: Show passive issues (if enabled)
-  run: echo '${{ steps.noir.outputs.passive_results }}' | jq '. | length'
+  run: jq '.passive_results | length' noir-results.json
 ~~~
 
 ## Examples
@@ -120,16 +134,30 @@ jobs:
       - name: Process Results
         run: |
           echo "Endpoints discovered:"
-          echo '${{ steps.noir.outputs.endpoints }}' | jq '.endpoints | length'
+          jq '.endpoints | length' noir-results.json
 
           echo "Passive scan findings:"
-          echo '${{ steps.noir.outputs.passive_results }}' | jq '. | length'
+          jq '.passive_results | length' noir-results.json
 
       - name: Save detailed results
         uses: actions/upload-artifact@v4
         with:
           name: noir-security-results
           path: noir-results.json
+~~~
+
+### Scan With Custom Scope
+
+This example limits automatic detection to Express and FastAPI, skips dependency directories under `src`, and loads custom rules from the workspace's `.github/noir/taggers` directory. Custom rules run without `use_all_taggers`.
+
+~~~yaml
+- name: Run OWASP Noir with custom scope
+  uses: owasp-noir/noir@main
+  with:
+    base_path: 'src'
+    only_techs: 'js_express,python_fastapi'
+    exclude_path: 'vendor,node_modules'
+    tagger_rules: '.github/noir/taggers'
 ~~~
 
 ### Monorepo Matrix
@@ -268,6 +296,6 @@ Status codes come from live requests, so `url` must point at a running instance 
 
 ## Implementation Notes
 
-- The action runs the `ghcr.io/owasp-noir/noir` Docker image. The image tag follows the ref you pin: `@v1.4.0` uses `1.4.0`, `@main` uses `main`, and a commit SHA uses `latest`. If the tag can't be pulled (for example, a branch with no published image), the action falls back to `latest` with a warning.
+- The action runs the `ghcr.io/owasp-noir/noir` Docker image. The image tag follows the ref you pin: `@v1.4.0` uses `1.4.0`, `@main` uses `main`, and a commit SHA uses `latest`. If the tag can't be pulled (for example, a branch with no published image), the action falls back to `latest` with a warning. The `main` image is rebuilt by a nightly job, so with `@main` an analyzer change is normally available after the next nightly build.
 - Each input maps to one CLI flag.
 - See supported technologies: `noir list techs`

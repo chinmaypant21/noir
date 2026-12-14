@@ -53,7 +53,9 @@ class LLMEndpointOptimizer < EndpointOptimizer
     # sibling endpoints with the first match.
     candidate_indexes = [] of Int32
     endpoints.each_with_index do |endpoint, i|
-      candidate_indexes << i if ai_only?(endpoint) && has_non_standard_patterns(endpoint)
+      # The model sees only the URL here. A static contribution already
+      # establishes the route spelling, so only AI-only rows are eligible.
+      candidate_indexes << i if endpoint.details.ai_only? && has_non_standard_patterns(endpoint)
     end
 
     if candidate_indexes.empty?
@@ -73,11 +75,11 @@ class LLMEndpointOptimizer < EndpointOptimizer
     # would replace distinct routes with duplicates. Keep the original URL.
     # Checked here, in candidate order, so the winner does not depend on
     # which request finished first.
-    taken = endpoints.map { |endpoint| {endpoint.method, endpoint.url} }.to_set
+    taken = endpoints.map { |endpoint| {endpoint.method, endpoint.url, endpoint.details.origin_identity} }.to_set
     candidate_indexes.each_with_index do |idx, i|
       original = final_endpoints[idx]
       optimized = results[i]
-      if optimized.url != original.url && !taken.add?({optimized.method, optimized.url})
+      if optimized.url != original.url && !taken.add?({optimized.method, optimized.url, optimized.details.origin_identity})
         @logger.debug_sub "  - URL rewrite #{original.url} → #{optimized.url} rejected: collides with another endpoint"
         optimized.url = original.url
       end
@@ -107,14 +109,6 @@ class LLMEndpointOptimizer < EndpointOptimizer
       end
     end
     results
-  end
-
-  # Only routes the AI analyzer alone reported. A static analyzer read the
-  # route out of the code; the model only sees the URL, so it cannot know
-  # which spelling is real and a rewrite can only make it wrong.
-  private def ai_only?(endpoint : Endpoint) : Bool
-    details = endpoint.details
-    details.technology == "ai" && details.technologies.all?("ai")
   end
 
   # Check if an endpoint has non-standard patterns that could benefit from LLM optimization

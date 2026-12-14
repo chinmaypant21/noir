@@ -1,0 +1,35 @@
+{
+    "name": "@owasp-noir/noir",
+    "version": "1.6.0",
+    "description": "OWASP Noir CLI",
+    "license": "MIT",
+    "homepage": "https://owasp-noir.github.io/noir/",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/owasp-noir/noir.git",
+        "directory": "packaging/npm"
+    },
+    "bugs": {
+        "url": "https://github.com/owasp-noir/noir/issues"
+    },
+    "bin": {
+        "noir": "noir.js"
+    },
+    "scripts": {
+        "postinstall": "node install.js",
+        "prepack": "cp ../../LICENSE LICENSE",
+        "prepublishOnly": "node write-checksums.js --check"
+    },
+    "files": [
+        "assets.js",
+        "checksums.json",
+        "install.js",
+        "noir.js"
+    ],
+    "publishConfig": {
+        "access": "public"
+    },
+    "engines": {
+        "node": ">=20"
+    }
+}

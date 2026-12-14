@@ -21,16 +21,6 @@ module Analyzer::Specification
       server_base_path(servers.as_a.compact_map { |server_obj| server_url_yaml(server_obj) if server_obj.as_h? })
     end
 
-    # A path item's or operation's own `servers`, which replace the
-    # enclosing ones, or `fallback` when it declares none usable.
-    private def scoped_base_path(servers : (JSON::Any | YAML::Any)?, fallback : String) : String
-      return fallback unless list = servers.try(&.as_a?)
-      urls = list.compact_map do |server_obj|
-        server_obj.is_a?(JSON::Any) ? (server_url_json(server_obj) if server_obj.as_h?) : (server_url_yaml(server_obj) if server_obj.as_h?)
-      end
-      urls.any? { |url| (server_url_path(url) rescue nil) } ? server_base_path(urls) : fallback
-    end
-
     # Maps an OAS3 request-body content type to a Noir param type.
     private def param_type_for_content(content_type : String) : String?
       media_type = content_type.split(';', 2).first.strip.downcase
@@ -48,32 +38,15 @@ module Analyzer::Specification
       end
     end
 
-    private def server_url_yaml(server_obj : YAML::Any) : String
-      url = server_obj[YAML::Any.new("url")]?.try(&.as_s?) || ""
-      if variables_node = server_obj[YAML::Any.new("variables")]?
-        if variables = variables_node.as_h?
-          variables.each do |name, variable_obj|
-            default = variable_obj.as_h?.try(&.[YAML::Any.new("default")]?).try(&.as_s?)
-            url = url.gsub("{#{name}}", default) if default
-          end
-        end
-      end
-      url
-    end
-
     # Walks an OAS3 schema, emitting one Param per top-level property.
     # Follows `$ref` and flattens `allOf` so referenced/composed schemas
     # surface their members.
-    private def collect_schema_props_json(doc : SpecDoc(JSON::Any), schema : JSON::Any, param_type : String, params : Array(Param), seen : Set(String) = Set(String).new)
+    private def collect_schema_props_json(doc : SpecDoc(JSON::Any), schema : JSON::Any, param_type : String, params : Array(Param), seen : Set(String) = Set(String).new, schema_ref : String? = nil)
       # JSON Schema allows boolean `items` etc.; a scalar node makes the
       # `["..."]?` subscripts below raise "Expected Hash".
       return unless schema.as_h?
       if ref = schema["$ref"]?.try(&.as_s?)
-        return unless seen.add?(ref_key(doc, ref))
-        if resolved = resolve_ref_json(doc, ref)
-          node, ref_doc = resolved
-          collect_schema_props_json(ref_doc, node, param_type, params, seen)
-        end
+        follow_schema_ref_json(doc, ref, param_type, params, seen)
         return
       end
 
@@ -82,8 +55,10 @@ module Analyzer::Specification
       end
 
       if props = schema["properties"]?.try(&.as_h?)
-        props.each do |name, _|
-          add_param(params, name.to_s, param_type)
+        props.each do |name, prop|
+          next if read_only_property?(prop)
+          add_param(params, name.to_s, param_type, schema: request_schema(doc, prop, param_type),
+            required: schema["required"]?.try(&.as_a?).try(&.any? { |entry| entry.as_s? == name.to_s }) || false)
         end
       end
 
@@ -98,19 +73,17 @@ module Analyzer::Specification
       if any_of = schema["anyOf"]?.try(&.as_a?)
         any_of.each { |s| collect_schema_props_json(doc, s, param_type, params, seen) }
       end
+
+      collect_discriminator_subtypes_json(doc, schema, param_type, params, seen, schema_ref)
     end
 
-    private def collect_schema_props_yaml(doc : SpecDoc(YAML::Any), schema : YAML::Any, param_type : String, params : Array(Param), seen : Set(String) = Set(String).new)
+    private def collect_schema_props_yaml(doc : SpecDoc(YAML::Any), schema : YAML::Any, param_type : String, params : Array(Param), seen : Set(String) = Set(String).new, schema_ref : String? = nil)
       # JSON Schema allows boolean `items` etc.; a scalar node makes the
       # `[...]?` subscripts below raise "Expected Hash".
       return unless schema.as_h?
       if ref_node = schema[YAML::Any.new("$ref")]?
         if ref = ref_node.as_s?
-          return unless seen.add?(ref_key(doc, ref))
-          if resolved = resolve_ref_yaml(doc, ref)
-            node, ref_doc = resolved
-            collect_schema_props_yaml(ref_doc, node, param_type, params, seen)
-          end
+          follow_schema_ref_yaml(doc, ref, param_type, params, seen)
         end
         return
       end
@@ -121,8 +94,10 @@ module Analyzer::Specification
 
       if props_node = schema[YAML::Any.new("properties")]?
         if props = props_node.as_h?
-          props.each do |name, _|
-            add_param(params, name.to_s, param_type)
+          props.each do |name, prop|
+            next if read_only_property?(prop)
+            add_param(params, name.to_s, param_type, schema: request_schema(doc, prop, param_type),
+              required: schema["required"]?.try(&.as_a?).try(&.any? { |entry| entry.as_s? == name.to_s }) || false)
           end
         end
       end
@@ -142,6 +117,123 @@ module Analyzer::Specification
       if any_of_node = schema[YAML::Any.new("anyOf")]?
         if any_of = any_of_node.as_a?
           any_of.each { |s| collect_schema_props_yaml(doc, s, param_type, params, seen) }
+        end
+      end
+
+      collect_discriminator_subtypes_yaml(doc, schema, param_type, params, seen, schema_ref)
+    end
+
+    # `seen` is the same set `$ref` walks already use. A mapping target that
+    # `allOf`s back to this schema, or a mapping that names a schema the
+    # implicit scan would also find, stops on the second visit.
+    private def follow_schema_ref_json(doc : SpecDoc(JSON::Any), ref : String, param_type : String, params : Array(Param), seen : Set(String)) : Nil
+      return unless seen.add?(ref_key(doc, ref))
+      return unless resolved = resolve_ref_json(doc, ref)
+      node, ref_doc = resolved
+      collect_schema_props_json(ref_doc, node, param_type, params, seen, ref)
+    end
+
+    private def follow_schema_ref_yaml(doc : SpecDoc(YAML::Any), ref : String, param_type : String, params : Array(Param), seen : Set(String)) : Nil
+      return unless seen.add?(ref_key(doc, ref))
+      return unless resolved = resolve_ref_yaml(doc, ref)
+      node, ref_doc = resolved
+      collect_schema_props_yaml(ref_doc, node, param_type, params, seen, ref)
+    end
+
+    private def collect_discriminator_subtypes_json(doc : SpecDoc(JSON::Any), schema : JSON::Any, param_type : String, params : Array(Param), seen : Set(String), schema_ref : String?) : Nil
+      return unless disc = schema["discriminator"]?.try(&.as_h?)
+      mapped = [] of String
+      if mapping = disc["mapping"]?.try(&.as_h?)
+        mapping.each_value do |target|
+          next unless ref = target.as_s?
+          mapped << ref
+          follow_schema_ref_json(doc, ref, param_type, params, seen)
+        end
+      end
+      return unless base = schema_ref
+      implicit_subtype_refs_json(doc, base, mapped).each do |ref|
+        follow_schema_ref_json(doc, ref, param_type, params, seen)
+      end
+    end
+
+    private def collect_discriminator_subtypes_yaml(doc : SpecDoc(YAML::Any), schema : YAML::Any, param_type : String, params : Array(Param), seen : Set(String), schema_ref : String?) : Nil
+      return unless disc = schema[YAML::Any.new("discriminator")]?.try(&.as_h?)
+      mapped = [] of String
+      if mapping = disc[YAML::Any.new("mapping")]?.try(&.as_h?)
+        mapping.each_value do |target|
+          next unless ref = target.as_s?
+          mapped << ref
+          follow_schema_ref_yaml(doc, ref, param_type, params, seen)
+        end
+      end
+      return unless base = schema_ref
+      implicit_subtype_refs_yaml(doc, base, mapped).each do |ref|
+        follow_schema_ref_yaml(doc, ref, param_type, params, seen)
+      end
+    end
+
+    private def implicit_subtype_refs_json(doc : SpecDoc(JSON::Any), base_ref : String, mapped : Array(String)) : Array(String)
+      refs = [] of String
+      return refs unless schemas = doc.root["components"]?.try(&.["schemas"]?).try(&.as_h?)
+      base = schema_pointer(base_ref)
+      return refs if base.empty?
+      schemas.each do |name, schema|
+        ref = "#/components/schemas/#{name}"
+        next if mapped.any? { |item| schema_pointer(item) == schema_pointer(ref) }
+        next unless json_allof_refs?(schema, base)
+        refs << ref
+      end
+      refs
+    end
+
+    private def implicit_subtype_refs_yaml(doc : SpecDoc(YAML::Any), base_ref : String, mapped : Array(String)) : Array(String)
+      refs = [] of String
+      return refs unless schemas = doc.root[YAML::Any.new("components")]?.try(&.[YAML::Any.new("schemas")]?).try(&.as_h?)
+      base = schema_pointer(base_ref)
+      return refs if base.empty?
+      schemas.each do |name, schema|
+        ref = "#/components/schemas/#{name}"
+        next if mapped.any? { |item| schema_pointer(item) == schema_pointer(ref) }
+        next unless yaml_allof_refs?(schema, base)
+        refs << ref
+      end
+      refs
+    end
+
+    private def json_allof_refs?(schema : JSON::Any, base_pointer : String) : Bool
+      return false unless parts = schema["allOf"]?.try(&.as_a?)
+      parts.any? do |part|
+        next false unless part.as_h?
+        ref = part["$ref"]?.try(&.as_s?)
+        ref ? schema_pointer(ref) == base_pointer : false
+      end
+    end
+
+    private def yaml_allof_refs?(schema : YAML::Any, base_pointer : String) : Bool
+      return false unless parts = schema[YAML::Any.new("allOf")]?.try(&.as_a?)
+      parts.any? do |part|
+        ref = part.as_h?.try(&.[YAML::Any.new("$ref")]?).try(&.as_s?)
+        ref ? schema_pointer(ref) == base_pointer : false
+      end
+    end
+
+    private def schema_pointer(ref : String) : String
+      _, pointer = split_ref(ref)
+      pointer
+    end
+
+    # Standard Path Item operations, plus OAS 3.2 `additionalOperations`, of
+    # a JSON or YAML path item.
+    private def each_path_operation(path_item : Hash, &)
+      path_item.each do |method, method_obj|
+        key = method.to_s
+        if key.downcase == "additionaloperations"
+          next unless ops = method_obj.as_h?
+          ops.each do |name, op|
+            yield name.to_s, op
+          end
+        elsif HTTP_METHODS.includes?(key.downcase)
+          yield key, method_obj
         end
       end
     end
@@ -166,11 +258,11 @@ module Analyzer::Specification
       return if name.empty?
       case location
       when "query"
-        add_param(params, name, "query")
+        add_param(params, name, "query", schema: param_obj["schema"]?.try { |s| request_schema(doc, s, "query") }, required: param_obj["required"]?.try(&.as_bool?) || false)
       when "header"
-        add_param(params, name, "header")
+        add_param(params, name, "header", schema: param_obj["schema"]?.try { |s| request_schema(doc, s, "header") }, required: param_obj["required"]?.try(&.as_bool?) || false)
       when "cookie"
-        add_param(params, name, "cookie")
+        add_param(params, name, "cookie", schema: param_obj["schema"]?.try { |s| request_schema(doc, s, "cookie") }, required: param_obj["required"]?.try(&.as_bool?) || false)
       end
     end
 
@@ -192,11 +284,11 @@ module Analyzer::Specification
       return if name.empty?
       case location
       when "query"
-        add_param(params, name, "query")
+        add_param(params, name, "query", schema: param_obj["schema"]?.try { |s| request_schema(doc, s, "query") }, required: param_obj["required"]?.try(&.as_bool?) || false)
       when "header"
-        add_param(params, name, "header")
+        add_param(params, name, "header", schema: param_obj["schema"]?.try { |s| request_schema(doc, s, "header") }, required: param_obj["required"]?.try(&.as_bool?) || false)
       when "cookie"
-        add_param(params, name, "cookie")
+        add_param(params, name, "cookie", schema: param_obj["schema"]?.try { |s| request_schema(doc, s, "cookie") }, required: param_obj["required"]?.try(&.as_bool?) || false)
       end
     end
 
@@ -346,7 +438,7 @@ module Analyzer::Specification
 
       each_spec_file_with_details(Noir::LocatorKeys::OAS3_YAML) do |oas3_yaml, details|
         content = read_file_content(oas3_yaml)
-        yaml_obj = parse_yaml(content)
+        yaml_obj = parse_spec_yaml(content)
 
         base_path = @url
         begin
@@ -363,11 +455,19 @@ module Analyzer::Specification
       @result
     end
 
+    # OpenAPI 3.1+ permits a document containing only components or webhooks.
+    private def optional_paths_absent?(root)
+      !root["paths"]? && !root["openapi"].to_s.starts_with?("3.0.") &&
+        (root["components"]?.try(&.as_h?) || root["webhooks"]?.try(&.as_h?))
+    end
+
     private def process_paths_json(doc : SpecDoc(JSON::Any), base_path : String, details : Details,
                                    line_index : Noir::SpecLineIndex)
       schemes = security_schemes_json(doc)
+      defined_schemes = defined_security_schemes(doc.root["components"]?.try(&.as_h?).try(&.["securitySchemes"]?))
       global_security = doc.root["security"]?
-      paths = doc.root["paths"].as_h
+      return if optional_paths_absent?(doc.root)
+      paths = openapi_paths(doc)
       paths.each do |path, path_obj|
         path_item, item_doc = resolve_path_item_json(doc, path_obj)
         # A Path Item that did not resolve to a mapping — a ref to a scalar,
@@ -386,8 +486,9 @@ module Analyzer::Specification
 
         path_base = scoped_base_path(path_item_h["servers"]?, base_path)
 
-        path_item_h.each do |method, method_obj|
-          next unless HTTP_METHODS.includes?(method.to_s.downcase)
+        each_path_operation(path_item_h) do |method, method_obj|
+          # The operation's own params live in the file a `$ref` names.
+          method_obj, op_doc = resolve_path_item_json(item_doc, method_obj)
           params = path_level_params.dup
           effective_security = global_security
           op_base = scoped_base_path(method_obj.as_h?.try(&.["servers"]?), path_base)
@@ -396,12 +497,12 @@ module Analyzer::Specification
             if method_obj_h = method_obj.as_h?
               if method_params = method_obj_h["parameters"]?.try(&.as_a?)
                 method_params.each do |param_obj|
-                  extract_param_json(item_doc, param_obj, params)
+                  extract_param_json(op_doc, param_obj, params)
                 end
               end
 
               if request_body = method_obj_h["requestBody"]?
-                extract_request_body_json(item_doc, request_body, params)
+                extract_request_body_json(op_doc, request_body, params)
               end
 
               effective_security = method_obj_h["security"] if method_obj_h.has_key?("security")
@@ -413,11 +514,8 @@ module Analyzer::Specification
           apply_security(effective_security, schemes, params)
 
           op_details = operation_details(details, line_index, ["paths", path, method])
-          if params.size > 0
-            @result << Endpoint.new(join_base_path(op_base, path), method.upcase, params, op_details)
-          else
-            @result << Endpoint.new(join_base_path(op_base, path), method.upcase, op_details)
-          end
+          push_operation(join_base_path(op_base, path), method.upcase(:ascii), params, op_details, effective_security,
+            !declares_security?(method_obj), defined_schemes)
         rescue e
           record_skipped_entry(doc.path, "#{method.to_s.upcase} #{path}", e)
         end
@@ -426,15 +524,16 @@ module Analyzer::Specification
         record_skipped_entry(doc.path, "path item #{path}", e)
       end
     rescue e
-      @logger.debug "Exception of #{doc.path}/paths"
-      @logger.debug_sub e
+      record_skipped_entry(doc.path, "paths", e)
     end
 
     private def process_paths_yaml(doc : SpecDoc(YAML::Any), base_path : String, details : Details,
                                    line_index : Noir::SpecLineIndex)
       schemes = security_schemes_yaml(doc)
+      defined_schemes = defined_security_schemes(doc.root[YAML::Any.new("components")]?.try(&.as_h?).try(&.[YAML::Any.new("securitySchemes")]?))
       global_security = doc.root[YAML::Any.new("security")]?
-      paths = doc.root["paths"].as_h
+      return if optional_paths_absent?(doc.root)
+      paths = openapi_paths(doc)
       paths.each do |path, path_obj|
         path_item, item_doc = resolve_path_item_yaml(doc, path_obj)
         # See `process_paths_json`: a Path Item that is not a mapping must
@@ -452,8 +551,9 @@ module Analyzer::Specification
 
         path_base = scoped_base_path(path_item_h[YAML::Any.new("servers")]?, base_path)
 
-        path_item_h.each do |method, method_obj|
-          next unless HTTP_METHODS.includes?(method.to_s.downcase)
+        each_path_operation(path_item_h) do |method, method_obj|
+          # The operation's own params live in the file a `$ref` names.
+          method_obj, op_doc = resolve_path_item_yaml(item_doc, method_obj)
           params = path_level_params.dup
           effective_security = global_security
           op_base = scoped_base_path(method_obj.as_h?.try(&.[YAML::Any.new("servers")]?), path_base)
@@ -463,13 +563,13 @@ module Analyzer::Specification
               if method_params_node = method_obj_h[YAML::Any.new("parameters")]?
                 if method_params = method_params_node.as_a?
                   method_params.each do |param_obj|
-                    extract_param_yaml(item_doc, param_obj, params)
+                    extract_param_yaml(op_doc, param_obj, params)
                   end
                 end
               end
 
               if request_body = method_obj_h[YAML::Any.new("requestBody")]?
-                extract_request_body_yaml(item_doc, request_body, params)
+                extract_request_body_yaml(op_doc, request_body, params)
               end
 
               effective_security = method_obj_h[YAML::Any.new("security")] if method_obj_h.has_key?(YAML::Any.new("security"))
@@ -481,11 +581,8 @@ module Analyzer::Specification
           apply_security(effective_security, schemes, params)
 
           op_details = operation_details(details, line_index, ["paths", path.to_s, method.to_s])
-          if params.size > 0
-            @result << Endpoint.new(join_base_path(op_base, path.to_s), method.to_s.upcase, params, op_details)
-          else
-            @result << Endpoint.new(join_base_path(op_base, path.to_s), method.to_s.upcase, op_details)
-          end
+          push_operation(join_base_path(op_base, path.to_s), method.upcase(:ascii), params, op_details, effective_security,
+            !declares_security?(method_obj), defined_schemes)
         rescue e
           record_skipped_entry(doc.path, "#{method.to_s.upcase} #{path}", e)
         end
@@ -494,8 +591,7 @@ module Analyzer::Specification
         record_skipped_entry(doc.path, "path item #{path}", e)
       end
     rescue e
-      @logger.debug "Exception of #{doc.path}/paths"
-      @logger.debug_sub e
+      record_skipped_entry(doc.path, "paths", e)
     end
   end
 end

@@ -12,8 +12,14 @@ module NoirAIContext
   # (`c.Query`, FastAPI `Query()`, `params.query`) or command objects
   # (`useCase.execute`), so they count as SQL only on a DB-ish
   # receiver. Raw SQL on any other receiver still surfaces through the
-  # `select ... from` source pattern.
-  SQL_RECEIVER_CALL = /\b(?:\w*db|db\w*|database|\w*conn(?:ection)?|con|cursor|cur|_?cr|pool|session|tx|transaction|stmt|statement|knex|sequelize|pg\w*|mysqli?|sqlite3?|pdo|sqlx?|repo|queryRunner|manager|jdbcTemplate|entityManager|dataSource)(?:\.|->|::)(?:query|execute|exec)\b/i
+  # `select ... from` source pattern. `select` is the same: on a query
+  # builder (`knex.select`, sqlx `db.Select`, jOOQ `dsl.select`) it runs
+  # SQL, while `_keys.Select(...)` is LINQ and `items.select { }` Ruby's
+  # Enumerable. Go's database/sql spells the same calls `QueryRow`,
+  # `QueryContext`, `ExecContext`; GORM and knex run a raw statement
+  # through `Raw` / `raw`.
+  SQL_RECEIVER_CALL    = /\b(?:\w*db|db\w*|database|\w*conn(?:ection)?|con|cursor|cur|_?cr|pool|session|tx|transaction|stmt|statement|knex|sequelize|pg\w*|mysqli?|sqlite3?|pdo|sqlx?|repo|queryRunner|manager|jdbcTemplate|entityManager|dataSource|dsl|qb|\w*queryBuilder)(?:\.|->|::)(?:query(?:row)?(?:context)?|exec(?:context)?|execute|select|raw)\b/i
+  SQL_BUILDER_RAW_CALL = /(?:\.|->|::)(?:select|where|orWhere|having|orHaving|orderBy|groupBy)Raw\b/
 
   # The JVM receiver names no rule above can see (`this.owners.save`),
   # read off the declaration instead: a type named `*Repository` / `*Dao`,
@@ -29,7 +35,7 @@ module NoirAIContext
   # `os.ReadFile` / `os.Open`, PHP `readfile` / `scandir`, `res.sendFile` /
   # `send_file` / `send_from_directory`, Express `res.download`,
   # `http.ServeFile`, gin's `c.SaveUploadedFile`.
-  FILE_IO_CALL = /\b(?:fs\.\w+|os\.(?:open|openfile|create|stat|lstat|remove|removeall)\b|(?:read|write|append)_?file(?:_?sync)?|(?:read|open|scan|list)_?dir(?:_?sync)?|create(?:read|write)stream|send_?file|send_from_directory|(?:res|response|reply)\.download|serve_?file|saveuploadedfile)\b/i
+  FILE_IO_CALL = /\b(?:fs\.(?:promises\.)?(?:read|write|append|open|close|stat|lstat|fstat|readdir|mkdir|rmdir|rm|unlink|rename|copy|cp|access|exists|create|realpath|readlink|symlink|chmod|chown|truncate|mkdtemp)\w*|os\.(?:open|openfile|create|stat|lstat|remove|removeall)\b|(?:read|write|append)_?file(?:_?sync)?|(?:read|open|scan|list)_?dir(?:_?sync)?|create(?:read|write)stream|send_?file|send_from_directory|(?:res|response|reply)\.download|serve_?file|saveuploadedfile)\b/i
 
   # What `f` in `f.read()` / `f.Write(b)` must be bound to for the call to
   # be file I/O: a call that opens a file (`open(p)`, `io.open`,
@@ -50,6 +56,28 @@ module NoirAIContext
   # at the asset file with no line, never reach it.
   DIRECTORY_LISTING_CALL = /\b(?:serveIndex|http\.FileServer)\s*\(/
 
+  # Where the word `client` names an OAuth client record or a model rather
+  # than an HTTP client, see `PatternMatcher`: a read of its registration
+  # (`client.id.clone`, `client.secret`, `Client.ClientSecrets.Any`,
+  # `getClientId`, `getIdentifier`, `get_default_redirect_uri`,
+  # `AllowedScopes`), a final conversion (`into_response`, `to_dict`,
+  # `toString`), a model lookup (`Client::find`, `Oauth::Client.find_by`),
+  # or a database client's query (`client.query`,
+  # `databaseClient.execute`). A remote
+  # call that reads like one stays a request: `client.get_secret`,
+  # `client.get_id`, `client.scopes.request`, hvac's
+  # `client.is_authenticated`.
+  # The denylist checks accessor names. The client's binding is usually injected and unavailable
+  # here.
+  CLIENT_RECORD_MEMBER = /(?i:(?:get_?)?client_?id|(?:get_?)?(?:identifier|name)|id|secret|scopes?|created_?at|updated_?at|(?:allowed_?|get_?(?:default_?)?|check_?)?(?:redirect_?ur[il]s?|client_?secrets?|scopes))\b/
+  CLIENT_RECORD_CALL   = /\bClient(?:\.|::)(?:find\w*|where)\b|(?<!\w)(?:client|Client)(?:\.|->)(?:#{CLIENT_RECORD_MEMBER.source}(?:\.(?:clone|to_string|as_str|contains|includes|Contains|Any|getTime|equals|length|size|count))?\z|into_\w*response\z|(?:to|as)_(?:dict|json|s|h|string)\z|to(?:String|JSON|Json|Dict|Map)\z)|(?i:(?:\A|\.)(?:client|databaseClient)\.(?:query|insert|select|execute|sql|bind)\b)/
+  # The `client.get…` reads of a registration, for the line-level pattern.
+  CLIENT_REGISTRATION_GET = /(?i:get_?(?:client_?id|identifier|name|(?:default_?)?redirect_?ur[il]s?|scopes|client_?secrets?))\b/
+
+  # `tokio::spawn(async move { … })`, `task::spawn`, `thread::spawn`,
+  # `gevent.spawn(fn)` start a task in this process, not a command.
+  TASK_SPAWN_RECEIVER = /(?<!tokio::|task::|thread::|rt::|runtime::|gevent\.|eventlet\.)/
+
   SINK_PATTERNS = [
     PatternDefinition.new(
       "data_store_query",
@@ -62,16 +90,25 @@ module NoirAIContext
       "sql",
       "Potential SQL/data-store sink inferred from code or callee name",
       78,
-      name_patterns: [/raw_?sql/i, /find_?by_?sql/i, SQL_RECEIVER_CALL, /\bselect\b/i],
-      source_patterns: [/find_by_sql/i, /\braw(sql|_sql)\b/i, /\bselect\b.+\bfrom\b/i, /\bexecute(?:Query|Sql)\b/i, SQL_RECEIVER_CALL]
+      name_patterns: [/raw_?sql/i, /find_?by_?sql/i, SQL_RECEIVER_CALL, SQL_BUILDER_RAW_CALL],
+      source_patterns: [/find_by_sql/i, /\braw(sql|_sql)\b/i, /\bselect\b.+\bfrom\b/i, /\bexecute(?:Query|Sql)\b/i, SQL_RECEIVER_CALL, /(?:\.|->|::)(?:select|where|orWhere|having|orHaving|orderBy|groupBy)Raw\s*\(/]
     ),
     PatternDefinition.new(
       "command_exec",
       "Potential command execution sink inferred from code or callee name",
       82,
-      name_patterns: [/\bexec\b/i, /\bsystem\b/i, /\bspawn\b/i, /\bpopen\b/i, /\bshell\b/i],
+      # `system` is the libc / PHP / Ruby / Perl builtin, or Python's
+      # `os.system`: the whole callee or its last segment on one of those
+      # receivers (PHP's namespaced `\system`, Perl's `CORE::system`). A
+      # namespace head (`System.IO.File.Exists`) or a property
+      # (`platform.system`) runs nothing. .NET spawns through `Process.Start`,
+      # Elixir through `System.cmd`. Node's `child_process` also spells
+      # `execFile`, `execSync`, `execFileSync` and `spawnSync`. PHP also
+      # runs commands via `shell_exec`, `passthru` and `proc_open`, and
+      # Ruby subshell literals (`` `...` ``, `%x(...)`) emit `Kernel.\``.
+      name_patterns: [/\bexec\b/i, /\b(?:exec(?:File)?|spawn)Sync\b|\bexecFile\b/, /\b(?:shell_exec|passthru|proc_open)\b/, /\AKernel\.`\z/, /\A(?:(?:os|Kernel|std|posix|CORE)?(?:\.|::)|\\)?system\z/, /\bProcess\.Start\b/, /\bSystem\.cmd\b/, /#{TASK_SPAWN_RECEIVER.source}\bspawn\b/i, /\bpopen\b/i, /\bshell\b/i],
       # `session.exec(` / `cursor.exec(` are queries, see SQL_RECEIVER_CALL.
-      source_patterns: [/(?<!session\.|cursor\.|conn\.|pool\.|stmt\.|db\.|tx\.|sql\.)\bexec\s*\(/i, /\bsystem\s*\(/i, /\bspawn\s*\(/i, /\bpopen\s*\(/i, /ProcessBuilder/i, /Runtime\.getRuntime/i, /subprocess\./i]
+      source_patterns: [/(?<!session\.|cursor\.|conn\.|pool\.|stmt\.|db\.|tx\.|sql\.)\bexec\s*\(/i, /\b(?:shell_exec|passthru|proc_open)\s*\(/, /%x\s*[\(\[\{]/, /\bsystem\s*\(/i, /\bProcess\.Start\s*\(/, /#{TASK_SPAWN_RECEIVER.source}\bspawn\s*\((?!\s*(?:async\b|move\b|\|\||fn\b))/i, /\bpopen\s*\(/i, /ProcessBuilder/i, /Runtime\.getRuntime/i, /subprocess\./i]
     ),
     PatternDefinition.new(
       "file_io",
@@ -87,7 +124,8 @@ module NoirAIContext
       # The source scan needs a file-system call: a bare `upload` /
       # `download` word in the scan window is usually the route's own path
       # literal or name (`"/upload"`), see MOBILE_DOWNLOAD_SINK.
-      name_patterns: [/\b(?:File|IO)\.\w|\.File\b/, /\bfile\.(?:save|write)/i, FILE_IO_CALL],
+      # `System.IO.File.Exists` reads as its member, `File.Exists`.
+      name_patterns: [/\b(?:File|IO)\.(?!(?:File|basename|extname|dirname|join|split|expand_path|fnmatch\??)\b)\w+|\.File\b(?!\.)/, /\bfile\.(?:save|write)/i, FILE_IO_CALL],
       source_patterns: [/\bFile\.(open|read|write)/, /\bread_text\b/i, /\bwrite_text\b/i, FILE_IO_CALL, DIRECTORY_LISTING_CALL]
     ),
     MOBILE_DOWNLOAD_SINK,
@@ -95,16 +133,25 @@ module NoirAIContext
       "redirect",
       "Potential redirect sink inferred from code or callee name",
       74,
-      name_patterns: [/\bredirect\b/i, /\bredirect_to\b/i],
-      source_patterns: [/\bredirect(_to)?\s*\(/i, /\bres\.redirect\b/i, /Response\.Redirect/i]
+      name_patterns: [/\bredirect\b/i, /\bredirect_to\b/i, /(?:\w+\.)sendRedirect\b|\.sendRedirect\b/],
+      source_patterns: [/\bredirect(_to)?\s*\(/i, /\bres\.redirect\b/i, /Response\.Redirect/i, /(?:\breturn\b|=)\s*\(?\s*"redirect:[^"]*"/]
     ),
     PatternDefinition.new(
       "template_render",
       "Potential template/render sink inferred from code or callee name",
       62,
       # `html.EscapeString` / `html.escape` sanitize; they are not a render.
-      name_patterns: [/\brender\b/i, /\btemplate\b/i, /\bhtml\b(?!\.(?:un)?escape)/i, /\brespond\b/i],
-      source_patterns: [/\brender(_template)?\s*\(/i, /\breturn\s+render\b/i, /\brespond_to\b/i]
+      # `template` counts as the call itself (Bottle's `template('x')`) or
+      # as the receiver of a template API (Go's html/template, FreeMarker
+      # `template.process`), not as any receiver or accessor:
+      # `@template.fields` is a model named Template, `template.putObject` a
+      # Spring `*Template` bean, `@submitter.template` an association.
+      # A view helper renders under its own name: Flask `render_template`,
+      # Django `render_to_string` / `TemplateResponse`, ASP.NET `View(model)`,
+      # Laravel `view('x')`.
+      name_patterns: [/\brender\b/i, /\Arender_(?:template|to_string|to_response)\z/, /\Atemplate\z/i, /\btemplate\.(?:Must|New|Parse\w*|HTML|Execute\w*|process|merge|evaluate|render_async|stream|generate)\b/, /\bTemplateResponse\z/, /\A(?:(?:Partial)?View|view)\z/, /(?:\A|[.:>])html\z/i, /\brespond\b/i],
+      # Not Ruby `obj.respond_to?(:split)`, a method-existence check.
+      source_patterns: [/\brender(_template)?\s*\(/i, /\breturn\s+render\b/i, /\brespond_to\b(?!\?)/i]
     ),
     PatternDefinition.new(
       "outbound_http",
@@ -114,7 +161,7 @@ module NoirAIContext
         /\b(?:reqwest|hyper|hyper_util|ureq|surf|isahc|attohttpc|awc)::[A-Za-z_][A-Za-z0-9_:!]*/i,
         # Go's net/http is also the server package: a body limiter, an
         # error writer or a status constant makes no outbound request.
-        /\bhttp\b(?!\.(?:MaxBytesReader|Error|NotFound|SetCookie|Handle|HandleFunc|FileServer|StripPrefix|ListenAndServe|Status[A-Z]|Method[A-Z]|TimeoutHandler|DetectContentType|Cookie\b|Header\b|Request\b|ResponseWriter|Server\b|NewServeMux|ServeFile|ServeContent))/i,
+        /\bhttp\b(?!\.(?:MaxBytesReader|Error|NotFound|SetCookie|Handle|HandleFunc|FileServer|StripPrefix|Dir\b|FS\b|ListenAndServe|Status[A-Z]|Method[A-Z]|TimeoutHandler|DetectContentType|Cookie\b|Header\b|Request\b|ResponseWriter|Server\b|NewServeMux|ServeFile|ServeContent))/i,
         /\bfetch\b/i,
         /\bclient\b/i,
         /\baxios\b/i,
@@ -123,22 +170,29 @@ module NoirAIContext
       ],
       source_patterns: [
         /requests\.(get|post|put|delete)/i,
-        /\bfetch\s*\(/i,
+        # Not Ruby `params.fetch(:key)` / `ENV.fetch("X")`, a hash lookup.
+        /(?<!\bparams\.|\bENV\.|\boptions\.|\bopts\.|\bconfig\.|\bsettings\.|\bsession\.|\bhash\.)\bfetch\s*\((?!\s*:)/i,
         /\baxios\./i,
         /\bhttp\.(Get|Post|NewRequest)/,
-        /\bclient\.(get|post|request)/i,
+        # Not a read of an OAuth client's registration (`client.getClientId()`,
+        # `client.get_default_redirect_uri()`).
+        /\bclient\.(?!#{CLIENT_REGISTRATION_GET.source})(get|post|request)/i,
         /\b\w+\.(getForObject|postForObject|exchange)\s*\(/i,
         /\b(?:reqwest|ureq|surf|isahc|attohttpc)::(?:get|post|put|delete|patch|request)\s*(?:::<[^>]+>)?\s*\(/i,
         /\b(?:hyper|hyper_util|awc)::[A-Za-z0-9_:]*Client\b/,
       ]
     ),
-    # ----- New in v1.1 (--ai-context coverage expansion) -----
-    #
     # XSS / unsafe-HTML output. Catches assignments and helpers that
     # bypass the framework's auto-escaping (innerHTML, React's
     # dangerouslySetInnerHTML, Rails' html_safe / raw, Django /
     # Jinja's |safe + mark_safe / Markup, Vue's v-html, Svelte's
     # {@html ...}).
+    #
+    # `raw(` stays case-insensitive and open to a receiver, so Rails'
+    # `raw` / `helpers.raw`, Phoenix's `Phoenix.HTML.raw` and Razor's
+    # `Html.Raw` all count. Only the Express / body-parser raw body
+    # parser (`express.raw()`, `bodyParser.raw()`) is excluded: it reads
+    # the request body into a Buffer and writes no HTML.
     PatternDefinition.new(
       "xss",
       "Potential XSS sink — unsafe HTML output bypassing the framework's auto-escaping",
@@ -155,7 +209,7 @@ module NoirAIContext
         /\bmark_safe\s*\(/,
         /\|\s*safe\b/,
         /\.html_safe\b/,
-        /\braw\s*\(/i,
+        /(?<!\bexpress\.)(?<!\bbodyParser\.)\braw\s*\(/i,
         /\bbypassSecurityTrust(Html|Script|Style|Url|ResourceUrl)\b/,
       ]
     ),
@@ -478,6 +532,29 @@ module NoirAIContext
   # would both surface as the same flat "guard", losing the
   # distinction reviewers actually care about.
 
+  # A `validate…` / `verify…` that checks the caller rather than the input:
+  # `validateSession(req, res)`, `verifyAuth([...])`, `validateAuthHeader`,
+  # `principal.validate_admin_session()`. A guard, and not the input
+  # validator its verb suggests. The noun must close the name, so
+  # `verifyAuthenticationResponse`, `validate_auth_code_params` and
+  # `verifyMfaSession` (steps of a login flow) stay validators. A token or
+  # API key is deliberately not such a noun: `verifyToken(req.body.token)`
+  # is as often a reset token, a TOTP code or a captcha as the caller's
+  # bearer token, and a false guard hides an open route.
+  CALLER_AUTH_CHECK = /\b(?:validate|verify)_?(?:user_?)?(?:session|auth(?:n|enticated|orization)?|principal)(?:_?(?:auth|header|cookie|middleware))*\b|\bprincipal\.(?:validate|verify)_\w*(?:session|auth|admin|api_key)\w*/i
+  # What the same receiver says the caller may reach:
+  # `principal.validate_group_admin_can_manage()`.
+  CALLER_ACCESS_CHECK = /\bprincipal\.(?:validate|verify)_\w*(?:admin|_can_|permission)\w*/i
+  CALLER_CHECK        = Regex.union(CALLER_AUTH_CHECK, CALLER_ACCESS_CHECK)
+  # The same name (or `verifyToken`, which the auth patterns below also
+  # take) as the one thing a route registers at a path:
+  # `r.POST("/session", h.ValidateSession)`. That is the handler, not a guard
+  # in front of it. Only this exact shape: a middleware list
+  # (`e.POST("/users", CreateUser, ValidateSession)`), a decorator
+  # (`@guarded_by(validate_session)`) and a mount (`app.use("/api", verifyAuth)`)
+  # name real guards.
+  CALLER_CHECK_AS_HANDLER = /(?<!\buse)\(\s*(["'`])[^"'`\n]*\1\s*,\s*(?:[\w$]+\.)*(?:#{CALLER_AUTH_CHECK.source}|verifyToken)\s*\)/i
+
   # Authentication guard — "verifies who you are". Login required,
   # JWT verification, session check.
   AUTH_GUARD_PATTERNS = [
@@ -489,8 +566,9 @@ module NoirAIContext
         /passport\.authenticate/i,
         /expressjwt/i,
         # `authenticate(`, `authenticate_user!`, `authenticateUser`; not a
-        # handler *named* `authenticatedUsers`.
-        /\bauthenticate(?:_\w+|[A-Z]\w*)?!?\b/,
+        # handler *named* `authenticatedUsers` and not a model password check
+        # like Rails `user&.authenticate(params[:password])`.
+        /(?<!\.)\bauthenticate\b|\bauthenticate(?:_\w+|[A-Z]\w*|!)/,
         /\bverifyToken\b/i,
         /\brequireAuth\b/i,
         /\blogin_required\b/i,
@@ -500,6 +578,7 @@ module NoirAIContext
         /Depends\s*\(\s*get_current_/i,
         /before_action\s+:\w*auth/i,
         /\.Use\s*\(\s*\w*Auth\w*/i,
+        CALLER_AUTH_CHECK,
       ]
     ),
   ] of PatternDefinition
@@ -514,31 +593,48 @@ module NoirAIContext
       "Potential authorization guard — checks what the authenticated caller may do",
       60,
       source_patterns: [
-        /\bauthorize\w*\b/i,
-        /\bcheckPermission\b/i,
-        /\bhasAuthority\b/i,
-        /\brequiresRole\b/i,
-        /\brole_required\b/i,
+        # Not as a markup element name: Blazor's `<AuthorizeView>` /
+        # `<Authorized>` only choose what a page renders, the request is
+        # served either way. Nor as a path segment (`"/oauth/authorize"`),
+        # nor as the tail of a route name (Litestar `name="oauth:github:authorize"`;
+        # a Ruby `:authorize` symbol still counts).
+        /(?<![<\/])(?<!\w:)\bauthorize\w*\b/i,
+        /\bcheckPermissions?\b/i,
+        /\bhasAuthorit(?:y|ies)\b/i,
+        /\brequires?Roles?\b/i,
+        /\brequires?Permissions?\b/i,
+        # Not `permission_required`: django_auth and flask_auth already judge
+        # that decorator, and a name match would add a second guard for it.
+        /\broles?_required\b/i,
         /\badmin_required\b/i,
-        /\brequire_role\b/i,
-        /\brequire_any_role\b/i,
-        /\brequire_all_roles\b/i,
-        /\buser_has_role\b/i,
+        /\brequire_roles?\b/i,
+        /\brequire_any_roles?\b/i,
+        /\brequire_all_roles?\b/i,
+        # Also a private `_require_config_permission(request, "x")` helper.
+        /\b_?require_(?:\w+_)?permissions?\b/i,
+        /\buser_has_roles?\b/i,
+        # DefectDojo `user_has_permission_or_403(...)`, `user_has_global_permission`,
+        # `user_has_configuration_permission`.
+        /\buser_has_(?:\w+_)?permissions?(?:_or_40[13])?\b/i,
         /@PreAuthorize\b/,
+        /@PostAuthorize\b/,
         /@RolesAllowed\b/,
         /@Secured\b/,
-        /@Roles\b/,
-        /@Permissions\b/,
-        /@RequirePermissions\b/,
+        /@Roles?\b/,
+        /@Permissions?\b/,
+        /@Requires?Permissions?\b/,
+        /@Requires?Roles?\b/,
         /@Security\s*\(/,
         /\bPundit\b.*\bauthorize\b/i,
-        /\bcan\?\s*\(/,
+        # Not a ternary that picks a presenter (`can?(:read, x) ? Full : Basic`).
+        /\bcan\?\s*\((?!(?:[^()]++|(\((?:[^()]++|(?1))*\)))*\)\s*\?)/,
         /\b(can|cannot)\s+:[\w_!?]+/,
         /\bability\.\w+/i,
         # Inline ownership check: the loaded record's owner compared with
         # the current user (`@comment.user_id == @current_user_id`,
         # `current_user.id != post.author_id`), either operand order.
         /\.(?:user|author|owner)(?:_id)?\s*[!=]==?\s*@?current_user(?:_id)?\b|\bcurrent_user(?:_id|\.id)?\s*[!=]==?\s*@?\w+\.(?:user|author|owner)(?:_id)?\b/,
+        CALLER_ACCESS_CHECK,
       ]
     ),
   ] of PatternDefinition

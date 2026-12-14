@@ -35,7 +35,6 @@ module Analyzer::Python
     # the converter (when present) comes BEFORE the name: `{item_id}` or
     # `{int:item_id}`. This is the reverse of FastAPI's `{item_id:int}`,
     # so the capture takes the token AFTER an optional `converter:`.
-    PATH_PARAM_REGEX = /\{(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?([A-Za-z_][A-Za-z0-9_]*)\}/
 
     # Verbs exposed as `@api.<verb>(...)` decorators. `api_operation`
     # (an explicit method list) is handled separately.
@@ -257,7 +256,7 @@ module Analyzer::Python
                                        base : ::String,
                                        import_modules : Hash(::String, Tuple(::String, Int32))) : Array(Param)
       params = [] of Param
-      path_param_names = ninja_path_param_names(op_path)
+      path_param_names = Noir::URLPath.names(op_path, Noir::URLPath::BRACE_CONVERTER_FIRST).uniq!
 
       function_definition = parse_function_def(lines, def_line)
       return params unless function_definition
@@ -270,6 +269,17 @@ module Analyzer::Python
         # Path params are added later from the fully-resolved URL.
         next if path_param_names.includes?(param.name)
 
+        # `filters: Query[Filters]` / `filters: Filters = Query(...)` take a
+        # whole schema from that location, so report the schema's fields.
+        if marker_schema = ninja_marker_schema(param)
+          location, schema_type = marker_schema
+          if schema_params = resolve_schema_params(schema_type, source, base, import_modules, location)
+            # Path fields are already read off the URL.
+            params.concat(schema_params) unless location == "path"
+            next
+          end
+        end
+
         if param_type = infer_ninja_param_type(param)
           default_value = return_literal_value(param.default)
           params << Param.new(ninja_wire_name(param), default_value, param_type)
@@ -279,7 +289,7 @@ module Analyzer::Python
         # No explicit marker and not a known scalar — most likely a
         # `ninja.Schema` body. Expand its fields; fall back to a query
         # param when the class can't be resolved.
-        if schema_params = resolve_schema_params(param, source, base, import_modules)
+        if schema_params = resolve_schema_params(strip_type_wrappers(param.type), source, base, import_modules, "json")
           params.concat(schema_params) unless schema_params.empty?
           next unless schema_params.empty?
         end
@@ -330,6 +340,24 @@ module Analyzer::Python
       nil
     end
 
+    NINJA_MARKER_LOCATIONS = {
+      "Query" => "query", "Form" => "form", "File" => "form", "Body" => "json",
+      "Header" => "header", "Cookie" => "cookie", "Path" => "path",
+    }
+
+    private def ninja_marker_schema(param : FunctionParameter) : Tuple(::String, ::String)?
+      if m = param.type.strip.match(/^(\w+)\[\s*([A-Za-z_][\w.]*)\s*\]$/)
+        location = NINJA_MARKER_LOCATIONS[m[1]]?
+        return {location, m[2].split(".").last} if location
+      end
+      if m = param.default.strip.match(/^(\w+)\s*\(/)
+        location = NINJA_MARKER_LOCATIONS[m[1]]?
+        type = strip_type_wrappers(param.type)
+        return {location, type} if location && !type.empty? && !SCALAR_TYPES.includes?(type)
+      end
+      nil
+    end
+
     private def strip_type_wrappers(type : ::String) : ::String
       core = type.strip
       if core.includes?("Annotated[")
@@ -344,11 +372,11 @@ module Analyzer::Python
       core.gsub(/[\[\]]/, "").strip
     end
 
-    private def resolve_schema_params(param : FunctionParameter,
+    private def resolve_schema_params(type : ::String,
                                       source : ::String,
                                       base : ::String,
-                                      import_modules : Hash(::String, Tuple(::String, Int32))) : Array(Param)?
-      type = strip_type_wrappers(param.type)
+                                      import_modules : Hash(::String, Tuple(::String, Int32)),
+                                      location : ::String) : Array(Param)?
       return unless type.matches?(/^[A-Za-z_][A-Za-z0-9_]*$/)
 
       if import_modules.has_key?(type)
@@ -359,13 +387,13 @@ module Analyzer::Python
         rescue
           return
         end
-        return find_schema_params(schema_source, type)
+        return find_schema_params(schema_source, type, location)
       end
 
-      find_schema_params(source, type)
+      find_schema_params(source, type, location)
     end
 
-    private def find_schema_params(source : ::String, class_name : ::String) : Array(Param)?
+    private def find_schema_params(source : ::String, class_name : ::String, location : ::String) : Array(Param)?
       class_codeblock = parse_code_block(source, /\s*class\s+#{Regex.escape(class_name)}\s*[\(:]/)
       return if class_codeblock.nil?
 
@@ -390,7 +418,7 @@ module Analyzer::Python
         end
 
         wire_name = default.matches?(NINJA_FIELD_CALL_RE) ? (Helper.declared_alias(default) || field_name) : field_name
-        params << Param.new(wire_name, return_literal_value(default), "json")
+        params << Param.new(wire_name, return_literal_value(default), location)
       end
 
       params.empty? ? nil : params
@@ -546,7 +574,7 @@ module Analyzer::Python
         inst.edges.each do |edge|
           child = edge.child_key
           next unless child
-          child_prefix = combine_paths(prefix, normalize_segment(edge.prefix))
+          child_prefix = combine_router_prefixes(prefix, Noir::URLPath.normalize(edge.prefix.strip, empty: ""))
           queue << {child, child_prefix}
         end
       end
@@ -563,8 +591,8 @@ module Analyzer::Python
 
     private def emit_instance(inst : NinjaInstance, prefix : ::String) : Nil
       inst.operations.each do |op|
-        full_path = normalize_ninja_path(combine_paths(prefix, op.path))
-        path_param_names = ninja_path_param_names(full_path)
+        full_path = Noir::URLPath.normalize(combine_router_prefixes(prefix, op.path), Noir::URLPath::BRACE_CONVERTER_FIRST, collapse: true)
+        path_param_names = Noir::URLPath.names(full_path, Noir::URLPath::BRACE_CONVERTER_FIRST).uniq!
         params = reconcile_params(op.params, path_param_names)
 
         op.methods.each do |method|
@@ -595,48 +623,12 @@ module Analyzer::Python
       dedupe_params(params)
     end
 
-    private def ninja_path_param_names(path : ::String) : Array(::String)
-      names = [] of ::String
-      path.scan(PATH_PARAM_REGEX) do |match|
-        names << match[1] if match.size > 1 && !names.includes?(match[1])
-      end
-      names
-    end
-
-    private def normalize_ninja_path(path : ::String) : ::String
-      normalized = path.gsub(PATH_PARAM_REGEX) { |_| "{#{$~[1]}}" }
-      normalized = "/#{normalized}" unless normalized.starts_with?("/")
-      normalized.gsub(/\/+/, "/")
-    end
-
     # A mount can be declared with `re_path(r"^api/$", api.urls)`, whose
     # captured prefix carries Django regex anchors. Strip a leading `^`
     # and trailing `$` (mirroring django.cr's normalize_django_route) so
     # the mount doesn't leak regex syntax into the URL.
     private def normalize_mount_prefix(prefix : ::String) : ::String
-      normalize_segment(prefix.gsub(/^\^/, "").gsub(/\$$/, ""))
-    end
-
-    # Prefix a URL segment with a leading slash and trim whitespace,
-    # leaving a trailing slash intact (`"events/"` → `"/events/"`).
-    private def normalize_segment(segment : ::String) : ::String
-      seg = segment.strip
-      return "" if seg.empty?
-      seg.starts_with?("/") ? seg : "/#{seg}"
-    end
-
-    # Join two URL fragments, collapsing the slash at the boundary. A
-    # trailing slash on `own` is preserved (django-ninja keeps `"/"`
-    # operation paths trailing-slashed).
-    private def combine_paths(parent : ::String, own : ::String) : ::String
-      return own if parent.empty?
-      return parent if own.empty?
-      normalized_parent = parent.ends_with?("/") ? parent[0..-2] : parent
-      if own.starts_with?("/")
-        "#{normalized_parent}#{own}"
-      else
-        "#{normalized_parent}/#{own}"
-      end
+      Noir::URLPath.normalize(prefix.gsub(/^\^/, "").gsub(/\$$/, "").strip, empty: "")
     end
 
     private def dedupe_params(params : Array(Param)) : Array(Param)

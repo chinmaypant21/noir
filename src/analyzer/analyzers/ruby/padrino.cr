@@ -64,6 +64,7 @@ module Analyzer::Ruby
         next unless path.ends_with?(".rb") || path.ends_with?(".ru")
         next if ruby_non_production_path?(path)
         content = ruby_source(path)
+        next unless ruby_http_route_candidate?(content)
         # Same rationale as the Sinatra analyzer: a Rails/Hanami route
         # table is never also a Padrino app's route file.
         next if rails_router_source?(content) || hanami_router_source?(content)
@@ -203,21 +204,14 @@ module Analyzer::Ruby
 
     private def collect_stack_segments(prefix_stack : Array(NamedTuple(depth: Int32, path: String))) : Array(String)
       segments = [] of String
-      prefix_stack.each { |entry| append_padrino_path(segments, entry[:path]) }
+      prefix_stack.each { |entry| segments.concat(Noir::URLPath.trimmed_segments(entry[:path])) }
       segments
     end
 
     private def padrino_prefixed_path(prefix_stack : Array(NamedTuple(depth: Int32, path: String)), path : String) : String
       segments = collect_stack_segments(prefix_stack)
-      append_padrino_path(segments, path)
+      segments.concat(Noir::URLPath.trimmed_segments(path))
       segments.empty? ? "/" : "/#{segments.join("/")}"
-    end
-
-    private def append_padrino_path(segments : Array(String), raw : String)
-      raw.split("/").each do |piece|
-        trimmed = piece.strip
-        segments << trimmed unless trimmed.empty?
-      end
     end
 
     private def apply_mount_prefix(mount_prefix : String, local_path : String) : String
@@ -239,11 +233,15 @@ module Analyzer::Ruby
       return params unless content.includes?('[') || content.includes?("fetch")
 
       content.scan(/params\[\s*(?::(\w+)|['"]([^'"]+)['"])\s*\]/) do |m|
+        next unless ruby_code_position?(content, m.begin(0))
+
         name = (m[1]? || m[2]?).to_s.strip
         params << Param.new(name, "", "query") unless name.empty? || PADRINO_RESERVED_PARAMS.includes?(name)
       end
 
       content.scan(/params\.fetch\s*\(\s*(?::(\w+)|['"]([^'"]+)['"])/) do |m|
+        next unless ruby_code_position?(content, m.begin(0))
+
         name = (m[1]? || m[2]?).to_s.strip
         params << Param.new(name, "", "query") unless name.empty?
       end
@@ -253,11 +251,15 @@ module Analyzer::Ruby
       end
 
       content.scan(/headers\[\s*(?::(\w+)|['"]([^'"]+)['"])\s*\]/) do |m|
+        next unless ruby_code_position?(content, m.begin(0))
+
         name = (m[1]? || m[2]?).to_s.strip
         params << Param.new(name, "", "header") unless name.empty?
       end
 
       content.scan(/cookies\[\s*(?::(\w+)|['"]([^'"]+)['"])\s*\]/) do |m|
+        next unless ruby_code_position?(content, m.begin(0))
+
         name = (m[1]? || m[2]?).to_s.strip
         params << Param.new(name, "", "cookie") unless name.empty?
       end

@@ -73,6 +73,19 @@ public class Application {
         // 8. Single-argument createContext (handler set later) -> GET /status
         server.createContext("/status");
 
+        // 9. POST /webhook parsing JSON keys from getRequestBody()
+        server.createContext("/webhook", exchange -> {
+            if ("POST".equals(exchange.getRequestMethod())) {
+                String body = new String(exchange.getRequestBody().readAllBytes());
+                org.json.JSONObject json = new org.json.JSONObject(body);
+                String secret = json.getString("secret");
+                String orderId = json.getString("orderId");
+                org.json.JSONObject data = json.getJSONObject("data");
+                String nested = data.getString("nestedId");
+            }
+            exchange.sendResponseHeaders(200, 0);
+        });
+
         server.setExecutor(null);
         server.start();
     }
@@ -81,6 +94,11 @@ public class Application {
     }
 
     static void createUser(byte[] body) {
+    }
+
+    static void registerInvalidContexts(HttpServer server) {
+        server.createContext("relative", Application::health);
+        server.createContext(" /leading-space", Application::health);
     }
 
     static void health(HttpExchange exchange) throws IOException {

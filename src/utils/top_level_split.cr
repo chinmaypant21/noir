@@ -138,11 +138,8 @@ module Noir
         clamp: true,
       )
 
-      # Inside a string literal commas/brackets are data, not structure — e.g.
-      # a route literal `"/a,b"` or a `new[] { "GET", "POST" }` arg. Single
-      # quotes are NOT a quote style: in C# they wrap a char literal, which
-      # never carries a route, and treating `'` as a quote would let an
-      # apostrophe inside a `"..."`-free fragment swallow the rest of the list.
+      # Ignore commas and brackets inside string and char literals, including
+      # char defaults in lambda parameters (`char delimiter = ','`).
       #
       # `Empties::DropTrailing`, not `DropAll`: the comma branch pushed
       # `current.to_s.strip` with no emptiness guard, so `(a, , b)` kept its
@@ -154,7 +151,7 @@ module Noir
       # depth.
       CSHARP_PARAMS = new(
         nest: Nest::Paren | Nest::Bracket | Nest::Brace | Nest::Angle,
-        quotes: "\"",
+        quotes: "\"'",
         escape: Escape::InQuotes,
         strip: true,
         empties: Empties::DropTrailing,
@@ -223,14 +220,13 @@ module Noir
       # One shared depth is unanimous across the Java splitters, unlike Python
       # and JS.
       #
-      # Three Java sites each disagree with this preset on one or two axes and
+      # Two Java sites each disagree with this preset on one or two axes and
       # so carry a file-local `Rules` constant rather than a preset here — each
       # is used by exactly one splitter, so naming them centrally would put
-      # three single-use constants in this file:
+      # single-use constants in this file:
       #   quarkus.cr `split_top_level_args`   -> nest also includes Angle
       #   wicket.cr  `split_arguments`        -> nest also includes Angle,
       #                                          quotes "\"" only
-      #   spring.cr  `split_top_level_concat` -> quotes "\"", Empties::DropAll
       JAVA = new(
         nest: Nest::Paren | Nest::Bracket | Nest::Brace,
         quotes: "\"'",
@@ -240,6 +236,11 @@ module Noir
         per_kind: false,
         clamp: true,
       )
+
+      # Spring, Spring Cloud Gateway and Kotlin expression lists recognize
+      # double-quoted strings only. Kotlin keeps empty interior slots; the
+      # Java callers discard those after splitting.
+      JVM_STRINGS = new(quotes: "\"")
 
       # JavaScript/TypeScript object-literal and argument lists.
       # Serves analyzer/analyzers/javascript/nestjs.cr and

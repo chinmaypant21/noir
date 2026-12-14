@@ -38,9 +38,6 @@ module Noir::CLI::CacheCommand
         # future router change both behave.
       else
         if flag?(a)
-          # Previously an unknown flag was taken as a positional and then
-          # ignored, so `noir cache clear --dry-run` cleared the cache for
-          # real while reading like a no-op rehearsal.
           error ||= "Unknown option: #{a}. Run `noir cache --help`."
         elsif action.nil?
           action = a
@@ -117,7 +114,7 @@ module Noir::CLI::CacheCommand
     when "clear" then clear
     when "purge" then purge(parsed.rest)
     else
-      Noir::CLI.die("Unknown cache action: #{parsed.action}. Valid: #{ACTIONS.join(", ")}.")
+      Noir::CLI.die("Unknown cache action: #{parsed.action}. Valid: #{ACTIONS.join(", ")}.#{Noir::CLI.suggestion(parsed.action, ACTIONS)}")
     end
   rescue ex : File::Error
     # `Dir.children` raises (rather than returning empty) when the cache
@@ -131,7 +128,7 @@ module Noir::CLI::CacheCommand
     cyan = ->(s : String) { Noir::CLI.name(s) }
     green = ->(s : String) { Noir::CLI.section(s) }
 
-    io.puts <<-HELP
+    Noir::CLI::HelpText.print(io, <<-HELP)
       #{green.call("USAGE:")}
         noir cache <action>
 

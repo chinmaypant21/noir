@@ -170,12 +170,14 @@ module Noir::GoCalleeExtractor
   # must not share an entry.
   @@function_bodies_memo = Hash(UInt64, Hash(String, FunctionBody)).new
   @@method_bodies_memo = Hash(UInt64, Hash(String, Array(FunctionBody))).new
+  @@imports_memo = Hash(UInt64, Hash(String, String)).new
   @@bodies_memo_mutex = Mutex.new
 
   Noir::ExtractionResultCache.register_clearer do
     @@bodies_memo_mutex.synchronize do
       @@function_bodies_memo.clear
       @@method_bodies_memo.clear
+      @@imports_memo.clear
     end
   end
 
@@ -199,8 +201,8 @@ module Noir::GoCalleeExtractor
   end
 
   # One parse, both tables, memoized.
-  private def collect_top_level_bodies(source : String,
-                                       file_path : String) : Tuple(Hash(String, FunctionBody), Hash(String, Array(FunctionBody)))
+  def collect_top_level_bodies(source : String,
+                               file_path : String) : Tuple(Hash(String, FunctionBody), Hash(String, Array(FunctionBody)))
     fn_key = Noir::ExtractionResultCache.key(source, "go_fn_bodies", file_path)
     method_key = Noir::ExtractionResultCache.key(source, "go_method_bodies", file_path)
 
@@ -214,6 +216,7 @@ module Noir::GoCalleeExtractor
     methods = Hash(String, Array(FunctionBody)).new
 
     Noir::TreeSitter.parse_go(source) do |root|
+      extract_import_aliases(root, source)
       Noir::TreeSitter.each_named_child(root) do |child|
         node_type = Noir::TreeSitter.node_type(child)
         next unless node_type == "function_declaration" || node_type == "method_declaration"
@@ -249,17 +252,16 @@ module Noir::GoCalleeExtractor
   def callees_for_routes_if(enabled : Bool,
                             source : String,
                             file_path : String,
-                            route_rows : Set(Int32),
+                            route_offsets : Set(Int32),
                             external_functions : Hash(String, FunctionBody),
                             external_methods : Hash(String, Array(FunctionBody)) = Hash(String, Array(FunctionBody)).new,
                             imported_functions : Hash(String, Hash(String, FunctionBody)) = Hash(String, Hash(String, FunctionBody)).new,
                             imported_methods : Hash(String, Hash(String, Array(FunctionBody))) = Hash(String, Hash(String, Array(FunctionBody))).new)
     return Hash(Int32, Array(Tuple(String, String, Int32))).new unless enabled
-    callees_for_routes(source, file_path, route_rows, external_functions, external_methods, imported_functions, imported_methods)
+    callees_for_routes(source, file_path, route_offsets, external_functions, external_methods, imported_functions, imported_methods)
   end
 
-  # For each call_expression at a row in `route_rows`, find the handler
-  # argument, walk its body, and return the 1-hop callees keyed by row.
+  # Resolve callees at the end byte of the handler-bearing call or struct field.
   # Each entry is a tuple `{name, callee_file_path, file_line_1_based}`.
   #
   # `external_methods` maps a (package-unqualified) method name to the
@@ -268,13 +270,13 @@ module Noir::GoCalleeExtractor
   # apps) resolves to its method body when the name is unambiguous.
   def callees_for_routes(source : String,
                          file_path : String,
-                         route_rows : Set(Int32),
+                         route_offsets : Set(Int32),
                          external_functions : Hash(String, FunctionBody),
                          external_methods : Hash(String, Array(FunctionBody)) = Hash(String, Array(FunctionBody)).new,
                          imported_functions : Hash(String, Hash(String, FunctionBody)) = Hash(String, Hash(String, FunctionBody)).new,
                          imported_methods : Hash(String, Hash(String, Array(FunctionBody))) = Hash(String, Hash(String, Array(FunctionBody))).new)
     by_route = Hash(Int32, Array(Tuple(String, String, Int32))).new
-    return by_route if route_rows.empty?
+    return by_route if route_offsets.empty?
     import_aliases = imported_functions.empty? && imported_methods.empty? ? Hash(String, String).new : extract_import_aliases(source)
     imported_receiver_vars = imported_methods.empty? ? Hash(String, String).new : extract_imported_receiver_vars(source, import_aliases)
 
@@ -288,12 +290,17 @@ module Noir::GoCalleeExtractor
       end
 
       Noir::TreeSitter.walk(root) do |node|
-        next unless Noir::TreeSitter.node_type(node) == "call_expression"
-        row = Noir::TreeSitter.node_start_row(node)
-        next unless route_rows.includes?(row)
+        handler_args = case Noir::TreeSitter.node_type(node)
+                       when "call_expression" then nil
+                       when "keyed_element"   then struct_handler_value(node, source) || next
+                       else                        next
+                       end
+        offset = LibTreeSitter.ts_node_end_byte(node).to_i
+        next unless route_offsets.includes?(offset)
+        handler_args ||= find_handler_args(node, source)
 
         callees = [] of Tuple(String, String, Int32)
-        find_handler_args(node, source).each do |raw_handler_arg|
+        handler_args.each do |raw_handler_arg|
           append_callees_for_handler_arg(
             unwrap_handler_arg(raw_handler_arg, source),
             source,
@@ -309,7 +316,7 @@ module Noir::GoCalleeExtractor
           )
         end
 
-        by_route[row] = callees unless callees.empty?
+        by_route[offset] = callees unless callees.empty?
       end
     end
 
@@ -525,7 +532,20 @@ module Noir::GoCalleeExtractor
   # carries the path and handler in different calls. When the routed call
   # itself is `Handler` / `HandlerFunc`, every non-string arg is treated
   # as a handler candidate.
-  private def find_handler_args(call_node : LibTreeSitter::TSNode, source : String) : Array(LibTreeSitter::TSNode)
+  # A route registered as a struct literal (go-zero's `rest.Route{Method: ...,
+  # Path: ..., Handler: RunHandler()}`): the `Handler:` value, as the one
+  # handler argument; nil for any other keyed element.
+  private def struct_handler_value(element : LibTreeSitter::TSNode, source : String) : Array(LibTreeSitter::TSNode)?
+    parts = [] of LibTreeSitter::TSNode
+    Noir::TreeSitter.each_named_child(element) do |child|
+      child = Noir::TreeSitter.first_named_child(child) || child if Noir::TreeSitter.node_type(child) == "literal_element"
+      parts << child
+    end
+    return unless parts.size == 2 && Noir::TreeSitter.node_text(parts[0], source) == "Handler"
+    [parts[1]]
+  end
+
+  def find_handler_args(call_node : LibTreeSitter::TSNode, source : String) : Array(LibTreeSitter::TSNode)
     found = [] of LibTreeSitter::TSNode
     args = Noir::TreeSitter.field(call_node, "arguments")
     return found unless args
@@ -570,7 +590,7 @@ module Noir::GoCalleeExtractor
     return false unless field
 
     case Noir::TreeSitter.node_text(field, source)
-    when "Handler", "HandlerFunc"
+    when "Handler", "HandlerFunc", "To"
       true
     else
       false
@@ -776,11 +796,27 @@ module Noir::GoCalleeExtractor
   # chi analyzer can turn `apiv1.Routes()` in a `.Mount(...)` call into
   # the package directory that declares `Routes`.
   def extract_import_aliases(source : String) : Hash(String, String)
-    aliases = Hash(String, String).new
-    Noir::TreeSitter.parse_go(source) do |root|
-      Noir::TreeSitter.walk(root) do |node|
-        next unless Noir::TreeSitter.node_type(node) == "import_spec"
+    key = Noir::ExtractionResultCache.source_fingerprint(source)
+    Noir::ExtractionResultCache.fetch(@@imports_memo, key, @@bodies_memo_mutex) do
+      aliases = {} of String => String
+      Noir::TreeSitter.parse_go(source) { |root| aliases = read_import_aliases(root, source) }
+      aliases
+    end
+  end
 
+  def extract_import_aliases(root : LibTreeSitter::TSNode, source : String) : Hash(String, String)
+    key = Noir::ExtractionResultCache.source_fingerprint(source)
+    Noir::ExtractionResultCache.fetch(@@imports_memo, key, @@bodies_memo_mutex) { read_import_aliases(root, source) }
+  end
+
+  private def read_import_aliases(root, source)
+    aliases = {} of String => String
+    Noir::TreeSitter.each_named_child(root) do |decl|
+      # Imports are top-level. Retain tree-sitter's recovered imports in
+      # malformed declarations too.
+      next unless Noir::TreeSitter.node_type(decl) == "import_declaration" || Noir::TreeSitter.node_has_error?(decl)
+      Noir::TreeSitter.walk(decl) do |node|
+        next unless Noir::TreeSitter.node_type(node) == "import_spec"
         alias_name : String? = nil
         import_path : String? = nil
         Noir::TreeSitter.each_named_child(node) do |child|
@@ -791,7 +827,6 @@ module Noir::GoCalleeExtractor
             import_path = unquote_import_path(Noir::TreeSitter.node_text(child, source))
           end
         end
-
         next unless path = import_path
         name = alias_name || default_import_alias(path)
         next if name.empty? || name == "_" || name == "."

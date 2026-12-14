@@ -1,10 +1,12 @@
 require "../../../miniparsers/python_route_extractor_ts"
 require "../../engines/python_engine"
-require "../../../detector/detectors/python/fasthtml"
+require "../../../detector/rule_detector"
 
 module Analyzer::Python
   class FastHTML < PythonEngine
     analyzer_for "python_fasthtml"
+
+    include RuleDetector::SourceCheck
 
     # Reference: https://www.fastht.ml/docs/explains/routes.html
     #
@@ -32,16 +34,9 @@ module Analyzer::Python
     # sit under the prefix, which FastHTML prepends as-is.
     API_ROUTER_RE = /^\s*(\w+)\s*=\s*(?:\w+\.)?APIRouter\s*\(\s*(?:prefix\s*=\s*)?(?:(['"])(.*?)\2)?/m
 
-    def analyze
-      ordered_parallel_analyze(python_source_files) do |path|
-        analyze_file(path, python_base_path_for(path))
-      end.each { |endpoints| result.concat(endpoints) }
-      result
-    end
-
     private def analyze_file(path : ::String, base_path : ::String) : Array(Endpoint)?
       source = read_file_content(path)
-      return unless source.includes?("fasthtml") && source.matches?(Detector::Python::FastHTML::IMPORT_RE)
+      return unless source_detector.detect(path, source)
 
       rt_names = ["rt"]
       source.scan(RT_NAME_RE) { |m| rt_names << m[1] }
@@ -68,8 +63,7 @@ module Analyzer::Python
                     ["GET", "POST"]
                   end
 
-        path_names = [] of ::String
-        url = route.gsub(PATH_PARAM_RE) { path_names << $~[1]; "{#{$~[1]}}" }
+        url, path_names = Noir::URLPath.rewrite_names(route, PATH_PARAM_RE)
         ws = deco.attribute_name == "ws"
         arg_names = [] of ::String
         parse_function_def(lines, def_line).try &.params.each do |param|

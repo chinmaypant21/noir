@@ -9,7 +9,7 @@ sort_by = "weight"
 변경 사항을 보내는 방법, Crystal 설치, Noir 빌드, 테스트와 린터 실행을 다룹니다.
 
 {% mascot(mood="good") %}
-버그 수정, 기능, 문서, 픽스처. 어떤 기여든 Noir를 앞으로 밀어줘. 와줘서 고마워.
+버그를 고치거나 새 기능을 만들어도 좋고, 문서나 테스트 픽스처를 다듬어도 좋아. Noir에 힘을 보태러 와 줘서 고마워!
 {% end %}
 
 ## 기여 방법
@@ -20,7 +20,7 @@ sort_by = "weight"
     git checkout -b your-feature-name
     ```
 3.  **코드를 수정**합니다.
-4.  명확한 커밋 메시지와 함께 **커밋**합니다.
+4.  메시지를 명확히 적어 **커밋**합니다.
 5.  포크한 저장소에 **푸시**합니다.
     ```sh
     git push origin your-feature-name
@@ -30,6 +30,12 @@ sort_by = "weight"
 자세한 가이드라인은 [CONTRIBUTING.md](https://github.com/owasp-noir/noir/blob/main/.github/CONTRIBUTING.md)를 참조하세요.
 
 ## 개발 환경 설정
+
+### GitHub Codespaces
+
+로컬 설치를 건너뛰려면 저장소를 codespace로 여세요. GitHub에서 **Code → Codespaces → Create codespace on main**을 누르거나 [codespaces.new/owasp-noir/noir](https://codespaces.new/owasp-noir/noir)로 가면 됩니다. dev container에 Crystal과 빌드 의존성, `just`가 들어 있고 `shards install`도 자동으로 실행됩니다. 열리면 `just build`와 `just test`가 그대로 동작합니다.
+
+4코어 머신을 요구합니다. 첫 빌드에 메모리가 약 10GB, 테스트 빌드에 약 13GB 필요한데, 기본 2코어 8GB 머신에는 스왑이 없어서 컴파일러가 강제 종료됩니다. 첫 빌드는 2분쯤, 첫 테스트 실행은 5분쯤 걸립니다.
 
 ### Crystal 설치
 
@@ -65,7 +71,9 @@ shards install
 shards build
 ```
 
-프로덕션 빌드는 `--release`를 붙여 만듭니다(컴파일은 느리지만 실행은 2–3배 빠릅니다). 벤치마크를 돌리거나 배포된 릴리스와 비교할 때 쓰세요. 디버그 빌드는 눈에 띄게 느려서 멀쩡한 빌드가 성능 회귀처럼 보일 수 있습니다. `just` 레시피는 공식 릴리스 빌드와 같은 플래그(`--release --no-debug --production`)를 씁니다.
+Linux에서는 `just build`로 빌드하거나, 명령에 `--link-flags=-Wl,--no-export-dynamic`을 붙이세요. 그대로 동적 빌드하면 내보내는 심볼이 너무 많아서, 바이너리가 시작하자마자 `symbol lookup error`로 끝납니다. `just` 레시피는 이 플래그를 알아서 붙입니다.
+
+프로덕션 빌드는 `--release`를 붙여 만듭니다(컴파일은 느리지만 실행은 2~3배 빠릅니다). 벤치마크를 돌리거나 배포된 릴리스와 비교할 때 쓰세요. 디버그 빌드는 눈에 띄게 느려서 멀쩡한 빌드가 성능 회귀처럼 보일 수 있습니다. `just` 레시피는 공식 릴리스 빌드와 같은 플래그(`--release --no-debug --production`)를 씁니다.
 
 ```sh
 shards build --release

@@ -3,22 +3,21 @@
    themed page background. nav.js drops the attribute on first scroll. #}
 <header class="site-header"{% if over_hero %} data-over-hero{% endif %}>
   <div class="header-inner">
-    <button class="icon-btn hamburger" id="drawerToggle" aria-label="{{ "ui.open_nav" | t }}" aria-expanded="false" aria-controls="sidebar">
+    <button class="icon-btn hamburger" id="drawerToggle" aria-label="{{ "ui.open_nav" | t }}" data-open-label="{{ "ui.open_nav" | t }}" data-close-label="{{ "ui.close_nav" | t }}" aria-expanded="false" aria-controls="sidebar">
       <svg class="ic" aria-hidden="true"><use href="#i-menu-2"/></svg>
     </button>
 
     <a href="{{ base_url }}{{ lang_prefix }}/" class="header-logo" aria-label="{{ "ui.home" | t }}">
-      <img class="logo-dark" src="{{ base_url }}/images/noir-dark.png" alt="OWASP Noir" width="1280" height="337">
-      <img class="logo-light" src="{{ base_url }}/images/noir-light.png" alt="OWASP Noir" width="1280" height="337">
+      <img class="logo-dark" src="{{ base_url }}/logos/owasp-noir-white.svg" alt="OWASP Noir" width="1161" height="261">
+      <img class="logo-light" src="{{ base_url }}/logos/owasp-noir-black.svg" alt="OWASP Noir" width="1161" height="261">
     </a>
-    <a class="header-version" href="https://github.com/owasp-noir/noir/releases" target="_blank" rel="noopener noreferrer">v1.4.0</a>
+    {% if docs_layout %}
+    <a class="docs-brand" href="{{ base_url }}{{ lang_prefix }}/get_started/">Docs</a>
+    {% endif %}
+    <a class="header-version" href="https://github.com/owasp-noir/noir/releases" target="_blank" rel="noopener noreferrer">v1.6.0</a>
 
     <nav class="header-nav" aria-label="{{ "ui.primary_nav_aria" | t }}">
-      <a href="{{ base_url }}{{ lang_prefix }}/get_started/overview/">{{ "nav.get_started" | t }}</a>
-      <a href="{{ base_url }}{{ lang_prefix }}/usage/">{{ "nav.usage" | t }}</a>
-      <a href="{{ base_url }}{{ lang_prefix }}/development/">{{ "nav.development" | t }}</a>
-      <a href="{{ base_url }}{{ lang_prefix }}/blog/">{{ "nav.blog" | t }}</a>
-      <a href="{{ base_url }}{{ lang_prefix }}/resources/">{{ "nav.resources" | t }}</a>
+      {% include "partials/primary-links.html" %}
     </nav>
 
     <div class="header-right">
@@ -50,3 +49,9 @@
     </div>
   </div>
 </header>
+{% if not docs_layout %}
+<div class="drawer-scrim" id="drawerScrim"></div>
+<nav class="docs-sidebar primary-drawer" id="sidebar" aria-label="{{ "ui.primary_nav_aria" | t }}">
+  {% include "partials/primary-links.html" %}
+</nav>
+{% endif %}

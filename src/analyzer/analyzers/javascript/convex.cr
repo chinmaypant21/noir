@@ -20,7 +20,7 @@ module Analyzer::Javascript
 
     def analyze
       owners = js_package_owners(PACKAGE_MARKERS)
-      return @result unless owners.values.includes?(true)
+      return @result unless owners.has_value?(true)
 
       ordered_scan_files(get_files_by_extensions(DEFAULT_EXTENSIONS)) do |path|
         content = read_file_content(path)
@@ -28,7 +28,7 @@ module Analyzer::Javascript
         next unless owned_by_js_package?(path, owners)
         next if js_test_file?(path)
 
-        Noir::JSObjectConfigExtractor.extract(content, ["method", "handler"]).compact_map do |route|
+        Noir::JSObjectConfigExtractor.extract(content, ["method", "handler"], path).compact_map do |route|
           method = route.string("method").try(&.upcase)
           next unless method && METHODS.includes?(method)
           url = route.string("path") || route.string("pathPrefix").try { |prefix| "#{prefix}*" }

@@ -85,6 +85,7 @@ module Analyzer::Rust
             extract_path_params(full_path, endpoint)
 
             if handler_name && (handler_function = function_index[handler_name]?)
+              endpoint.handler = local_handler(handler_name, function_index, source, path)
               scan_function(handler_function, source, endpoint)
               attach_handler_callees(handler_function, source, path, endpoint) if include_callee
             end
@@ -147,10 +148,6 @@ module Analyzer::Rust
       return ensure_leading_slash(route_path) if prefix.empty?
       combined = "/#{prefix.strip('/')}/#{route_path.lstrip('/')}".rstrip('/')
       combined.empty? ? "/" : combined
-    end
-
-    private def ensure_leading_slash(route_path : String) : String
-      route_path.starts_with?("/") ? route_path : "/#{route_path}"
     end
 
     # Route terminals: `.to(handler)` binds a handler fn; `.to_file` /
@@ -301,6 +298,7 @@ module Analyzer::Rust
           endpoint = Endpoint.new(assoc_path, method, details)
           extract_path_params(assoc_path, endpoint)
           if handler && (handler_function = function_index[handler]?)
+            endpoint.handler = local_handler(handler, function_index, source, path)
             scan_function(handler_function, source, endpoint)
             attach_handler_callees(handler_function, source, path, endpoint) if include_callee
           end
@@ -323,12 +321,6 @@ module Analyzer::Rust
         cursor = mfr[1]
       end
       [] of String
-    end
-
-    private def extract_path_params(route : String, endpoint : Endpoint)
-      route.scan(/:(\w+)/) do |match|
-        endpoint.push_param(Param.new(match[1], "", "path"))
-      end
     end
 
     # Header / cookie / `header::Name` extraction from the handler

@@ -6,6 +6,8 @@ require "./import_graph"
 require "./java_route_extractor_ts"
 require "../utils/text_file"
 require "../utils/jvm_literal"
+require "../utils/jackson_naming"
+require "./jvm_ts_helpers"
 
 module Noir
   # Tree-sitter-backed parameter extractor for Java/Spring.
@@ -23,6 +25,8 @@ module Noir
   # concern out of here keeps the extractor source-scoped and testable.
   module TreeSitterJavaParameterExtractor
     extend self
+    extend JvmTsHelpers::JavaStringLiterals
+    extend JvmTsHelpers::Modifiers
 
     # Primitive / stdlib types whose name we emit directly as a
     # parameter. Everything else is looked up in `class_fields` for
@@ -73,6 +77,10 @@ module Noir
     # value. They name no single input, so they emit nothing.
     MAP_LIKE_TYPES = Set{"Map", "HashMap", "LinkedHashMap", "MultiValueMap", "LinkedMultiValueMap", "HttpHeaders"}
 
+    # Lookups by key on one of those maps (`params.get("key")`,
+    # `headers.getFirst("X-Trace")`).
+    MAP_ACCESSORS = {"get", "getFirst", "getOrDefault", "containsKey", "getValuesAsList"}
+
     # Request parameters `PageableHandlerMethodArgumentResolver` reads.
     PAGEABLE_PARAMS = {"page", "size", "sort"}
 
@@ -84,16 +92,22 @@ module Noir
     # field on such a class as settable — otherwise the extremely common
     # `@Data`-annotated Spring DTO yields zero body parameters.
     LOMBOK_FIELD_BINDING_ANNOTATIONS = Set{"Data", "Setter", "Value"}
+    # The subset that writes bean setters (`setFoo` for `boolean isFoo`);
+    # `@Value` binds through its constructor, by field name.
+    LOMBOK_SETTER_ANNOTATIONS = Set{"Data", "Setter"}
 
     # Spring `HttpHeaders` constant → canonical header name. Matches
     # the table the legacy analyzer maintained; necessary because
     # tree-sitter reports the constant as a `field_access` node
     # (e.g. `HttpHeaders.AUTHORIZATION`), not the string value.
     HTTP_HEADER_SPECIAL_CASES = {
+      "Content-Md5"      => "Content-MD5",
+      "Dnt"              => "DNT",
       "Etag"             => "ETag",
       "Te"               => "TE",
       "Www-Authenticate" => "WWW-Authenticate",
       "X-Frame-Options"  => "X-Frame-Options",
+      "X-Xss-Protection" => "X-XSS-Protection",
     }
 
     # A Java `import` declaration. `wildcard` is true for star imports
@@ -105,17 +119,40 @@ module Noir
     alias ImportDecl = Noir::ImportGraph::ImportRef
 
     struct FieldInfo
+      # The bean property Spring binds: the declared field name, except
+      # `boolean isFoo`, whose accessors make it `foo`.
       getter name : String
+      # The declared Java field name, which Gson reads JSON by.
+      getter field_name : String
       getter access_modifier : String # "public", "private", "protected", ""
       getter? has_setter : Bool
       getter init_value : String # "" when no initializer
-      # Wire name in a JSON body: `@JsonProperty("display_name")`, else `name`.
-      getter json_name : String
+      # Wire name in a JSON body: `@JsonProperty("display_name")`, else
+      # `name` (or its `@JsonNaming` translation).
+      property json_name : String
+      # The JSON key is settled by `@JsonProperty` or the class `@JsonNaming`;
+      # the module-wide Jackson default leaves it alone.
+      property? json_name_fixed : Bool = false
+      # The declaring class's `@JsonRootName`: the key the body is wrapped
+      # in under `UNWRAP_ROOT_VALUE`.
+      property json_root : String? = nil
       # Declared Java type as written (`Pager`, `MultipartFile[]`), "" when unknown.
       getter type_name : String
+      # Jackson `@JsonUnwrapped(prefix, suffix)`: the field has no key of its
+      # own, its type's properties sit inline in the parent object.
+      # `TreeSitterJavaDtoIndex` replaces such a field with those properties.
+      # A nil affix was written as something other than a string literal.
+      getter unwrap : {String?, String?}?
+      # Jackson `@JsonIgnore` on the field or one of its accessors, or a
+      # `transient` field nothing else names: a JSON body never binds it. Form/query binding (`WebDataBinder`) ignores
+      # Jackson annotations, so it still binds there.
+      property? json_ignored : Bool
 
-      def initialize(@name, @access_modifier, @has_setter, @init_value, json_name : String? = nil, @type_name = "")
+      def initialize(@name, @access_modifier, @has_setter, @init_value, json_name : String? = nil, @type_name = "",
+                     @unwrap = nil, @json_ignored = false, field_name : String? = nil)
+        @field_name = field_name || @name
         @json_name = json_name || @name
+        @json_name_fixed = !json_name.nil?
       end
 
       # Jackson renames apply to JSON bodies only; form/query binding goes
@@ -161,9 +198,11 @@ module Noir
         class_name = Noir::TreeSitter.node_text(name_node, source)
         body = Noir::TreeSitter.field(decl, "body")
         next unless body
-        lombok_setters = lombok_field_binding?(decl, source)
-        fields = collect_class_fields(body, source, lombok_setters)
-        results[class_name] = fields unless fields.empty?
+        lombok_setters = lombok_annotated?(decl, source, LOMBOK_FIELD_BINDING_ANNOTATIONS)
+        bean_setters = lombok_annotated?(decl, source, LOMBOK_SETTER_ANNOTATIONS)
+        fields = apply_json_naming(collect_class_fields(body, source, lombok_setters, bean_setters), json_naming_of(decl, source), json_root_of(decl, source))
+        fields = apply_json_ignore_properties(fields, decl, source)
+        type_keys(decl, class_name, source).each { |key| results[key] = fields } unless fields.empty?
       end
       # Java records: the header components ARE the bindable fields (a
       # record can't declare extra instance state), bound through the
@@ -176,11 +215,63 @@ module Noir
           name_node = Noir::TreeSitter.field(decl, "name")
           next unless name_node
           class_name = Noir::TreeSitter.node_text(name_node, source)
-          fields = collect_record_fields(decl, source)
-          results[class_name] = fields unless fields.empty? || results.has_key?(class_name)
+          fields = apply_json_naming(collect_record_fields(decl, source), json_naming_of(decl, source), json_root_of(decl, source))
+          fields = apply_json_ignore_properties(fields, decl, source)
+          next if fields.empty?
+          type_keys(decl, class_name, source).each { |key| results[key] ||= fields }
         end
       end
       results
+    end
+
+    # Apply a class-level Jackson naming strategy to the fields that have no
+    # explicit `@JsonProperty`, and mark every field settled either way.
+    # `root` is the class's `@JsonRootName`.
+    def apply_json_naming(fields : Array(FieldInfo), strategy : String?, root : String? = nil) : Array(FieldInfo)
+      return fields unless strategy || root
+      fields.map do |field|
+        if strategy
+          field.json_name = Noir::JacksonNaming.translate(field.name, strategy) unless field.json_name_fixed?
+          field.json_name_fixed = true
+        end
+        field.json_root = root
+        field
+      end
+    end
+
+    # A class-level `@JsonIgnoreProperties({"a", "b"})` names JSON keys a body
+    # never binds. Matched against the wire name, after any `@JsonNaming`.
+    private def apply_json_ignore_properties(fields : Array(FieldInfo), decl : LibTreeSitter::TSNode, source : String) : Array(FieldInfo)
+      ignored = json_ignored_properties(decl, source)
+      return fields if ignored.empty?
+      fields.map do |field|
+        field.json_ignored = true if ignored.includes?(field.json_name)
+        field
+      end
+    end
+
+    # The keys of a `@JsonIgnoreProperties` on a class: every string literal
+    # in its arguments, the only String-valued attribute being `value`.
+    # `allowSetters = true` still reads them from a request body.
+    private def json_ignored_properties(decl : LibTreeSitter::TSNode, source : String) : Set(String)
+      names = Set(String).new
+      return names unless ann = annotation_node_on(decl, source, "JsonIgnoreProperties")
+      return names if annotation_text(ann, source).matches?(/\ballowSetters\s*=\s*true\b/)
+      return names unless args = Noir::TreeSitter.field(ann, "arguments")
+      Noir::TreeSitter.walk(args) do |node|
+        names << decode_string_literal(node, source) if Noir::TreeSitter.node_type(node) == "string_literal"
+      end
+      names
+    end
+
+    private def json_naming_of(decl : LibTreeSitter::TSNode, source : String) : String?
+      return unless ann = annotation_node_on(decl, source, "JsonNaming")
+      Noir::JacksonNaming.annotation_strategy(Noir::TreeSitter.node_text(ann, source))
+    end
+
+    private def json_root_of(decl : LibTreeSitter::TSNode, source : String) : String?
+      return unless ann = annotation_node_on(decl, source, "JsonRootName")
+      Noir::JacksonNaming.annotation_root_name(Noir::TreeSitter.node_text(ann, source))
     end
 
     private def walk_record_declarations(node : LibTreeSitter::TSNode, &block : LibTreeSitter::TSNode ->)
@@ -205,7 +296,8 @@ module Noir
         name = Noir::TreeSitter.node_text(name_node, source)
         next if name.empty?
         type_name = Noir::TreeSitter.field(component, "type").try { |node| Noir::TreeSitter.node_text(node, source) } || ""
-        fields << FieldInfo.new(name, "public", true, "", json_property_name(component, source), type_name)
+        fields << FieldInfo.new(name, "public", true, "", json_property_name(component, source), type_name,
+          json_unwrap(component, source), json_ignore?(component, source) || json_read_only?(component, source))
       end
       fields
     end
@@ -215,6 +307,41 @@ module Noir
     private def json_property_name(decl : LibTreeSitter::TSNode, source : String) : String?
       return unless ann = annotation_node_on(decl, source, "JsonProperty")
       annotation_string_arg(ann, source).presence
+    end
+
+    # `@JsonProperty(access = READ_ONLY)`: serialized only, never read from a
+    # request body. `WRITE_ONLY` is the opposite and still binds.
+    private def json_read_only?(decl : LibTreeSitter::TSNode, source : String) : Bool
+      return false unless ann = annotation_node_on(decl, source, "JsonProperty")
+      annotation_text(ann, source).matches?(/\baccess\s*=\s*(?:[\w.]*\.)?READ_ONLY\b/)
+    end
+
+    # `@JsonIgnore` (not `@JsonIgnore(false)`) on a field or accessor.
+    private def json_ignore?(decl : LibTreeSitter::TSNode, source : String) : Bool
+      return false unless ann = annotation_node_on(decl, source, "JsonIgnore")
+      !annotation_text(ann, source).matches?(/\(\s*(?:value\s*=\s*)?false\s*\)/)
+    end
+
+    # `{prefix, suffix}` of a `@JsonUnwrapped` field or record component
+    # (both "" by default, nil when not a string literal); nil when absent
+    # or `enabled = false`.
+    private def json_unwrap(decl : LibTreeSitter::TSNode, source : String) : {String?, String?}?
+      return unless ann = annotation_node_on(decl, source, "JsonUnwrapped")
+      prefix : String? = ""
+      suffix : String? = ""
+      if args = Noir::TreeSitter.field(ann, "arguments")
+        Noir::TreeSitter.each_named_child(args) do |arg|
+          next unless Noir::TreeSitter.node_type(arg) == "element_value_pair"
+          key = Noir::TreeSitter.field(arg, "key").try { |node| Noir::TreeSitter.node_text(node, source) }
+          val = Noir::TreeSitter.field(arg, "value")
+          next unless key && val
+          return if key == "enabled" && Noir::TreeSitter.node_text(val, source) == "false"
+          literal = decode_string_literal(val, source) if Noir::TreeSitter.node_type(val) == "string_literal"
+          prefix = literal if key == "prefix"
+          suffix = literal if key == "suffix"
+        end
+      end
+      {prefix, suffix}
     end
 
     # Simple names of the `@interface` types declared in `source` that are
@@ -253,9 +380,39 @@ module Noir
         next unless super_node
         super_name = simple_superclass_name(Noir::TreeSitter.node_text(super_node, source))
         next if super_name.empty?
-        results[Noir::TreeSitter.node_text(name_node, source)] = super_name
+        type_keys(decl, Noir::TreeSitter.node_text(name_node, source), source).each { |key| results[key] = super_name }
       end
       results
+    end
+
+    TYPE_DECLARATIONS = Set{"class_declaration", "interface_declaration", "enum_declaration", "record_declaration"}
+
+    # Index keys for a type: its simple name, plus `Outer.Inner` when it is
+    # nested, the name a parameter written `Outer.Inner` resolves to.
+    private def type_keys(decl : LibTreeSitter::TSNode, name : String, source : String) : Array(String)
+      qualified = name
+      node = decl
+      while node = Noir::TreeSitter.parent(node)
+        next unless TYPE_DECLARATIONS.includes?(Noir::TreeSitter.node_type(node))
+        next unless outer = Noir::TreeSitter.field(node, "name")
+        qualified = "#{Noir::TreeSitter.node_text(outer, source)}.#{qualified}"
+      end
+      qualified == name ? [name] : [name, qualified]
+    end
+
+    # The DTO index key a written type resolves to: the longest dotted
+    # suffix the index knows (`com.ex.OrderDto.Request` -> `OrderDto.Request`
+    # -> `Request`). `qualified_only` never falls back to the bare simple
+    # name of a dotted type, so `org.example.Model` does not bind a project
+    # `Model`.
+    private def dto_key(class_fields : Hash(String, Array(FieldInfo)), type_name : String, qualified_only = false) : String?
+      parts = type_name.strip.split('.')
+      last = qualified_only && parts.size > 1 ? parts.size - 2 : parts.size - 1
+      (0..last).each do |i|
+        key = parts[i..].join('.')
+        return key if class_fields.has_key?(key)
+      end
+      nil
     end
 
     # `extends com.example.Base<T>` -> `Base`. The tree-sitter
@@ -291,7 +448,8 @@ module Noir
                                        index : FileIndex? = nil,
                                        injected_annotations : Set(String)? = nil,
                                        converted_types : Set(String)? = nil,
-                                       disallowed_fields : Array(String)? = nil) : Array(Param)
+                                       disallowed_fields : Array(String)? = nil,
+                                       injected_types : Set(String)? = nil) : Array(Param)
       index ||= build_file_index(root, source)
       method = find_method(index, class_name, method_name, target_line)
       return [] of Param unless method
@@ -302,7 +460,8 @@ module Noir
       resolved_constants = constants || TreeSitterJavaRouteExtractor.extract_string_constants_from(root, source)
       model_attributes = index.suppliers[class_name] ||= model_attribute_suppliers(root, source, class_name)
       collect_method_params(method, source, verb, parameter_format, class_fields, resolved_constants, class_name, model_attributes,
-        injected_annotations || Set(String).new, converted_types || Set(String).new, disallowed_fields || [] of String)
+        injected_annotations || Set(String).new, converted_types || Set(String).new, disallowed_fields || [] of String,
+        injected_types || Set(String).new)
     end
 
     # Per-file memo for callers that look up many routes in one parsed
@@ -677,15 +836,6 @@ module Noir
       end
     end
 
-    private def find_modifiers(decl : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
-      count = LibTreeSitter.ts_node_named_child_count(decl)
-      count.times do |i|
-        child = LibTreeSitter.ts_node_named_child(decl, i.to_u32)
-        return child if Noir::TreeSitter.node_type(child) == "modifiers"
-      end
-      nil
-    end
-
     private def simple_name(full : String) : String
       if idx = full.rindex('.')
         full[(idx + 1)..]
@@ -712,10 +862,22 @@ module Noir
 
     private def collect_class_fields(body : LibTreeSitter::TSNode,
                                      source : String,
-                                     lombok_setters : Bool = false) : Array(FieldInfo)
+                                     lombok_setters : Bool = false,
+                                     bean_setters : Bool = false) : Array(FieldInfo)
       # First pass: collect field declarations.
-      declared = [] of Tuple(String, String, String, String?, String) # name, access, init_value, json_name, type
+      declared = [] of Tuple(String, String, String, String?, String, {String?, String?}?) # name, access, init_value, json_name, type, unwrap
       setter_targets = Set(String).new
+      # Jackson drops a property any accessor `@JsonIgnore`s, unless another
+      # one names it with `@JsonProperty` (the write-only password idiom:
+      # `@JsonIgnore` getter, `@JsonProperty` setter).
+      json_ignored = Set(String).new
+      json_kept = Set(String).new
+      read_only = Set(String).new
+      # Jackson does not read a `transient` field as a property; a setter
+      # (written or Lombok) or `@JsonProperty` still binds it.
+      transient_fields = Set(String).new
+      # `@JsonProperty("hh") setH(..)`: the accessor names the property's key.
+      renamed = Hash(String, String).new
 
       Noir::TreeSitter.each_named_child(body) do |member|
         case Noir::TreeSitter.node_type(member)
@@ -725,7 +887,7 @@ module Noir
           # request body populates — skip them. This also keeps Lombok
           # `@Data` from promoting constants to params, since Lombok
           # never synthesises accessors for static fields.
-          next if field_static?(member, source)
+          next if field_modifier?(member, source, "static")
           access = modifier_access(member, source)
           type_node = Noir::TreeSitter.field(member, "type")
           type_name = type_node ? Noir::TreeSitter.node_text(type_node, source) : ""
@@ -738,11 +900,47 @@ module Noir
           if value_node = Noir::TreeSitter.field(dec, "value")
             init = Noir::TreeSitter.node_text(value_node, source)
           end
-          declared << {name, access, init, json_property_name(member, source), type_name}
+          declared << {name, access, init, json_property_name(member, source), type_name, json_unwrap(member, source)}
+          json_ignored << name if json_ignore?(member, source)
+          if json_read_only?(member, source)
+            read_only << name
+          elsif annotation_node_on(member, source, "JsonProperty")
+            json_kept << name
+          end
+          if field_modifier?(member, source, "transient") && !annotation_node_on(member, source, "Setter")
+            transient_fields << name
+          end
         when "method_declaration"
           mn = Noir::TreeSitter.field(member, "name")
           next unless mn
           name = Noir::TreeSitter.node_text(mn, source)
+          accessor = name.match(/\A(?:get|set|is)([A-Z]\w*)\z/)
+          property = accessor.try { |found| found[1][0].downcase.to_s + found[1][1..] }
+          # `isMask(int bit)` is no getter: Jackson links a method to a
+          # property only when a getter takes nothing and a setter one value.
+          arity = 0
+          if parameters = Noir::TreeSitter.field(member, "parameters")
+            Noir::TreeSitter.each_named_child(parameters) { arity += 1 }
+          end
+          read_only_member = false
+          if property && arity == (name.starts_with?("set") ? 1 : 0)
+            json_ignored << property if json_ignore?(member, source)
+            read_only_member = json_read_only?(member, source)
+            read_only << property if read_only_member
+          end
+          # `@JsonSetter("encryptedValue") setEncryptedValueBase64(..)` binds
+          # the key it names, whatever the method is called. A READ_ONLY
+          # `@JsonProperty` binds nothing; its setter still serves form binding.
+          {"JsonProperty", "JsonSetter"}.each do |binding|
+            next if read_only_member
+            next unless ann = annotation_node_on(member, source, binding)
+            named = annotation_string_arg(ann, source).presence
+            json_kept << named if named
+            if property
+              json_kept << property
+              renamed[property] ||= named if named
+            end
+          end
           next unless name.starts_with?("set") && name.size > 3
           # Convert `setFoo` → `foo` for field-name matching.
           base = name[3].downcase.to_s + name[4..]
@@ -750,31 +948,49 @@ module Noir
         end
       end
 
-      declared.map do |name, access, init, json_name, type_name|
+      declared.map do |field_name, access, init, json_name, type_name, unwrap|
+        # Lombok and bean accessors for a primitive `boolean isFoo` are
+        # `isFoo()` / `setFoo()`, so Jackson and `WebDataBinder` both bind
+        # the property `foo`. A `Boolean isFoo` gets `setIsFoo()` and keeps
+        # its name; `@JsonProperty` on the field names the key itself. An
+        # acronym (`isURL`) keeps its name too: `Introspector` would not
+        # lowercase `URL`, while Jackson would.
+        name = field_name
+        if !json_name && type_name == "boolean" && field_name.matches?(/\Ais[A-Z](?![A-Z])/) && !setter_targets.includes?(field_name)
+          property = field_name[2].downcase.to_s + field_name[3..]
+          name = property if bean_setters || setter_targets.includes?(property)
+        end
+        # Field annotations are keyed by the field, accessor ones by the property.
+        keys = {field_name, name}
         has_setter = lombok_setters || setter_targets.includes?(name)
-        FieldInfo.new(name, access, has_setter, init, json_name, type_name)
+        json_name ||= renamed[name]?
+        kept = keys.any? { |key| json_kept.includes?(key) }
+        ignored = keys.any? { |key| json_ignored.includes?(key) } && !kept && !(json_name && json_kept.includes?(json_name))
+        ignored ||= transient_fields.includes?(field_name) && !has_setter && !kept
+        ignored ||= keys.any? { |key| read_only.includes?(key) }
+        FieldInfo.new(name, access, has_setter, init, json_name, type_name, unwrap, ignored, field_name)
       end
     end
 
-    # True when `decl` carries a Lombok class annotation that synthesises
-    # field accessors (`@Data` / `@Setter` / `@Value`). Such a class
-    # exposes every instance field to request-body binding even though no
-    # `setX(...)` method is written out in source.
-    private def lombok_field_binding?(decl : LibTreeSitter::TSNode, source : String) : Bool
+    # True when `decl` carries one of the Lombok class annotations `names`.
+    # With `LOMBOK_FIELD_BINDING_ANNOTATIONS`, the class exposes every
+    # instance field to request-body binding even though no `setX(...)`
+    # method is written out in source.
+    private def lombok_annotated?(decl : LibTreeSitter::TSNode, source : String, names : Set(String)) : Bool
       each_annotation_on(decl, source) do |name|
-        return true if LOMBOK_FIELD_BINDING_ANNOTATIONS.includes?(name)
+        return true if names.includes?(name)
       end
       false
     end
 
-    # True when a `field_declaration`'s modifier list includes `static`.
-    private def field_static?(decl : LibTreeSitter::TSNode, source : String) : Bool
+    # True when a `field_declaration`'s modifier list includes `keyword`.
+    private def field_modifier?(decl : LibTreeSitter::TSNode, source : String, keyword : String) : Bool
       mods = find_modifiers(decl)
       return false unless mods
       count = LibTreeSitter.ts_node_child_count(mods)
       count.times do |i|
         child = LibTreeSitter.ts_node_child(mods, i.to_u32)
-        return true if Noir::TreeSitter.node_text(child, source) == "static"
+        return true if Noir::TreeSitter.node_text(child, source) == keyword
       end
       false
     end
@@ -809,7 +1025,8 @@ module Noir
                                       model_attributes = [] of ModelAttributeSupplier,
                                       injected_annotations = Set(String).new,
                                       converted_types = Set(String).new,
-                                      disallowed_fields = [] of String) : Array(Param)
+                                      disallowed_fields = [] of String,
+                                      injected_types = Set(String).new) : Array(Param)
       params = [] of Param
       fparams = Noir::TreeSitter.field(method, "parameters")
       return params unless fparams
@@ -822,7 +1039,17 @@ module Noir
 
       Noir::TreeSitter.each_named_child(fparams) do |fp|
         next unless Noir::TreeSitter.node_type(fp) == "formal_parameter"
-        current_format = emit_param_for(fp, method, source, verb, current_format, parameter_format, class_fields, constants, current_class, params, model_attributes, injected_annotations, converted_types, disallowed_fields)
+        current_format = emit_param_for(fp, method, source, verb, current_format, parameter_format, class_fields, constants, current_class, params, model_attributes, injected_annotations, converted_types, disallowed_fields, injected_types)
+      end
+
+      # A JSON body and a form body cannot share one request: a value Spring
+      # binds implicitly next to a JSON `@RequestBody` (`create(type: String,
+      # @RequestBody req: Ev)`) can only arrive on the query string.
+      if params.any? { |param| param.param_type == "json" }
+        params.map! do |param|
+          param.param_type = "query" if param.param_type == "form"
+          param
+        end
       end
 
       # Collapse duplicate `(name, type)` params. A handler binding two
@@ -848,7 +1075,8 @@ module Noir
                                model_attributes = [] of ModelAttributeSupplier,
                                injected_annotations = Set(String).new,
                                converted_types = Set(String).new,
-                               disallowed_fields = [] of String) : String?
+                               disallowed_fields = [] of String,
+                               injected_types = Set(String).new) : String?
       type_node = Noir::TreeSitter.field(fp, "type")
       name_node = Noir::TreeSitter.field(fp, "name")
       return parameter_format unless type_node && name_node
@@ -863,6 +1091,7 @@ module Noir
       ann_node : LibTreeSitter::TSNode? = nil
       injected_param = false
       validated_param = false
+      model_attribute = false
       model_attribute_name : String? = nil
       pageable_default : LibTreeSitter::TSNode? = nil
       if mods = find_modifiers(fp)
@@ -874,7 +1103,10 @@ module Noir
           sn = simple_name(Noir::TreeSitter.node_text(n, source))
           injected_param = true if INJECTED_PARAM_ANNOTATIONS.includes?(sn) || injected_annotations.includes?(sn)
           validated_param = true if sn == "Valid" || sn == "Validated"
-          model_attribute_name = annotation_string_arg(ann, source) if sn == "ModelAttribute"
+          if sn == "ModelAttribute"
+            model_attribute = true
+            model_attribute_name = annotation_string_arg(ann, source)
+          end
           pageable_default = ann if sn == "PageableDefault"
           case sn
           when "PathVariable"
@@ -909,12 +1141,17 @@ module Noir
       end
 
       return parameter_format if ann_kind == :path # legacy: @PathVariable is not emitted
+      # `HttpEntity<T>` / `RequestEntity<T>` hand the handler the body as T.
+      ann_kind = :body if ann_kind.nil? && type_name.matches?(ENTITY_BODY_TYPE) && !class_fields.has_key?(simple_type_name(type_name))
 
       # An argument-resolver parameter (`@AuthenticationPrincipal`, …) with
       # no request-binding annotation is server-supplied, not a request
       # input — drop it before the implicit-binding path can expand its
       # (often DTO-typed) fields into phantom params.
       return parameter_format if ann_kind.nil? && injected_param
+      # A resolver keyed on the parameter's type supplies it too, unless
+      # `@ModelAttribute`, whose resolver runs first, claims it.
+      return parameter_format if ann_kind.nil? && !model_attribute && injected_types.includes?(simple_type_name(type_name))
       if ann_kind.nil? && !validated_param &&
          supplied_model_attribute_param?(arg_name, type_name, model_attribute_name, model_attributes)
         return parameter_format
@@ -970,17 +1207,24 @@ module Noir
         # request body). Applying this per-parameter — rather than
         # pre-seeding the whole method — lets an explicit `@RequestBody` on
         # the same POST resolve to "json" instead of being dragged along.
-        bindable = simple_param || class_fields.has_key?(type_name) ||
+        bindable = simple_param || dto_key(class_fields, type_name, qualified_only: true) ||
                    SERVLET_REQUEST_TYPES.includes?(type_name) || pageable_type?(type_name)
         return parameter_format unless bindable
         effective_format = verb == "POST" ? "form" : "query"
       end
       # Format handed to the next argument; see the carry-over note above.
       carry_format = ann_kind == :body || ann_kind == :part || (ann_kind.nil? && !simple_param) ? parameter_format : effective_format
+      # Spring gives a String the whole body. The argument name is never a wire key.
+      if ann_kind == :body && {"String", "java.lang.String"}.includes?(type_name) && !Noir::TreeSitter.field(fp, "dimensions")
+        scan_string_body_keys(method, source, arg_name, sink) if effective_format == "json"
+        return carry_format
+      end
+
       # A multipart file is a body part even when `@RequestParam` names it.
       effective_format = "form" if multipart_type?(type_name)
 
       default_value : String? = nil
+      required : Bool? = nil
       parameter_name = arg_name
 
       # Walk `@RequestParam(value = "x", defaultValue = "y")` / single-arg shorthand.
@@ -1004,6 +1248,11 @@ module Noir
                 parameter_name = resolve_annotation_string_value(val, source, constants, current_class) || parameter_name
               when "defaultValue"
                 default_value = resolve_annotation_string_value(val, source, constants, current_class)
+              when "required"
+                case Noir::TreeSitter.node_text(val, source)
+                when "true"  then required = true
+                when "false" then required = false
+                end
               end
             end
           end
@@ -1015,15 +1264,29 @@ module Noir
       single_value = (ann_kind == :query || ann_kind == :header || ann_kind == :cookie || ann_kind == :part) &&
                      !MAP_LIKE_TYPES.includes?(simple_type_name(type_name))
       if simple_param || single_value
-        sink << Param.new(parameter_name, default_value || "", effective_format)
+        param = Param.new(parameter_name, default_value || "", effective_format)
+        param.schema = json_schema(type_name, class_fields)
+        param.required = default_value ? false : required
+        sink << param
       elsif SERVLET_REQUEST_TYPES.includes?(type_name)
-        scan_servlet_body(method, source, arg_name, effective_format, sink)
+        scan_accessor_calls(method, source, arg_name, {"getParameter" => effective_format, "getHeader" => "header"}, sink)
+      elsif (ann_kind == :query || ann_kind == :header || ann_kind == :body) && MAP_LIKE_TYPES.includes?(simple_type_name(type_name))
+        # A `@RequestParam Map` / `@RequestHeader HttpHeaders` / `@RequestBody
+        # Map` holds every value; the ones the handler reads by literal key
+        # are its inputs.
+        # A form-encoded `@RequestBody MultiValueMap` is a form body; a
+        # reassigned variable no longer holds the request's values.
+        map_format = ann_kind == :body && simple_type_name(type_name).ends_with?("MultiValueMap") ? "form" : effective_format
+        unless reassigned?(method, source, arg_name)
+          scan_accessor_calls(method, source, arg_name, MAP_ACCESSORS.to_h { |accessor| {accessor, map_format} }, sink)
+        end
       elsif ann_kind.nil? && pageable_type?(type_name)
         PAGEABLE_PARAMS.each do |name|
           sink << Param.new(name, pageable_default_value(pageable_default, name, source, constants, current_class) || "", "query")
         end
       elsif ann_kind.nil? || ann_kind == :body
-        return carry_format unless fields = class_fields[type_name]? || class_fields[collection_element_type(type_name)]?
+        return carry_format unless key = dto_key(class_fields, type_name) || dto_key(class_fields, collection_element_type(type_name))
+        fields = class_fields[key]
         # `@RequestBody` is deserialised by Jackson, which populates every
         # non-static instance field by reflection (and via
         # all-args/`@Builder` constructors) regardless of setter
@@ -1034,6 +1297,8 @@ module Noir
         json_body = effective_format == "json"
         fields.each do |field|
           next unless json_body || field.access_modifier == "public" || field.has_setter?
+          next if json_body && field.json_ignored?
+          next if !json_body && JvmTsHelpers::PAGING_TYPES.includes?(simple_type_name(field.type_name))
           # `default_value` comes from an annotation and is already literal;
           # `init_value` is raw Java source and only becomes a value when it
           # is one. See `Noir::JvmLiteral`.
@@ -1043,11 +1308,12 @@ module Noir
           # turns one value into it (`converted_types`). One level only;
           # JSON keeps the nested key.
           unless json_body || simple_bindable_param?(field.type_name) || converted_types.includes?(field.type_name)
-            nested = class_fields[field.type_name]?
+            nested = dto_key(class_fields, field.type_name, qualified_only: true).try { |nested_key| class_fields[nested_key] }
           end
           if nested
             nested.each do |sub|
               next unless sub.access_modifier == "public" || sub.has_setter?
+              next if JvmTsHelpers::PAGING_TYPES.includes?(simple_type_name(sub.type_name))
               next if disallowed_field?("#{field.name}.#{sub.name}", disallowed_fields)
               sink << Param.new("#{field.name}.#{sub.name}", Noir::JvmLiteral.value_of(sub.init_value), effective_format)
             end
@@ -1055,12 +1321,41 @@ module Noir
             # `WebDataBinder#setDisallowedFields` drops the property from binding.
             next if !json_body && disallowed_field?(field.name_for(effective_format), disallowed_fields)
             field_format = !json_body && multipart_type?(field.type_name) ? "form" : effective_format
-            sink << Param.new(field.name_for(effective_format), expanded_default, field_format)
+            param = Param.new(field.name_for(effective_format), expanded_default, field_format)
+            param.schema = json_schema(field.type_name, class_fields, [key]) if json_body
+            sink << param
           end
         end
       end
 
       carry_format
+    end
+
+    private def json_schema(type_name : String, class_fields : Hash(String, Array(FieldInfo)), ancestors = [] of String, depth : Int32 = 0) : ParamSchema?
+      return if depth > 8
+      type_name = type_name.strip
+      return ParamSchema.new("string") if type_name == "byte[]"
+      element = type_name.rchop?("[]") || type_name.match(/\A(?:java\.util\.)?(?:List|Set|Collection|ArrayList|HashSet)<\s*(.+)\s*>\z/).try(&.[1])
+      if element
+        return ParamSchema.new("array", items: json_schema(element, class_fields, ancestors, depth + 1))
+      end
+      case type_name.sub(/\Ajava\.(?:lang|math)\./, "")
+      when "String", "char", "Character" then ParamSchema.new("string")
+      when "boolean", "Boolean"          then ParamSchema.new("boolean")
+      when "byte", "short", "int", "long", "Byte", "Short", "Integer", "Long", "BigInteger"
+        ParamSchema.new("integer")
+      when "float", "double", "Float", "Double", "BigDecimal"
+        ParamSchema.new("number")
+      else
+        return unless key = dto_key(class_fields, type_name, qualified_only: true)
+        return if ancestors.includes?(key)
+        properties = class_fields[key].reject(&.json_ignored?).map do |field|
+          param = Param.new(field.json_name, Noir::JvmLiteral.value_of(field.init_value), "json")
+          param.schema = json_schema(field.type_name, class_fields, ancestors + [key], depth + 1)
+          param
+        end
+        ParamSchema.new("object", properties: properties)
+      end
     end
 
     # Spring `PatternMatchUtils.simpleMatch`: `*` matches any run of characters.
@@ -1139,22 +1434,20 @@ module Noir
 
     # Case-preserving counterpart to `simple_param_base`: strips the same
     # single-argument collection/`Optional` wrapper and array/varargs
-    # brackets, but keeps the original casing so the result can be used
-    # as a `class_fields` DTO-index lookup key (which is indexed by the
-    # class's exact simple name, e.g. "ItemDto", not "itemdto"). Lets
+    # brackets, but keeps the original casing and any qualifier so
+    # `dto_key` can resolve the result against the `class_fields` DTO index
+    # (keyed by the class's exact name, e.g. "ItemDto", not "itemdto"). Lets
     # `@RequestBody List<ItemDto> items` / `@RequestBody ItemDto[] items`
     # resolve to the same field set as a bare `@RequestBody ItemDto item`.
+    ENTITY_BODY_TYPE = /\A(?:org\.springframework\.http\.)?(?:HttpEntity|RequestEntity)\s*</
+
     private def collection_element_type(type_name : String) : String
       base = type_name.strip
-      if match = base.match(/\A(?:java\.util\.)?(?:List|Set|Collection|Iterable|Optional)\s*<\s*(.+?)\s*>\z/)
+      if match = base.match(/\A(?:java\.util\.|reactor\.core\.publisher\.|org\.springframework\.http\.)?(?:List|Set|Collection|Iterable|Optional|Mono|Flux|HttpEntity|RequestEntity)\s*<\s*(.+?)\s*>\z/)
         base = match[1].strip
       end
       base = base.gsub(/\[\s*\]/, "")
-      base = base.rstrip(". ")
-      if idx = base.rindex('.')
-        base = base[(idx + 1)..]
-      end
-      base
+      base.rstrip(". ")
     end
 
     private def resolve_annotation_string_value(node : LibTreeSitter::TSNode,
@@ -1214,60 +1507,153 @@ module Noir
     end
 
     # `HttpHeaders.X_FRAME_OPTIONS` → `X-Frame-Options`.
-    private def normalise_http_header_constant(raw : String) : String
+    def normalise_http_header_constant(raw : String) : String
       return raw unless raw.starts_with?("HttpHeaders.")
       header_key = raw["HttpHeaders.".size..]
       normalised = header_key.split('_').map(&.capitalize).join('-')
       HTTP_HEADER_SPECIAL_CASES[normalised]? || normalised
     end
 
-    # Walk a method body for `<arg>.getParameter("x")` /
-    # `<arg>.getHeader("x")` calls, turning each into a Param on the
-    # endpoint. `arg_name` is the declared `HttpServletRequest`
-    # parameter name.
-    private def scan_servlet_body(method : LibTreeSitter::TSNode,
-                                  source : String,
-                                  arg_name : String,
-                                  parameter_format : String,
-                                  sink : Array(Param))
+    private def scan_string_body_keys(method : LibTreeSitter::TSNode,
+                                      source : String,
+                                      body_name : String,
+                                      sink : Array(Param))
+      return unless body = Noir::TreeSitter.field(method, "body")
+      return if reassigned?(method, source, body_name)
+
+      parsed_locals = {} of String => Bool
+      Noir::TreeSitter.walk(body) do |node|
+        next unless Noir::TreeSitter.node_type(node) == "variable_declarator"
+        next unless local = Noir::TreeSitter.field(node, "name")
+        name = Noir::TreeSitter.node_text(local, source)
+        # A name reused in another block cannot identify one parsed object.
+        parsed_locals[name] = !parsed_locals.has_key?(name) && json_body_parse?(node, source, body_name)
+      end
+
+      accessors = MAP_ACCESSORS.to_h { |accessor| {accessor, "json"} }
+      parsed_locals.each do |name, parsed|
+        next if !parsed || reassigned?(method, source, name)
+        scan_accessor_calls(method, source, name, accessors, sink)
+      end
+    end
+
+    # Recognize locals created by a supported JSON parser from the raw body.
+    # JSON-simple yields a JSONObject from `new JSONParser().parse(body)`;
+    # Jackson yields a JsonNode from `ObjectMapper.readTree(body)`.
+    private def json_body_parse?(declaration : LibTreeSitter::TSNode, source : String, body_name : String) : Bool
+      return false unless value = Noir::TreeSitter.field(declaration, "value")
+      if Noir::TreeSitter.node_type(value) == "cast_expression"
+        return false unless value = Noir::TreeSitter.field(value, "value")
+      end
+      return false unless Noir::TreeSitter.node_type(value) == "method_invocation"
+      name = Noir::TreeSitter.field(value, "name")
+      receiver = Noir::TreeSitter.field(value, "object")
+      args = Noir::TreeSitter.field(value, "arguments")
+      return false unless name && receiver && args
+      return false unless arg = Noir::TreeSitter.first_named_arg(args)
+      return false unless Noir::TreeSitter.node_type(arg) == "identifier" && Noir::TreeSitter.node_text(arg, source) == body_name
+
+      case Noir::TreeSitter.node_text(name, source)
+      when "parse"
+        return false unless Noir::TreeSitter.node_type(receiver) == "object_creation_expression"
+        return false unless parser_type = Noir::TreeSitter.field(receiver, "type")
+        {"JSONParser", "org.json.simple.parser.JSONParser"}.includes?(Noir::TreeSitter.node_text(parser_type, source))
+      when "readTree"
+        return false unless Noir::TreeSitter.node_type(receiver) == "identifier"
+        return false unless parent = Noir::TreeSitter.parent(declaration)
+        return false unless Noir::TreeSitter.node_type(parent) == "local_variable_declaration"
+        type = Noir::TreeSitter.field(parent, "type")
+        type.try { |node| {"JsonNode", "com.fasterxml.jackson.databind.JsonNode"}.includes?(Noir::TreeSitter.node_text(node, source)) } || false
+      else
+        false
+      end
+    end
+
+    # Walk a method body for `<arg>.<accessor>("x")` calls
+    # (`request.getParameter("x")`, `params.get("key")`), turning each into
+    # a Param whose location `accessors` maps the accessor to. `arg_name` is
+    # the declared parameter. A same-class helper the handler hands the
+    # argument to (`getKeys(keysStr, params)`) is read one level deep under
+    # the name its own parameter gives it; a helper of another class is not.
+    private def scan_accessor_calls(method : LibTreeSitter::TSNode,
+                                    source : String,
+                                    arg_name : String,
+                                    accessors : Hash(String, String),
+                                    sink : Array(Param),
+                                    depth : Int32 = 0)
       body = Noir::TreeSitter.field(method, "body")
       return unless body
       Noir::TreeSitter.walk(body) do |node|
         next unless Noir::TreeSitter.node_type(node) == "method_invocation"
-        obj = Noir::TreeSitter.field(node, "object")
         name = Noir::TreeSitter.field(node, "name")
-        next unless obj && name
-        next unless Noir::TreeSitter.node_type(obj) == "identifier"
-        next unless Noir::TreeSitter.node_text(obj, source) == arg_name
-        method_name = Noir::TreeSitter.node_text(name, source)
-        next unless method_name == "getParameter" || method_name == "getHeader"
-
         args = Noir::TreeSitter.field(node, "arguments")
-        next unless args
-        Noir::TreeSitter.each_named_child(args) do |arg|
-          next unless Noir::TreeSitter.node_type(arg) == "string_literal"
-          param_name = decode_string_literal(arg, source)
+        next unless name && args
+        method_name = Noir::TreeSitter.node_text(name, source)
+        obj = Noir::TreeSitter.field(node, "object")
+
+        if obj && Noir::TreeSitter.node_type(obj) == "identifier" && Noir::TreeSitter.node_text(obj, source) == arg_name
+          next unless format = accessors[method_name]?
+          next unless key = Noir::TreeSitter.first_named_child(args)
+          next unless Noir::TreeSitter.node_type(key) == "string_literal"
+          param_name = decode_string_literal(key, source)
           next if param_name.empty?
-          format = method_name == "getHeader" ? "header" : parameter_format
           # Match legacy dedupe: same-name params collapse.
           next if sink.any? { |p| p.name == param_name && p.param_type == format }
           sink << Param.new(param_name, "", format)
+        elsif depth == 0 && (obj.nil? || Noir::TreeSitter.node_type(obj) == "this")
+          positions = [] of Int32
+          count = 0
+          Noir::TreeSitter.each_named_child(args) do |arg|
+            positions << count if Noir::TreeSitter.node_type(arg) == "identifier" && Noir::TreeSitter.node_text(arg, source) == arg_name
+            count += 1
+          end
+          next if positions.empty?
+          next unless helper = same_class_method(method, source, method_name, count)
+          helper_params = [] of String
+          Noir::TreeSitter.field(helper, "parameters").try do |fparams|
+            Noir::TreeSitter.each_named_child(fparams) do |fp|
+              next unless Noir::TreeSitter.node_type(fp) == "formal_parameter"
+              helper_params << (Noir::TreeSitter.field(fp, "name").try { |n| Noir::TreeSitter.node_text(n, source) } || "")
+            end
+          end
+          positions.each do |position|
+            next unless helper_name = helper_params[position]?
+            scan_accessor_calls(helper, source, helper_name, accessors, sink, depth + 1)
+          end
         end
       end
     end
 
-    private def decode_string_literal(node : LibTreeSitter::TSNode, source : String) : String
-      buf = String.build do |io|
-        Noir::TreeSitter.each_named_child(node) do |child|
-          case Noir::TreeSitter.node_type(child)
-          when "string_fragment"
-            io << Noir::TreeSitter.node_text(child, source)
-          when "escape_sequence"
-            io << Noir::TreeSitter.unescape(Noir::TreeSitter.node_text(child, source))
-          end
-        end
+    # Whether `method`'s body assigns `name` (`body = loadOther();`).
+    private def reassigned?(method : LibTreeSitter::TSNode, source : String, name : String) : Bool
+      return false unless body = Noir::TreeSitter.field(method, "body")
+      found = false
+      Noir::TreeSitter.walk(body) do |node|
+        next if found || Noir::TreeSitter.node_type(node) != "assignment_expression"
+        left = Noir::TreeSitter.field(node, "left")
+        found = true if left && Noir::TreeSitter.node_type(left) == "identifier" && Noir::TreeSitter.node_text(left, source) == name
       end
-      buf
+      found
+    end
+
+    # The only method named `name` with `arity` formal parameters declared
+    # in `method`'s own class body; nil when there is none or overloads
+    # make it ambiguous.
+    private def same_class_method(method : LibTreeSitter::TSNode, source : String, name : String, arity : Int32) : LibTreeSitter::TSNode?
+      return unless class_body = Noir::TreeSitter.parent(method)
+      found : LibTreeSitter::TSNode? = nil
+      Noir::TreeSitter.each_named_child(class_body) do |member|
+        next unless Noir::TreeSitter.node_type(member) == "method_declaration"
+        next unless Noir::TreeSitter.field(member, "name").try { |n| Noir::TreeSitter.node_text(n, source) } == name
+        params = 0
+        Noir::TreeSitter.field(member, "parameters").try do |fparams|
+          Noir::TreeSitter.each_named_child(fparams) { |fp| params += 1 if Noir::TreeSitter.node_type(fp) == "formal_parameter" }
+        end
+        next unless params == arity
+        return if found
+        found = member
+      end
+      found
     end
   end
 
@@ -1304,6 +1690,13 @@ module Noir
     # cross-file inheritance merge below.
     @@shared_super_cache = Hash(String, Hash(String, String)).new
     @@shared_cache_mutex = Mutex.new
+    # `{fields, supers, origin}` merged over a package's files, or over the
+    # files of one on-demand import.
+    alias Layer = {Index, Hash(String, String), Hash(String, String)}
+    @@package_layers = Hash(String, Layer).new
+    # Set once any extracted class has a `@JsonUnwrapped` field: until then
+    # `flatten_unwrapped!` has nothing to do and skips its walk of the index.
+    @@any_unwrap = false
 
     # Filesystem-derived memos must not survive into a second scan in the
     # same process (library use, watch mode, a CI daemon scanning one
@@ -1322,6 +1715,8 @@ module Noir
       @@shared_cache_mutex.synchronize do
         @@shared_cache.clear
         @@shared_super_cache.clear
+        @@package_layers.clear
+        @@any_unwrap = false
       end
     end
 
@@ -1347,15 +1742,6 @@ module Noir
     # parse independently — but sibling parses go through the
     # process-wide cache so concurrent analyzers don't double-up.
     def build_for_with_root(path : String, content : String, root : LibTreeSitter::TSNode) : Index
-      result = Index.new
-      # `supers[class] = superclass simple name`, `origin[class] = the
-      # file that defined it`. The latter lets the inheritance pass
-      # resolve a superclass through the *subclass's* imports — Owner
-      # imports `model.Person`, even though the controller that pulled
-      # Owner in never mentions the `model` package.
-      supers = Hash(String, String).new
-      origin = Hash(String, String).new
-
       package_name = TreeSitterJavaParameterExtractor.extract_package_name_from(root, content)
       imports = TreeSitterJavaParameterExtractor.extract_imports_from(root, content)
 
@@ -1367,15 +1753,178 @@ module Noir
       @@shared_cache_mutex.synchronize do
         @@shared_cache[path] ||= current_fields
         @@shared_super_cache[path] ||= current_supers
+        @@any_unwrap ||= unwrap_field?(current_fields)
       end
 
-      Noir::ImportGraph.related_files(path, package_name, imports, "java") do |file|
-        fields, file_supers = load_file(file)
-        absorb!(result, supers, origin, fields, file_supers, file)
+      # `supers[class] = superclass simple name`, `origin[class] = the
+      # file that defined it`. The latter lets the inheritance pass
+      # resolve a superclass through the *subclass's* imports — Owner
+      # imports `model.Person`, even though the controller that pulled
+      # Owner in never mentions the `model` package.
+      #
+      # The same first-wins merge over the same files as walking
+      # `related_files` (the file itself, its package, its imports), with the
+      # package and each on-demand import merged once instead of once per
+      # controller.
+      result, supers, origin = package_layer(File.dirname(path))
+      Noir::ImportGraph.visit_file(path, Set(String).new) do |own|
+        own_fields, own_supers = load_file(own)
+        own_fields.each do |name, fs|
+          result[name] = fs
+          origin[name] = own
+        end
+        own_supers.each do |name, sup|
+          supers[name] = sup
+          origin[name] = own
+        end
+      end
+      imports.each do |imp|
+        if imp.wildcard?
+          absorb_layer!(result, supers, origin, import_layer(path, package_name, imp))
+        else
+          Noir::ImportGraph.import_files(path, package_name, [imp], "java") do |file|
+            fields, file_supers = load_file(file)
+            absorb!(result, supers, origin, fields, file_supers, file)
+          end
+        end
       end
 
-      resolve_inheritance!(result, supers, origin)
+      pull_superclass_files!(result, supers, origin, File.dirname(path)) unless supers.empty?
+      # The passes below walk every visible class once per controller.
+      flatten_unwrapped!(result, origin)
+      resolve_inheritance!(result, supers)
       result
+    end
+
+    # Replace every `@JsonUnwrapped` field with its type's properties
+    # (prefix/suffix applied to the JSON name; the form name keeps the
+    # nested `outer.inner` path a data binder would use). Runs on each
+    # class's own fields, before inheritance merging, so every unwrapped
+    # type is resolved the way Java resolves it from the file that declares
+    # the field. A field whose type can't be pinned to one class, whose
+    # affix isn't a literal, or that unwraps into itself is dropped: its own
+    # name is never a key on the wire.
+    private def flatten_unwrapped!(result : Index, origin : Hash(String, String))
+      return unless @@shared_cache_mutex.synchronize { @@any_unwrap }
+      scopes = Hash(String, {String, Array(Noir::ImportGraph::ImportRef)}).new
+      result.keys.each do |cls|
+        next unless result[cls].any?(&.unwrap)
+        file = origin[cls]? || next
+        result[cls] = unwrapped_fields(file, cls, scopes, [] of {String, String}) || [] of TreeSitterJavaParameterExtractor::FieldInfo
+      end
+    end
+
+    # `cls` (declared in `file`) with its unwrapped fields expanded; nil
+    # when it is not found or already on the expansion path (a cycle).
+    private def unwrapped_fields(file : String, cls : String,
+                                 scopes : Hash(String, {String, Array(Noir::ImportGraph::ImportRef)}),
+                                 path : Array({String, String})) : Array(TreeSitterJavaParameterExtractor::FieldInfo)?
+      return if path.includes?({file, cls}) || path.size > MAX_UNWRAP_DEPTH
+      own = load_file(file)[0][cls]? || return
+
+      path << {file, cls}
+      flat = [] of TreeSitterJavaParameterExtractor::FieldInfo
+      own.each do |field|
+        unless unwrap = field.unwrap
+          flat << field
+          next
+        end
+        prefix, suffix = unwrap
+        next unless prefix && suffix
+        target = unwrap_target(field)
+        target_file = type_file_for(file, target, scopes) || next
+        inner_fields = unwrapped_fields(target_file, target, scopes, path) || next
+        inner_fields.each do |inner|
+          inlined = TreeSitterJavaParameterExtractor::FieldInfo.new("#{field.name}.#{inner.name}", inner.access_modifier,
+            inner.has_setter?, inner.init_value, "#{prefix}#{inner.json_name}#{suffix}", inner.type_name, json_ignored: inner.json_ignored?)
+          # Inlined into this class, so under this class's root.
+          inlined.json_root = field.json_root
+          flat << inlined
+        end
+      end
+      path.pop
+      flat
+    end
+
+    MAX_UNWRAP_DEPTH = 8
+
+    private def unwrap_field?(fields : Index) : Bool
+      fields.each_value.any? { |fs| fs.any?(&.unwrap) }
+    end
+
+    private def unwrap_target(field : TreeSitterJavaParameterExtractor::FieldInfo) : String
+      name = field.type_name.split('<', 2).first.strip
+      name.rpartition('.').last
+    end
+
+    # The file declaring the type `simple` as seen from `file`, in Java's
+    # order: the file itself, a single-type import, the same package, then
+    # on-demand imports (nil when none or more than one match).
+    private def type_file_for(file : String, simple : String,
+                              scopes : Hash(String, {String, Array(Noir::ImportGraph::ImportRef)})) : String?
+      return file if load_file(file)[0].has_key?(simple)
+
+      package_name, imports = scopes[file] ||= file_package_imports(file)
+      basename = "#{simple}.java"
+      if single = imports.find { |imp| !imp.wildcard? && imp.path.rpartition('.').last == simple }
+        found = nil
+        Noir::ImportGraph.related_files(file, package_name, [single], "java") { |f| found ||= f if Noir::ImportGraph.fqn_file?(f, single.path, "java") }
+        return found
+      end
+
+      dir = File.dirname(file)
+      candidates = [] of String
+      Noir::ImportGraph.related_files(file, package_name, imports.select(&.wildcard?), "java") do |f|
+        candidates << f if File.basename(f) == basename
+      end
+      candidates.find { |f| File.dirname(f) == dir } || (candidates.first if candidates.size == 1)
+    end
+
+    # A copy of the package-wide merge, built on first use per directory.
+    private def package_layer(dir : String) : Layer
+      layer = merged_layer(dir) do |visit|
+        Noir::ImportGraph.package_files(dir, "java") { |file| visit.call(file) }
+      end
+      {layer[0].dup, layer[1].dup, layer[2].dup}
+    end
+
+    # The merge of the files one on-demand import resolves to, shared by
+    # every file that resolves it from the same source root.
+    private def import_layer(path : String, package_name : String, import : Noir::ImportGraph::ImportRef) : Layer
+      key = "#{Noir::ImportGraph.source_root_for(path, package_name)}\0#{import.path}"
+      merged_layer(key) do |visit|
+        Noir::ImportGraph.import_files(path, package_name, [import], "java") { |file| visit.call(file) }
+      end
+    end
+
+    private def merged_layer(key : String, & : (String -> Nil) -> Nil) : Layer
+      if layer = @@shared_cache_mutex.synchronize { @@package_layers[key]? }
+        return layer
+      end
+      fields = Index.new
+      supers = Hash(String, String).new
+      origin = Hash(String, String).new
+      yield ->(file : String) do
+        file_fields, file_supers = load_file(file)
+        absorb!(fields, supers, origin, file_fields, file_supers, file)
+        nil
+      end
+      @@shared_cache_mutex.synchronize { @@package_layers[key] ||= {fields, supers, origin} }
+    end
+
+    # `absorb!` of every file of `layer` in turn: a name already in `result`
+    # already has an `origin`, so the layer's first file for a name is the one
+    # that file-by-file merging would record.
+    private def absorb_layer!(result : Index, supers : Hash(String, String), origin : Hash(String, String), layer : Layer)
+      layer[0].each do |name, fs|
+        next if result.has_key?(name)
+        result[name] = fs
+        origin[name] ||= layer[2][name]
+      end
+      layer[1].each do |name, sup|
+        supers[name] ||= sup
+        origin[name] ||= layer[2][name]
+      end
     end
 
     # Pull a file's `{fields, supertypes}` from the shared cache,
@@ -1402,6 +1951,7 @@ module Noir
       @@shared_cache_mutex.synchronize do
         @@shared_cache[file] ||= fields
         @@shared_super_cache[file] ||= supertypes
+        @@any_unwrap ||= unwrap_field?(fields)
         {@@shared_cache[file], @@shared_super_cache[file]}
       end
     rescue IO::Error
@@ -1409,12 +1959,7 @@ module Noir
     end
 
     private def file_body(file : String) : String
-      # Detector pre-warms a content cache for every scanned file
-      # (size-bounded). Sibling/parent DTO files often live in that
-      # cache already — `nil` falls back to a fresh disk read for
-      # files outside the budget.
-      CodeLocator.instance.content_for(file) ||
-        Noir::TextFile.read(file)
+      CodeLocator.instance.read_source(file) || ""
     end
 
     private def absorb!(result : Index,
@@ -1439,12 +1984,8 @@ module Noir
     # files that define still-unresolved superclasses (following
     # `extends` edges the controller never imported directly), then
     # folds each `extends` chain into a single flattened field list.
-    private def resolve_inheritance!(result : Index,
-                                     supers : Hash(String, String),
-                                     origin : Hash(String, String))
+    private def resolve_inheritance!(result : Index, supers : Hash(String, String))
       return if supers.empty?
-
-      pull_superclass_files!(result, supers, origin)
 
       memo = Hash(String, Array(TreeSitterJavaParameterExtractor::FieldInfo)).new
       (result.keys.to_set | supers.keys.to_set).each do |cls|
@@ -1455,7 +1996,8 @@ module Noir
 
     private def pull_superclass_files!(result : Index,
                                        supers : Hash(String, String),
-                                       origin : Hash(String, String))
+                                       origin : Hash(String, String),
+                                       package_dir : String)
       attempted = Set(String).new
       pending = supers.keys.to_a
       iterations = 0
@@ -1475,7 +2017,7 @@ module Noir
         file = origin[cls]?
         next unless file
 
-        pending.concat(load_superclass_files(result, supers, origin, file))
+        pending.concat(load_superclass_files(result, supers, origin, file, package_dir))
       end
     end
 
@@ -1485,11 +2027,12 @@ module Noir
     private def load_superclass_files(result : Index,
                                       supers : Hash(String, String),
                                       origin : Hash(String, String),
-                                      subclass_file : String) : Array(String)
+                                      subclass_file : String,
+                                      package_dir : String) : Array(String)
       added = [] of String
       package_name, imports = file_package_imports(subclass_file)
 
-      Noir::ImportGraph.related_files(subclass_file, package_name, imports, "java") do |file|
+      absorb_new = ->(file : String) do
         fields, file_supers = load_file(file)
         fields.each do |name, fs|
           unless result.has_key?(name)
@@ -1505,6 +2048,13 @@ module Noir
             added << name
           end
         end
+      end
+      # Every class of `package_dir` is already in `result` and `supers`
+      # (`package_layer`), so only the subclass file's imports can add one.
+      if File.dirname(subclass_file) == package_dir
+        Noir::ImportGraph.import_files(subclass_file, package_name, imports, "java") { |file| absorb_new.call(file) }
+      else
+        Noir::ImportGraph.related_files(subclass_file, package_name, imports, "java") { |file| absorb_new.call(file) }
       end
 
       added

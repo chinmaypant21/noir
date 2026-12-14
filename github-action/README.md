@@ -3,11 +3,11 @@
 This GitHub Action allows you to run OWASP Noir security analysis in your CI/CD pipeline to detect attack surfaces by static analysis.
 
 > **For maintainers:** the action runs as a composite that `docker pull`s
-> the pre-built `ghcr.io/owasp-noir/noir:<tag>` image (built from the
-> repo-root `Dockerfile`) and invokes `entrypoint.sh` inside it. This
+> the pre-built `ghcr.io/owasp-noir/noir:<tag>` image (built from
+> `packaging/docker/Dockerfile`) and invokes `entrypoint.sh` inside it. This
 > directory used to host a sibling `Dockerfile` that pulled the main
 > image and layered jq + entrypoint on top — that's now folded into
-> the main `Dockerfile` so there's a single image and no per-workflow
+> that `Dockerfile` so there's a single image and no per-workflow
 > Dockerfile build.
 
 ## Features
@@ -34,18 +34,18 @@ jobs:
 
       - name: Run OWASP Noir
         id: noir
-        uses: owasp-noir/noir@v1.4.0
+        uses: owasp-noir/noir@v1.6.0
         with:
           base_path: '.'
+          output_file: 'noir-results.json'
 
-      # Pass outputs via env vars, never inline `'${{ ... }}'` into the
-      # shell. `endpoints` is JSON derived from the scanned code, so on an
-      # untrusted PR a crafted value could break out of the quotes and inject
-      # commands into the runner.
+      # Read the report file, never inline `'${{ ... }}'` into the shell.
+      # `endpoints` is JSON derived from the scanned code, so on an untrusted
+      # PR a crafted value could break out of the quotes and inject commands
+      # into the runner. Passing it through `env:` is safe but can exceed
+      # Linux's per-variable limit (about 128 KiB) on a large report.
       - name: Display results
-        env:
-          NOIR_ENDPOINTS: ${{ steps.noir.outputs.endpoints }}
-        run: echo "$NOIR_ENDPOINTS" | jq .
+        run: jq . noir-results.json
 ```
 
 ### Advanced Example
@@ -62,7 +62,7 @@ jobs:
 
       - name: Run OWASP Noir with Passive Scanning
         id: noir
-        uses: owasp-noir/noir@v1.4.0
+        uses: owasp-noir/noir@v1.6.0
         with:
           base_path: 'src'
           format: 'json'
@@ -71,17 +71,15 @@ jobs:
           use_all_taggers: 'true'
           include_path: 'true'
           verbose: 'true'
+          output_file: 'noir-results.json'
 
       - name: Process Results
-        env:
-          NOIR_ENDPOINTS: ${{ steps.noir.outputs.endpoints }}
-          NOIR_PASSIVE: ${{ steps.noir.outputs.passive_results }}
         run: |
           echo "🔍 Endpoints discovered:"
-          echo "$NOIR_ENDPOINTS" | jq '.endpoints | length'
+          jq '.endpoints | length' noir-results.json
 
           echo "🚨 Security issues found:"
-          echo "$NOIR_PASSIVE" | jq '. | length'
+          jq '.passive_results | length' noir-results.json
 
       - name: Save detailed results
         uses: actions/upload-artifact@v4
@@ -118,10 +116,12 @@ jobs:
 | `endpoints` | The full Noir result document (`{"endpoints": [...], "passive_results": [...], "errors": [...]}`) when `format` is `json` or `jsonl` (JSONL lines are folded into one document). Empty for plain / yaml / oas / mermaid / etc. |
 | `passive_results` | JSON array of passive-scan findings when `format` is `json` / `jsonl`; otherwise `[]`. |
 
-For non-JSON formats the raw scan output is still written to the file
-under `output_file` (default `/tmp/noir_output.json`). Upload it with
+For non-JSON formats, set `output_file` to a path in the workspace (it is
+relative to the workspace) and upload that file with
 `actions/upload-artifact` instead of reading from
-`steps.<id>.outputs.endpoints`.
+`steps.<id>.outputs.endpoints`. Without `output_file` the report goes to
+`/tmp/noir_output.json` inside the action's container, which is gone once
+the step ends.
 
 ## Supported Technologies
 
@@ -139,7 +139,7 @@ For a complete list, run: `noir list techs`
 ### Ruby on Rails
 
 ```yaml
-- uses: owasp-noir/noir@v1.4.0
+- uses: owasp-noir/noir@v1.6.0
   with:
     base_path: '.'
     techs: 'rails'
@@ -149,7 +149,7 @@ For a complete list, run: `noir list techs`
 ### Node.js/Express
 
 ```yaml
-- uses: owasp-noir/noir@v1.4.0
+- uses: owasp-noir/noir@v1.6.0
   with:
     base_path: 'src'
     techs: 'express'
@@ -159,7 +159,7 @@ For a complete list, run: `noir list techs`
 ### Python/Django
 
 ```yaml
-- uses: owasp-noir/noir@v1.4.0
+- uses: owasp-noir/noir@v1.6.0
   with:
     base_path: '.'
     techs: 'django'
@@ -174,6 +174,7 @@ For a complete list, run: `noir list techs`
 3. **Use All Taggers**: Enable `use_all_taggers: 'true'` for comprehensive analysis
 4. **Include Paths**: Enable `include_path: 'true'` for easier issue tracking
 5. **Save Results**: Use `actions/upload-artifact` to preserve analysis results
+6. **Keep Credentials in Secrets**: Pass `ai_key` and any URL that embeds credentials (`url`, `ai_provider`, `probe_via`, `export_es`, `export_webhook`) from GitHub Secrets, e.g. `export_es: ${{ secrets.NOIR_ES_URL }}`. The runner prints the inputs in the step's `env:` block before the action starts and masks only `secrets.*` values there; the action's own redaction cannot reach that block
 
 ## Troubleshooting
 
@@ -188,7 +189,7 @@ For a complete list, run: `noir list techs`
 Enable debug output for troubleshooting:
 
 ```yaml
-- uses: owasp-noir/noir@v1.4.0
+- uses: owasp-noir/noir@v1.6.0
   with:
     base_path: '.'
     debug: 'true'

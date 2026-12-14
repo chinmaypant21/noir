@@ -10,6 +10,11 @@ private def tech_endpoint(url : String, method : String, technology : String, pa
   Endpoint.new(url, method, [] of Param, details)
 end
 
+# Go programs are counted off the detector's file index, as in a scan.
+private def register_files(root : String)
+  Dir.glob(File.join(root, "**", "*")) { |file| CodeLocator.instance.register_path(file) if File.file?(file) }
+end
+
 describe "EndpointOptimizer" do
   options = create_test_options
   logger = NoirLogger.new(false, false, false, false)
@@ -22,6 +27,354 @@ describe "EndpointOptimizer" do
   end
 
   describe "optimize_endpoints" do
+    # Two Ingress rules on different hosts route `/` to one row. The guard
+    # one of them declares does not protect the other.
+    describe "declared access guards" do
+      guarded = ->(url : String, path : String, line : Int32) do
+        endpoint = tech_endpoint(url, "GET", "k8s_ingress", path, line)
+        endpoint.add_tag(Tag.new("auth", "Protected by ingress-nginx auth-url https://a", Tag.declared_access_tagger("k8s_ingress")))
+        endpoint
+      end
+      auth_tags = ->(endpoint : Endpoint) { endpoint.tags.select { |tag| tag.name == "auth" } }
+
+      it "drops the guard when a declaration of the same technology is open" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        open = -> { tech_endpoint("/", "GET", "k8s_ingress", "b.yaml", 3) }
+        {[guarded.call("/", "a.yaml", 3), open.call], [guarded.call("/", "c.yaml", 3), open.call],
+         [guarded.call("/", "a.yaml", 3), open.call, guarded.call("/", "c.yaml", 3)]}.each do |inputs|
+          result = optimizer.optimize_endpoints(inputs)
+          result.size.should eq(1)
+          auth_tags.call(result[0]).should be_empty
+        end
+      end
+
+      it "keeps the guard when every declaration states one" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        result = optimizer.optimize_endpoints([guarded.call("/", "a.yaml", 3), guarded.call("/", "c.yaml", 9)])
+        result.size.should eq(1)
+        auth_tags.call(result[0]).size.should eq(1)
+      end
+
+      it "keeps an Ingress guard on the code route it merges into" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        code = tech_endpoint("/", "GET", "js_express", "app.js", 2)
+        ingress = guarded.call("/", "a.yaml", 3)
+        ingress.method = "ANY"
+        result = optimizer.optimize_endpoints([code, ingress])
+        result.size.should eq(1)
+        result[0].method.should eq("GET")
+        auth_tags.call(result[0]).size.should eq(1)
+      end
+
+      # An Ingress rule and an nginx location are both `ANY`; merged, the
+      # Ingress guard and TLS would cover the open http nginx route.
+      it "keeps an ANY Ingress row apart from another technology's ANY row" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        build = ->(guard : Bool) do
+          ingress = guard ? guarded.call("/only-ingress", "k8s/ingress.yaml", 17) : tech_endpoint("/only-ingress", "ANY", "k8s_ingress", "k8s/ingress.yaml", 17)
+          ingress.method = "ANY"
+          ingress.protocol = "https"
+          nginx = tech_endpoint("/only-ingress", "ANY", "nginx", "nginx/nginx.conf", 4)
+          optimizer.optimize_endpoints([ingress, nginx]).map { |e| {e.details.technology.to_s, e.protocol, auth_tags.call(e).size} }.sort!
+        end
+        build.call(true).should eq([{"k8s_ingress", "https", 1}, {"nginx", "http", 0}])
+        build.call(false).should eq([{"k8s_ingress", "https", 0}, {"nginx", "http", 0}])
+      end
+
+      it "drops an Ingress guard on a code route an open Envoy route also reaches" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        ingress = guarded.call("/api", "deploy/ingress.yaml", 3)
+        ingress.method = "ANY"
+        envoy = tech_endpoint("/api", "ANY", "envoy", "envoy.yaml", 5)
+        code = tech_endpoint("/api", "GET", "go_gin", "main.go", 7)
+        result = optimizer.optimize_endpoints([ingress, code])
+        auth_tags.call(result[0]).size.should eq(1)
+        result = optimizer.optimize_endpoints([ingress, envoy, code])
+        result.size.should eq(1)
+        auth_tags.call(result[0]).should be_empty
+      end
+
+      # An Ingress rule or Envoy route is `ANY`: it folds into every method
+      # the code serves at its path, with its host, TLS and guard, and stays
+      # `ANY` where no code serves the path.
+      it "folds an ANY Ingress or Envoy route into each code method at its path" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        ingress = guarded.call("/users/{id}", "deploy/ingress.yaml", 3)
+        ingress.method = "ANY"
+        ingress.protocol = "https"
+        ingress.add_tag(Tag.new("ingress-host", "api.example.com", "k8s_ingress_analyzer"))
+        envoy = tech_endpoint("/users/{id}", "ANY", "envoy", "envoy.yaml", 5)
+        envoy.add_tag(Tag.new("auth", "Protected by Envoy jwt_authn", Tag.declared_access_tagger("envoy")))
+        lonely = tech_endpoint("/metrics", "ANY", "k8s_ingress", "deploy/ingress.yaml", 9)
+        nginx = tech_endpoint("/users/:id", "ANY", "nginx", "nginx.conf", 4)
+        code = [tech_endpoint("/users/:id", "GET", "go_gin", "main.go", 7), tech_endpoint("/users/:id", "DELETE", "go_gin", "main.go", 8)]
+
+        result = optimizer.optimize_endpoints([ingress, envoy, lonely, nginx] + code)
+        rows = result.map { |e| {e.method, e.url, e.details.technology.to_s, e.protocol} }.sort!
+        rows.should eq([
+          {"ANY", "/metrics", "k8s_ingress", "http"},
+          {"ANY", "/users/:id", "nginx", "http"},
+          {"DELETE", "/users/:id", "go_gin", "https"},
+          {"GET", "/users/:id", "go_gin", "https"},
+        ])
+        result.select(&.method.in?("GET", "DELETE")).each do |e|
+          auth_tags.call(e).map(&.tagger).sort!.should eq([Tag.declared_access_tagger("envoy"), Tag.declared_access_tagger("k8s_ingress")])
+          e.tags.select(&.name.==("ingress-host")).map(&.description).should eq(["api.example.com"])
+          e.details.technologies.should contain("envoy")
+          e.details.code_paths.map(&.path).sort!.should eq(["deploy/ingress.yaml", "envoy.yaml", "main.go"])
+        end
+      end
+
+      # Rules at one path that route to different Services front different
+      # workloads, and nothing says which of them is the scanned code: none
+      # folds into the code route, and each Service keeps its own row, with
+      # its own hosts and TLS. Rules for one Service still fold.
+      it "keeps Ingress rules for different backend Services apart" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        rule = ->(host : String, backend : String, tls : Bool) do
+          endpoint = tech_endpoint("/", "ANY", "k8s_ingress", "deploy/ingress.yaml", 9)
+          endpoint.add_tag(Tag.new("ingress-host", host, "k8s_ingress_analyzer"))
+          endpoint.add_tag(Tag.new("ingress-backend", backend, "k8s_ingress_analyzer"))
+          endpoint.add_tag(Tag.new("ingress-source", "rule", "k8s_ingress_analyzer"))
+          endpoint.protocol = "https" if tls
+          endpoint
+        end
+        code = -> { tech_endpoint("/", "GET", "js_express", "app.js", 3) }
+        rows = ->(endpoints : Array(Endpoint)) do
+          optimizer.optimize_endpoints(endpoints).map do |e|
+            {e.method, e.protocol, e.tags.select(&.name.==("ingress-host")).map(&.description).sort!}
+          end.sort!
+        end
+
+        two = -> { [rule.call("app.example.test", "app", false), rule.call("tool.example.test", "other-tool", true)] }
+        rows.call(two.call + [code.call]).should eq([
+          {"ANY", "http", ["app.example.test"]},
+          {"ANY", "https", ["tool.example.test"]},
+          {"GET", "http", [] of String},
+        ])
+        rows.call(two.call).should eq([
+          {"ANY", "http", ["app.example.test"]},
+          {"ANY", "https", ["tool.example.test"]},
+        ])
+
+        same = -> { [rule.call("app.example.test", "app", false), rule.call("www.example.test", "app", false)] }
+        rows.call(same.call + [code.call]).should eq([{"GET", "http", ["app.example.test", "www.example.test"]}])
+        rows.call(same.call).should eq([{"ANY", "http", ["app.example.test", "www.example.test"]}])
+      end
+
+      # A defaultBackend never serves a path a rule claims, and a rewrite row
+      # is the upstream path: neither competes with the one rule at `/`, and
+      # an Envoy route at the path is not held back by Ingress Services.
+      it "folds the one Ingress rule at a path past its defaultBackend and rewrites" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        ingress = ->(backend : String, source : String, host : String) do
+          endpoint = tech_endpoint("/", "ANY", "k8s_ingress", "deploy/ingress.yaml", 9)
+          endpoint.add_tag(Tag.new("ingress-host", host, "k8s_ingress_analyzer")) unless host.empty?
+          endpoint.add_tag(Tag.new("ingress-backend", backend, "k8s_ingress_analyzer"))
+          endpoint.add_tag(Tag.new("ingress-source", source, "k8s_ingress_analyzer"))
+          endpoint.protocol = "https" unless host.empty?
+          endpoint
+        end
+        result = optimizer.optimize_endpoints([
+          ingress.call("default-service", "default-backend", ""),
+          ingress.call("app", "rule", "app.example.test"),
+          ingress.call("api", "rewrite", "api.example.test"),
+          tech_endpoint("/", "GET", "js_express", "app.js", 3),
+        ])
+        result.size.should eq(1)
+        result[0].method.should eq("GET")
+        result[0].protocol.should eq("https")
+        result[0].tags.select(&.name.==("ingress-host")).map(&.description).sort!.should eq(["api.example.test", "app.example.test"])
+
+        result = optimizer.optimize_endpoints([
+          ingress.call("app", "rule", "app.example.test"),
+          ingress.call("other-tool", "rule", "tool.example.test"),
+          tech_endpoint("/", "ANY", "envoy", "deploy/envoy.yaml", 5),
+          tech_endpoint("/", "GET", "js_express", "app.js", 3),
+        ])
+        result.find! { |e| e.method == "GET" }.details.technologies.should contain("envoy")
+      end
+
+      # Each project's own Ingress names its own Service: the two Services at
+      # one path are told apart by project, so each still folds.
+      it "folds the Ingress of each project for its own Service" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        temp_dir = File.join(Dir.tempdir, "noir-optimizer-ingress-backend-#{Process.pid}-#{Time.utc.to_unix_ms}")
+        begin
+          endpoints = %w[api web].flat_map do |name|
+            dir = File.join(temp_dir, name)
+            Dir.mkdir_p(File.join(dir, "deploy"))
+            File.write(File.join(dir, "package.json"), "{}")
+            rule = tech_endpoint("/", "ANY", "k8s_ingress", File.join(dir, "deploy/ingress.yaml"), 9)
+            rule.add_tag(Tag.new("ingress-backend", name, "k8s_ingress_analyzer"))
+            [rule, tech_endpoint("/", "GET", "js_express", File.join(dir, "app.js"), 3)]
+          end
+          options["base"] = YAML::Any.new([YAML::Any.new(temp_dir)])
+          result = optimizer.optimize_endpoints(endpoints)
+          result.map { |e| {e.method, e.tags.select(&.name.==("ingress-backend")).map(&.description)} }.sort!
+            .should eq([{"GET", ["api"]}, {"GET", ["web"]}])
+        ensure
+          options.delete("base")
+          FileUtils.rm_rf(temp_dir) if Dir.exists?(temp_dir)
+        end
+      end
+
+      # In a monorepo an Ingress fronts its own project: it does not land on
+      # another project's route at the same path, nor on a manifest-less
+      # script's. An unscoped rule can fold into the unscoped script at
+      # the same path, while the scoped rule with no match stays ANY.
+      it "folds an Ingress only into a route of the project that holds it" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        temp_dir = File.join(Dir.tempdir, "noir-optimizer-ingress-scope-#{Process.pid}-#{Time.utc.to_unix_ms}")
+        api = File.join(temp_dir, "api")
+        web = File.join(temp_dir, "web")
+        tools = File.join(temp_dir, "tools")
+
+        begin
+          {api, web}.each do |dir|
+            Dir.mkdir_p(File.join(dir, "deploy"))
+            File.write(File.join(dir, "pyproject.toml"), "[project]")
+          end
+          Dir.mkdir_p(tools)
+          options["base"] = YAML::Any.new([YAML::Any.new(temp_dir)])
+          ingress = ->(path : String) { tech_endpoint("/", "ANY", "k8s_ingress", path, 9) }
+          code = [
+            tech_endpoint("/items", "GET", "python_fastapi", File.join(api, "app.py"), 4),
+            tech_endpoint("/", "GET", "python_fastapi", File.join(web, "app.py"), 4),
+            tech_endpoint("/", "GET", "python_fastapi", File.join(tools, "server.py"), 4),
+          ]
+          own = File.join(api, "deploy/ingress.yaml")
+          web_own = File.join(web, "deploy/ingress.yaml")
+          root = File.join(temp_dir, "deploy/ingress.yaml")
+
+          result = optimizer.optimize_endpoints([ingress.call(own), ingress.call(web_own), ingress.call(root)] + code)
+          rows = result.map { |e| {e.method, e.url, e.details.code_paths.map(&.path).sort!} }.sort!
+          rows.should eq([
+            {"ANY", "/", [own]},
+            {"GET", "/", [root, File.join(tools, "server.py")].sort!},
+            {"GET", "/", [File.join(web, "app.py"), web_own]},
+            {"GET", "/items", [File.join(api, "app.py")]},
+          ])
+        ensure
+          options.delete("base")
+          FileUtils.rm_rf(temp_dir) if Dir.exists?(temp_dir)
+        end
+      end
+
+      it "keeps an Ingress in a project without matching code as its own row" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        temp_dir = File.join(Dir.tempdir, "noir-optimizer-ingress-infra-#{Process.pid}-#{Time.utc.to_unix_ms}")
+        app = File.join(temp_dir, "app")
+        infra = File.join(temp_dir, "infra")
+        code_file = File.join(app, "index.js")
+        rule_file = File.join(infra, "k8s/ingress.yaml")
+
+        begin
+          Dir.mkdir_p(File.join(infra, "k8s"))
+          Dir.mkdir_p(app)
+          scan = -> do
+            result = optimizer.optimize_endpoints([
+              tech_endpoint("/items", "ANY", "k8s_ingress", rule_file, 3),
+              tech_endpoint("/items", "GET", "js_express", code_file, 2),
+            ])
+            result.map { |e| {e.method, e.details.code_paths.map(&.path).sort!} }
+          end
+
+          options["base"] = YAML::Any.new([YAML::Any.new(app), YAML::Any.new(infra)])
+          scan.call.sort!.should eq([{"ANY", [rule_file]}, {"GET", [code_file]}])
+
+          File.write(File.join(infra, "requirements.txt"), "")
+          options["base"] = YAML::Any.new([YAML::Any.new(temp_dir)])
+          optimizer = EndpointOptimizer.new(logger, options)
+          scan.call.sort!.should eq([{"ANY", [rule_file]}, {"GET", [code_file]}])
+        ensure
+          options.delete("base")
+          FileUtils.rm_rf(temp_dir) if Dir.exists?(temp_dir)
+        end
+      end
+
+      # A generator's global `security` also covers the login route the code
+      # serves openly; the code's own guards decide.
+      it "drops an OAS security guard once code serves the route" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        {"openapi.yaml", "z.yaml"}.each do |spec_path|
+          spec = tech_endpoint("/login", "POST", "oas3", spec_path, 3)
+          spec.add_tag(Tag.new("auth", "Protected by OAS security bearerAuth", Tag.declared_access_tagger("oas3"),
+            requires: Access.clauses([[Access::Atom.new(:authenticated)]], "Protected by OAS security bearerAuth")))
+          spec.add_tag(Tag.new("anonymous", "OAS security admits anonymous callers", Tag.declared_access_tagger("oas3"),
+            requires: Access.clauses([[Access::Atom.new(:anonymous)]], "OAS security admits anonymous callers")))
+          result = optimizer.optimize_endpoints([spec, tech_endpoint("/login", "POST", "go_gin", "server.go", 2)])
+          result.size.should eq(1)
+          result[0].tags.should be_empty
+        end
+      end
+
+      # The description names schemes, not scopes, so two documents can state
+      # one guard text with different requirements. Each documents the calls
+      # it routes: a caller either one admits reaches the route.
+      it "joins the requirements two OAS documents state for one route" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        description = "Protected by OAS security oauth"
+        documents = {"a.yaml" => "read", "b.yaml" => "write"}.map do |path, scope|
+          spec = tech_endpoint("/items", "GET", "oas3", path, 3)
+          spec.add_tag(Tag.new("auth", description, Tag.declared_access_tagger("oas3"),
+            requires: Access.clauses([[Access::Atom.new(:scope, scope)]], description)))
+          spec
+        end
+        result = optimizer.optimize_endpoints(documents)
+        result.size.should eq(1)
+        result[0].tags.map(&.description).should eq([description])
+        Access.of(result[0]).map(&.to_s).should eq(["(scope:read | scope:write)"])
+      end
+
+      it "still refuses anonymous callers when the joined requirement passes the cap" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        description = "Protected by OAS security oauth"
+        documents = {"a.yaml" => %w[a b c], "b.yaml" => %w[d e f]}.map do |path, scopes|
+          spec = tech_endpoint("/items", "GET", "oas3", path, 3)
+          spec.add_tag(Tag.new("auth", description, Tag.declared_access_tagger("oas3"),
+            requires: Access.clauses(scopes.map { |scope| [Access::Atom.new(:scope, scope)] }, description)))
+          spec
+        end
+        result = optimizer.optimize_endpoints(documents)
+        result[0].tags.size.should eq(1)
+        Access.of(result[0]).map(&.to_s).should eq(["authenticated", "unresolved"])
+      end
+
+      it "joins the requirements a Swagger 2 and an OpenAPI 3 document state for one route" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        build = ->(technology : String, path : String, name : String, atom : Access::Atom) do
+          spec = tech_endpoint("/items", "GET", technology, path, 3)
+          spec.add_tag(Tag.new(name, "#{technology} guard", Tag.declared_access_tagger(technology), requires: Access.clauses([[atom]], "#{technology} guard")))
+          spec
+        end
+        both = optimizer.optimize_endpoints([build.call("oas2", "swagger.yaml", "auth", Access::Atom.new(:scope, "read")),
+                                             build.call("oas3", "openapi.yaml", "auth", Access::Atom.new(:scope, "write"))])
+        both[0].tags.map(&.tagger).sort!.should eq([Tag.declared_access_tagger("oas2"), Tag.declared_access_tagger("oas3")])
+        Access.cell(Access.of(both[0]), Access::Atom.new(:scope, "read")).should be_true
+        Access.cell(Access.of(both[0]), Access::Atom.new(:anonymous)).should be_false
+
+        either = optimizer.optimize_endpoints([build.call("oas3", "openapi.yaml", "auth", Access::Atom.new(:scope, "write")),
+                                               build.call("oas2", "swagger.yaml", "anonymous", Access::Atom.new(:anonymous))])
+        either[0].tags.map(&.name).sort!.should eq(["anonymous", "auth"])
+        Access.cell(Access.of(either[0]), Access::Atom.new(:anonymous)).should be_true
+      end
+    end
+
+    # `/` before `(^/a$)|(^/b$)` is a regex nothing matches.
+    # An `.htaccess` RewriteRule `^api/(.*)$` or `^(api|v1)/(.*)$` is still a
+    # rooted path.
+    it "does not root a regex alternation but roots other regexes" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      rows = {"(^/a$)|(^/b$)", "(^/a/(.+)/x$)", "(api|v1)/(.*)", "(admin)/users", "api/(.*)", "a|b"}.map_with_index do |url, i|
+        endpoint = tech_endpoint(url, "ANY", "apache_httpd", ".htaccess", i + 1)
+        endpoint.kind = "regex"
+        endpoint
+      end
+      plain = tech_endpoint("items", "GET", "nginx", "nginx.conf", 9)
+      optimizer.optimize_endpoints(rows.to_a + [plain]).map(&.url).should eq(["(^/a$)|(^/b$)", "(^/a/(.+)/x$)", "/(api|v1)/(.*)", "/(admin)/users", "/api/(.*)", "a|b", "/items"])
+    end
+
     it "folds an AI endpoint into the static route under a different param spelling" do
       optimizer = EndpointOptimizer.new(logger, options)
       static = tech_endpoint("/users/:id", "GET", "js_express", "server.js", 4)
@@ -86,6 +439,16 @@ describe "EndpointOptimizer" do
       merged.params.map(&.name).should eq(["itemId", "q"])
     end
 
+    it "matches a literal empty slot with a normalized interpolation across technologies" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      code = tech_endpoint("/items/${record.id}", "GET", "js_express", "/app/app.js")
+      spec = tech_endpoint("/items/{}", "GET", "oas3", "/app/openapi.json")
+
+      result = optimizer.optimize_endpoints([code, spec])
+      result.map(&.url).should eq(["/items/{id}"])
+      result.first.details.technologies.should eq(["js_express", "oas3"])
+    end
+
     it "keeps one analyzer's differently-named placeholders apart" do
       optimizer = EndpointOptimizer.new(logger, options)
       result = optimizer.optimize_endpoints([
@@ -95,17 +458,102 @@ describe "EndpointOptimizer" do
       result.map(&.url).sort!.should eq(["/users/{id}", "/users/{user}"])
     end
 
+    it "merges a spec's required slot with the code's optional one" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      result = optimizer.optimize_endpoints([
+        tech_endpoint("/play/{songId}/{transcode}", "GET", "oas3", "/app/api-docs/api.yaml"),
+        tech_endpoint("/play/{songId}/{transcode?}", "GET", "php_laravel", "/app/routes/web.php"),
+      ])
+      result.map(&.url).should eq(["/play/{songId}/{transcode?}"])
+      result[0].details.technology.should eq("php_laravel")
+    end
+
     it "does not unify placeholders that split one technology's routes" do
       optimizer = EndpointOptimizer.new(logger, options)
       endpoints = [
         tech_endpoint("/users/:id", "GET", "js_express", "/app/app.js", 3),
         tech_endpoint("/users/:username", "GET", "js_express", "/app/app.js", 7),
+        tech_endpoint("/users/:id", "GET", "js_express", "/app/app.js", 9),
         tech_endpoint("/users/{userId}", "GET", "oas3", "/app/openapi.json"),
       ]
 
       result = optimizer.optimize_endpoints(endpoints)
       result.map(&.url).sort!.should eq(["/users/:id", "/users/:username", "/users/{userId}"])
       result.find!(&.url.==("/users/:username")).details.code_paths.map(&.line).should eq([7])
+    end
+
+    # chi/gorilla `{id:[0-9]+}` and stdlib net/http `{id}` are one route.
+    # `chi/` sorts before `stdlib/`, so first-wins used to keep the chi
+    # spelling and still tag `go_http` — a pattern Go 1.22 ServeMux rejects.
+    # benhoyt/go-routing registers the same handlers both ways.
+    it "drops a regex constraint a merged code route does not carry" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      route = "/api/widgets/{slug}/parts/%s/update"
+      chi = tech_endpoint(route % "{id:[0-9]+}", "POST", "go_chi", "chi/route.go", 11)
+      chi.params << Param.new("slug", "", "path")
+      chi.params << Param.new("id", "", "path")
+      mux = tech_endpoint(route % "{id:[0-9]+}", "POST", "go_mux", "mux/route.go", 8)
+      http = tech_endpoint(route % "{id}", "POST", "go_http", "stdlib/route.go", 7)
+      http.params << Param.new("id", "", "path")
+      http.params << Param.new("limit", "", "query")
+
+      result = optimizer.optimize_endpoints([chi, mux, http])
+      result.size.should eq(1)
+      result[0].url.should eq(route % "{id}")
+      result[0].details.technology.should eq("go_chi")
+      result[0].details.technologies.should eq(["go_chi", "go_http", "go_mux"])
+      result[0].details.code_paths.map(&.path).should eq(["chi/route.go", "mux/route.go", "stdlib/route.go"])
+      result[0].params.map(&.name).should eq(["slug", "id", "limit"])
+
+      # The unconstrained registration sorting first stays unconstrained.
+      http_first = tech_endpoint(route % "{id}", "POST", "go_http", "a_stdlib/route.go")
+      chi_later = tech_endpoint(route % "{id:[0-9]+}", "POST", "go_chi", "z_chi/route.go")
+      reversed = optimizer.optimize_endpoints([http_first, chi_later])
+      reversed.size.should eq(1)
+      reversed[0].url.should eq(route % "{id}")
+      reversed[0].details.technologies.should eq(["go_chi", "go_http"])
+    end
+
+    it "keeps a regex constraint when the only bare spelling is a specification" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      spec = tech_endpoint("/items/{id}", "GET", "oas3", "openapi.yaml")
+      laravel = tech_endpoint("/items/{id:[0-9]+}", "GET", "php_laravel", "routes/web.php")
+
+      result = optimizer.optimize_endpoints([spec, laravel])
+      result.size.should eq(1)
+      result[0].url.should eq("/items/{id:[0-9]+}")
+      result[0].details.technology.should eq("php_laravel")
+      result[0].details.technologies.should eq(["oas3", "php_laravel"])
+
+      # The document sorting first is promoted onto the code spelling.
+      spec_first = tech_endpoint("/items/{id}", "GET", "oas3", "a.yaml")
+      code_later = tech_endpoint("/items/{id:[0-9]+}", "GET", "go_chi", "z.go")
+      promoted = optimizer.optimize_endpoints([spec_first, code_later])
+      promoted.map(&.url).should eq(["/items/{id:[0-9]+}"])
+      promoted[0].details.technologies.should eq(["go_chi", "oas3"])
+    end
+
+    it "keeps the winner's constraint when every code spelling is constrained" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      result = optimizer.optimize_endpoints([
+        tech_endpoint("/users/{id:[0-9]+}", "GET", "go_chi", "chi.go"),
+        tech_endpoint("/users/{id:\\d+}", "GET", "go_mux", "mux.go"),
+      ])
+      result.size.should eq(1)
+      result[0].url.should eq("/users/{id:[0-9]+}")
+      result[0].details.technologies.should eq(["go_chi", "go_mux"])
+    end
+
+    # The constraint is what splits these chi routes. A stdlib `{type}`
+    # beside them must not pull both into one unconstrained endpoint.
+    it "does not merge chi routes a constraint splits into a stdlib wildcard" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      result = optimizer.optimize_endpoints([
+        tech_endpoint("/repos/{type:issues}", "GET", "go_chi", "chi/route.go", 1),
+        tech_endpoint("/repos/{type:pulls}", "GET", "go_chi", "chi/route.go", 2),
+        tech_endpoint("/repos/{type}", "GET", "go_http", "stdlib/route.go"),
+      ])
+      result.map(&.url).sort!.should eq(["/repos/{type:issues}", "/repos/{type:pulls}", "/repos/{type}"])
     end
 
     it "keeps QUERY endpoints instead of downgrading them to GET" do
@@ -207,14 +655,40 @@ describe "EndpointOptimizer" do
       ])
     end
 
-    it "normalizes HTTP methods" do
+    it "keeps extension methods distinct from GET and merges their case variants" do
       optimizer = EndpointOptimizer.new(logger, options)
       endpoints = [
         Endpoint.new("/test", "INVALID_METHOD"),
+        Endpoint.new("/test", "GET"),
+        Endpoint.new("/test", "propfind", [Param.new("depth", "", "header")]),
+        Endpoint.new("/test", "PROPFIND", [Param.new("fields", "", "query")]),
       ]
 
       result = optimizer.optimize_endpoints(endpoints)
-      result[0].method.should eq("GET")
+      result.map(&.method).sort!.should eq(["GET", "INVALID_METHOD", "PROPFIND"])
+      result.find!(&.method.==("PROPFIND")).params.map(&.name).sort!.should eq(["depth", "fields"])
+      result.find!(&.method.==("GET")).params.should be_empty
+    end
+
+    it "accepts RFC 9110 token punctuation and digits" do
+      method = "x-09!#$%&'*+.^_`|~"
+      result = EndpointOptimizer.new(logger, options).optimize_endpoints([Endpoint.new("/test", method)])
+      result.first.method.should eq(method.upcase)
+      result.first.resolution.should be_nil
+    end
+
+    it "reports malformed methods as unresolved alongside real routes" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      ["", " GET", "GET\n", "get/post", "ſend"].each do |method|
+        malformed = Endpoint.new("/test", method, [Param.new("input", "", "query")])
+        malformed.resolution = {"handler" => Endpoint::RESOLUTION_HEURISTIC}
+        result = optimizer.optimize_endpoints([malformed, Endpoint.new("/test", "GET")])
+
+        result.map(&.method).sort!.should eq(["GET", "UNKNOWN METHOD"])
+        unresolved = result.find!(&.method.==("UNKNOWN METHOD"))
+        unresolved.params.map(&.name).should eq(["input"])
+        unresolved.resolution.should eq({"handler" => "heuristic", "method" => "unresolved"})
+      end
     end
 
     it "preserves ANY as a valid HTTP method" do
@@ -304,6 +778,62 @@ describe "EndpointOptimizer" do
       end
     end
 
+    describe "details.project" do
+      it "names each monorepo app relative to the scan base and keeps the same route apart" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        temp_dir = File.join(Dir.tempdir, "noir-optimizer-project-#{Process.pid}-#{Time.utc.to_unix_ms}")
+        orders = File.join(temp_dir, "services/orders")
+        users = File.join(temp_dir, "services/users")
+
+        begin
+          {orders, users}.each do |dir|
+            Dir.mkdir_p(dir)
+            File.write(File.join(dir, "pyproject.toml"), "[project]")
+            File.write(File.join(dir, "app.py"), "")
+          end
+          options["base"] = YAML::Any.new([YAML::Any.new(temp_dir)])
+
+          result = optimizer.optimize([
+            tech_endpoint("/items", "POST", "python_flask", File.join(users, "app.py"), 4),
+            tech_endpoint("/items", "POST", "python_flask", File.join(orders, "app.py"), 4),
+          ])
+
+          result.map(&.details.project).should eq(["services/orders", "services/users"])
+        ensure
+          options.delete("base")
+          FileUtils.rm_rf(temp_dir) if Dir.exists?(temp_dir)
+        end
+      end
+
+      it "leaves it empty for a single project at the scan base, a spec and a manifest-less source" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        temp_dir = File.join(Dir.tempdir, "noir-optimizer-project-base-#{Process.pid}-#{Time.utc.to_unix_ms}")
+        loose = File.join(temp_dir, "loose")
+
+        begin
+          Dir.mkdir_p(loose)
+          File.write(File.join(temp_dir, "pyproject.toml"), "[project]")
+          File.write(File.join(temp_dir, "app.py"), "")
+          File.write(File.join(temp_dir, "openapi.yaml"), "")
+          options["base"] = YAML::Any.new([YAML::Any.new(temp_dir)])
+
+          result = optimizer.optimize([
+            tech_endpoint("/a", "GET", "python_flask", File.join(temp_dir, "app.py")),
+            tech_endpoint("/b", "GET", "oas3", File.join(temp_dir, "openapi.yaml")),
+          ])
+          result.map(&.details.project).should eq(["", ""])
+
+          # A manifest above the base is the directory the user stepped out of,
+          # not a project of this scan.
+          options["base"] = YAML::Any.new([YAML::Any.new(loose)])
+          optimizer.optimize([tech_endpoint("/c", "GET", "python_flask", File.join(temp_dir, "app.py"))]).first.details.project.should eq("")
+        ensure
+          options.delete("base")
+          FileUtils.rm_rf(temp_dir) if Dir.exists?(temp_dir)
+        end
+      end
+    end
+
     it "keeps handlers with different request conditions apart" do
       optimizer = EndpointOptimizer.new(logger, options)
       build = ->(line : Int32, conditions : Array(Param)) do
@@ -342,6 +872,7 @@ describe "EndpointOptimizer" do
         end
         File.write(helper, "package main\n\nfunc routes() {}\n")
         File.write(File.join(temp_dir, "go.mod"), "module example.com/examples\n")
+        register_files(temp_dir)
 
         a = tech_endpoint("/upload", "POST", "go_gin", upload_single, 15)
         b = tech_endpoint("/upload", "POST", "go_gin", upload_multi, 15)
@@ -352,6 +883,357 @@ describe "EndpointOptimizer" do
         paths = result.map(&.details.code_paths.map(&.path).sort!)
         paths.should contain([upload_single])
         paths.should contain([upload_multi, helper].sort!)
+      ensure
+        CodeLocator.instance.reset_files
+        FileUtils.rm_rf(temp_dir)
+      end
+    end
+
+    describe "Python apps sharing one manifest" do
+      py_endpoint = ->(url : String, technology : String, path : String, param : String) do
+        endpoint = tech_endpoint(url, "POST", technology, path, 9)
+        endpoint.params = [Param.new(param, "", "json")]
+        endpoint
+      end
+
+      it "keeps two FastAPI apps that serve the same route apart" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        temp_dir = File.join(Dir.tempdir, "noir-optimizer-pyapps-#{Process.pid}-#{Time.utc.to_unix_ms}")
+        web = File.join(temp_dir, "services/web/pkg_web/app.py")
+        web_router = File.join(temp_dir, "services/web/pkg_web/routers/items.py")
+        jobs = File.join(temp_dir, "services/jobs/pkg_jobs/server.py")
+
+        begin
+          {web, web_router, jobs}.each { |file| Dir.mkdir_p(File.dirname(file)) }
+          File.write(web, "from fastapi import FastAPI\n\napp = FastAPI()\n")
+          File.write(web_router, "from fastapi import APIRouter\n\nrouter = APIRouter()\n")
+          File.write(jobs, "import fastapi\n\napp: fastapi.FastAPI = fastapi.FastAPI(title=\"jobs\")\n")
+          File.write(File.join(temp_dir, "pyproject.toml"), "[project]\nname = \"demo\"\n")
+          register_files(temp_dir)
+          options["base"] = YAML::Any.new([YAML::Any.new(temp_dir)])
+
+          result = optimizer.optimize_endpoints([
+            py_endpoint.call("/api/lookup", "python_fastapi", web, "term"),
+            py_endpoint.call("/api/items", "python_fastapi", web_router, "name"),
+            py_endpoint.call("/api/lookup", "python_fastapi", jobs, "source_ref"),
+          ])
+
+          result.map { |endpoint| {endpoint.url, endpoint.params.map(&.name), endpoint.details.project} }.sort!.should eq([
+            {"/api/items", ["name"], "services/web/pkg_web"},
+            {"/api/lookup", ["source_ref"], "services/jobs/pkg_jobs"},
+            {"/api/lookup", ["term"], "services/web/pkg_web"},
+          ])
+        ensure
+          options.delete("base")
+          CodeLocator.instance.reset_files
+          FileUtils.rm_rf(temp_dir)
+        end
+      end
+
+      it "keeps two Flask apps under one requirements.txt apart, a factory-built one included" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        temp_dir = File.join(Dir.tempdir, "noir-optimizer-pyflask-#{Process.pid}-#{Time.utc.to_unix_ms}")
+        first = File.join(temp_dir, "a/app.py")
+        second = File.join(temp_dir, "b/__init__.py")
+        second_view = File.join(temp_dir, "b/views/search.py")
+
+        begin
+          {first, second, second_view}.each { |file| Dir.mkdir_p(File.dirname(file)) }
+          File.write(first, "from flask import Flask\napp = Flask(__name__)\n")
+          File.write(second, "from flask import Flask\n\ndef create_app():\n    app = Flask(__name__)\n    return app\n")
+          File.write(second_view, "from flask import Blueprint\nbp = Blueprint(\"search\", __name__)\n")
+          File.write(File.join(temp_dir, "requirements.txt"), "flask\n")
+          register_files(temp_dir)
+
+          result = optimizer.optimize_endpoints([
+            py_endpoint.call("/search", "python_flask", first, "alpha"),
+            py_endpoint.call("/search", "python_flask", second_view, "beta"),
+          ])
+
+          result.map(&.params.map(&.name)).sort!.should eq([["alpha"], ["beta"]])
+        ensure
+          CodeLocator.instance.reset_files
+          FileUtils.rm_rf(temp_dir)
+        end
+      end
+
+      it "keeps one app whole: routers in many files, a mounted sub-app, a test app and a hidden copy" do
+        optimizer = EndpointOptimizer.new(logger, options)
+        temp_dir = File.join(Dir.tempdir, "noir-optimizer-pyone-#{Process.pid}-#{Time.utc.to_unix_ms}")
+        main = File.join(temp_dir, "demo/main.py")
+        nested = File.join(temp_dir, "demo/routers/orders.py")
+        sibling = File.join(temp_dir, "routes/orders.py")
+        sub_app = File.join(temp_dir, "demo/admin/app.py")
+        test_app = File.join(temp_dir, "test_app.py")
+        copy = File.join(temp_dir, ".snapshot/demo/main.py")
+
+        begin
+          {main, nested, sibling, sub_app, copy}.each { |file| Dir.mkdir_p(File.dirname(file)) }
+          File.write(main, "from fastapi import FastAPI\napp = FastAPI()\n")
+          File.write(nested, "from fastapi import APIRouter\nrouter = APIRouter()\n")
+          File.write(sibling, "from fastapi import APIRouter\nrouter = APIRouter()\n")
+          File.write(sub_app, "from fastapi import FastAPI\nadmin = FastAPI()\n")
+          File.write(test_app, "from fastapi import FastAPI\napp = FastAPI()\n")
+          File.write(copy, "from fastapi import FastAPI\napp = FastAPI()\n")
+          File.write(File.join(temp_dir, "pyproject.toml"), "[project]\nname = \"demo\"\n")
+          register_files(temp_dir)
+          CodeLocator.instance.register_path(copy) # the glob skips dot dirs
+          options["base"] = YAML::Any.new([YAML::Any.new(temp_dir)])
+
+          result = optimizer.optimize_endpoints([
+            py_endpoint.call("/orders", "python_fastapi", nested, "item"),
+            py_endpoint.call("/orders", "python_fastapi", sibling, "note"),
+            py_endpoint.call("/health", "python_fastapi", main, "probe"),
+            py_endpoint.call("/health", "python_fastapi", copy, "probe"),
+            py_endpoint.call("/backoffice/widgets", "python_fastapi", sub_app, "name"),
+          ])
+
+          result.map { |endpoint| {endpoint.url, endpoint.params.map(&.name).sort!, endpoint.details.project} }.sort!.should eq([
+            {"/backoffice/widgets", ["name"], ""},
+            {"/health", ["probe"], ""},
+            {"/orders", ["item", "note"], ""},
+          ])
+        ensure
+          options.delete("base")
+          CodeLocator.instance.reset_files
+          FileUtils.rm_rf(temp_dir)
+        end
+      end
+    end
+
+    it "reads a Go package clause whose 4 KB head ends inside a multibyte character" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      temp_dir = File.join(Dir.tempdir, "noir-optimizer-goutf8-#{Process.pid}-#{Time.utc.to_unix_ms}")
+      single = File.join(temp_dir, "single/main.go")
+      multi = File.join(temp_dir, "multiple/main.go")
+
+      begin
+        {single, multi}.each do |main|
+          Dir.mkdir_p(File.dirname(main))
+          # 17 bytes, then 3-byte characters: byte 4096 falls inside one.
+          File.write(main, "package main\n\n// #{"가" * 1400}\nfunc main() {}\n")
+        end
+        File.write(File.join(temp_dir, "go.mod"), "module example.com/examples\n")
+        register_files(temp_dir)
+
+        a = tech_endpoint("/upload", "POST", "go_gin", single, 15)
+        b = tech_endpoint("/upload", "POST", "go_gin", multi, 15)
+        optimizer.optimize_endpoints([a, b]).size.should eq(2)
+      ensure
+        CodeLocator.instance.reset_files
+        FileUtils.rm_rf(temp_dir)
+      end
+    end
+
+    it "finds a Go package clause below a license header longer than 4 KB" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      temp_dir = File.join(Dir.tempdir, "noir-optimizer-golonghead-#{Process.pid}-#{Time.utc.to_unix_ms}")
+      single = File.join(temp_dir, "single/main.go")
+      multi = File.join(temp_dir, "multiple/main.go")
+
+      begin
+        {single, multi}.each do |main|
+          Dir.mkdir_p(File.dirname(main))
+          # 4203-byte header: byte 4096 falls inside a `€`, and the clause after it.
+          File.write(main, "// #{"€" * 1400}\npackage main\n\nfunc main() {}\n")
+        end
+        File.write(File.join(temp_dir, "go.mod"), "module example.com/examples\n")
+        register_files(temp_dir)
+
+        a = tech_endpoint("/upload", "POST", "go_gin", single, 15)
+        b = tech_endpoint("/upload", "POST", "go_gin", multi, 15)
+        optimizer.optimize_endpoints([a, b]).size.should eq(2)
+      ensure
+        CodeLocator.instance.reset_files
+        FileUtils.rm_rf(temp_dir)
+      end
+    end
+
+    it "finds the root manifest of a `-b .` scan, whose paths start with ./" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      temp_dir = File.join(Dir.tempdir, "noir-optimizer-godot-#{Process.pid}-#{Time.utc.to_unix_ms}")
+
+      begin
+        {"cmd/a", "cmd/b"}.each do |dir|
+          Dir.mkdir_p(File.join(temp_dir, dir))
+          File.write(File.join(temp_dir, dir, "main.go"), "package main\n\nfunc main() {}\n")
+        end
+        File.write(File.join(temp_dir, "go.mod"), "module example.com/multi\n")
+
+        Dir.cd(temp_dir) do
+          register_files(".")
+          a = tech_endpoint("/upload", "POST", "go_gin", "./cmd/a/main.go", 8)
+          b = tech_endpoint("/upload", "POST", "go_gin", "./cmd/b/main.go", 8)
+          optimizer.optimize_endpoints([a, b]).size.should eq(2)
+        end
+      ensure
+        CodeLocator.instance.reset_files
+        FileUtils.rm_rf(temp_dir)
+      end
+    end
+
+    it "does not scope a source by a manifest above the scan base" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      temp_dir = File.join(Dir.tempdir, "noir-optimizer-abovebase-#{Process.pid}-#{Time.utc.to_unix_ms}")
+      base = File.join(temp_dir, "fixtures")
+
+      begin
+        Dir.mkdir_p(File.join(base, "kemal/src"))
+        Dir.mkdir_p(File.join(base, "sinatra"))
+        File.write(File.join(temp_dir, "shard.yml"), "name: checkout\n")
+        File.write(File.join(base, "kemal/shard.yml"), "name: app\n")
+        options["base"] = YAML::Any.new([YAML::Any.new(base)])
+
+        # The Sinatra app is unscoped and remains distinct from the scoped
+        # Kemal app. The checkout manifest sits above the scan base.
+        result = optimizer.optimize_endpoints([
+          tech_endpoint("/", "GET", "crystal_kemal", File.join(base, "kemal/src/app.cr")),
+          tech_endpoint("/", "GET", "ruby_sinatra", File.join(base, "sinatra/app.rb")),
+        ])
+        result.size.should eq(2)
+        result.find! { |endpoint| endpoint.details.technology == "ruby_sinatra" }.details.origins.first.project.should be_nil
+      ensure
+        options.delete("base")
+        FileUtils.rm_rf(temp_dir)
+      end
+    end
+
+    it "splits the programs of a `-b module/cmd` scan, whose go.mod is above the base" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      temp_dir = File.join(Dir.tempdir, "noir-optimizer-gocmdbase-#{Process.pid}-#{Time.utc.to_unix_ms}")
+      base = File.join(temp_dir, "cmd")
+
+      begin
+        {"a", "b"}.each do |dir|
+          Dir.mkdir_p(File.join(base, dir))
+          File.write(File.join(base, dir, "main.go"), "package main\n\nfunc main() {}\n")
+        end
+        File.write(File.join(temp_dir, "go.mod"), "module example.com/multi\n")
+        register_files(temp_dir)
+        options["base"] = YAML::Any.new([YAML::Any.new(base)])
+
+        a = tech_endpoint("/upload", "POST", "go_gin", File.join(base, "a/main.go"), 8)
+        b = tech_endpoint("/upload", "POST", "go_gin", File.join(base, "b/main.go"), 8)
+        optimizer.optimize_endpoints([a, b]).size.should eq(2)
+      ensure
+        options.delete("base")
+        CodeLocator.instance.reset_files
+        FileUtils.rm_rf(temp_dir)
+      end
+    end
+
+    it "keeps two scan bases apart when their manifests sit above them" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      temp_dir = File.join(Dir.tempdir, "noir-optimizer-siblingbases-#{Process.pid}-#{Time.utc.to_unix_ms}")
+      bases = ["a", "b"].map { |app| File.join(temp_dir, app, "src") }
+
+      begin
+        bases.each do |base|
+          Dir.mkdir_p(base)
+          File.write(File.join(File.dirname(base), "package.json"), "{}")
+        end
+        options["base"] = YAML::Any.new(bases.map { |base| YAML::Any.new(base) })
+
+        a = tech_endpoint("/login", "POST", "js_express", File.join(bases[0], "app.js"), 3)
+        b = tech_endpoint("/login", "POST", "js_express", File.join(bases[1], "app.js"), 3)
+        optimizer.optimize_endpoints([a, b]).size.should eq(2)
+      ensure
+        options.delete("base")
+        FileUtils.rm_rf(temp_dir)
+      end
+    end
+
+    it "preserves the rows across independent bases and scopes an explicitly scanned nested base" do
+      temp_dir = File.join(Dir.tempdir, "noir-optimizer-otherbase-#{Process.pid}-#{Time.utc.to_unix_ms}")
+      nb = File.join(temp_dir, "nb")
+      other = File.join(temp_dir, "other")
+
+      begin
+        Dir.mkdir_p(File.join(nb, "web"))
+        Dir.mkdir_p(File.join(nb, "sub"))
+        Dir.mkdir_p(other)
+        File.write(File.join(nb, "web/package.json"), "{}")
+        File.write(File.join(other, "package.json"), "{}")
+
+        counts = [[nb], [nb, other], [nb, File.join(nb, "sub")]].map do |bases|
+          options["base"] = YAML::Any.new(bases.map { |base| YAML::Any.new(base) })
+          EndpointOptimizer.new(logger, options).optimize_endpoints([
+            tech_endpoint("/x", "GET", "js_express", File.join(nb, "server.js"), 2),
+            tech_endpoint("/x", "GET", "js_express", File.join(nb, "web/server.js"), 2),
+            tech_endpoint("/x", "GET", "js_express", File.join(nb, "sub/server.js"), 2),
+            tech_endpoint("/x", "GET", "oas3", File.join(nb, "openapi.yaml"), 4),
+          ]).size
+        end
+        counts.should eq([2, 2, 3])
+      ensure
+        options.delete("base")
+        FileUtils.rm_rf(temp_dir)
+      end
+    end
+
+    it "does not count a Go program the scan excluded" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      temp_dir = File.join(Dir.tempdir, "noir-optimizer-goexcluded-#{Process.pid}-#{Time.utc.to_unix_ms}")
+      tool = File.join(temp_dir, "tool/main.go")
+
+      begin
+        {"tool", "vendored"}.each do |dir|
+          Dir.mkdir_p(File.join(temp_dir, dir))
+          File.write(File.join(temp_dir, dir, "main.go"), "package main\n\nfunc main() {}\n")
+        end
+        File.write(File.join(temp_dir, "go.mod"), "module example.com/tool\n")
+        options["base"] = YAML::Any.new([YAML::Any.new(temp_dir)])
+        # `--exclude-path vendored`: the walk never registers that program.
+        CodeLocator.instance.register_path(tool)
+
+        result = optimizer.optimize([tech_endpoint("/run", "GET", "go_gin", tool, 5)])
+        result.first.details.project.should eq("")
+      ensure
+        options.delete("base")
+        CodeLocator.instance.reset_files
+        FileUtils.rm_rf(temp_dir)
+      end
+    end
+
+    it "reads a Go package clause past a BOM, a block comment and indentation" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      temp_dir = File.join(Dir.tempdir, "noir-optimizer-goclause-#{Process.pid}-#{Time.utc.to_unix_ms}")
+      blockc = File.join(temp_dir, "blockc/main.go")
+      indent = File.join(temp_dir, "indent/main.go")
+
+      begin
+        Dir.mkdir_p(File.dirname(blockc))
+        Dir.mkdir_p(File.dirname(indent))
+        # The comment's own `package` line is prose, not the clause.
+        File.write(blockc, "﻿/*\npackage docs for foo\n*/\npackage main\n")
+        File.write(indent, "/* a */ /* b\n*/  package main\n")
+        File.write(File.join(temp_dir, "go.mod"), "module example.com/examples\n")
+        register_files(temp_dir)
+
+        a = tech_endpoint("/upload", "POST", "go_gin", blockc, 5)
+        b = tech_endpoint("/upload", "POST", "go_gin", indent, 5)
+        optimizer.optimize_endpoints([a, b]).size.should eq(2)
+      ensure
+        CodeLocator.instance.reset_files
+        FileUtils.rm_rf(temp_dir)
+      end
+    end
+
+    it "reads a Bazel BUILD file that is not valid UTF-8" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      temp_dir = File.join(Dir.tempdir, "noir-optimizer-bazelbytes-#{Process.pid}-#{Time.utc.to_unix_ms}")
+
+      begin
+        {"svc/a", "svc/b"}.each do |dir|
+          Dir.mkdir_p(File.join(temp_dir, dir))
+          # A Latin-1 comment (0xE9) ahead of the rule.
+          File.write(File.join(temp_dir, dir, "BUILD"), Bytes[0x23, 0x20, 0x63, 0x61, 0x66, 0xe9, 0x0a] + "go_binary(name = \"x\")\n".to_slice)
+          File.write(File.join(temp_dir, dir, "main.go"), "package main\n")
+        end
+
+        a = tech_endpoint("/health", "GET", "go_gin", File.join(temp_dir, "svc/a/main.go"))
+        b = tech_endpoint("/health", "GET", "go_gin", File.join(temp_dir, "svc/b/main.go"))
+        optimizer.optimize_endpoints([a, b]).size.should eq(2)
       ensure
         FileUtils.rm_rf(temp_dir)
       end
@@ -418,7 +1300,7 @@ describe "EndpointOptimizer" do
       end
     end
 
-    it "merges duplicated Kotlin Spring static assets from separate build modules" do
+    it "keeps distinct Kotlin Spring static assets from separate build modules" do
       optimizer = EndpointOptimizer.new(logger, options)
       temp_dir = File.join(Dir.tempdir, "noir-optimizer-static-modules-#{Process.pid}-#{Time.utc.to_unix_ms}")
       module_a = File.join(temp_dir, "webflux")
@@ -441,10 +1323,8 @@ describe "EndpointOptimizer" do
 
         result = optimizer.optimize_endpoints([endpoint_a, endpoint_b])
 
-        result.size.should eq(1)
-        # Both module paths must survive the merge; their order follows
-        # the source-location sort, so compare as a set.
-        result[0].details.code_paths.map(&.path).sort!.should eq([static_a, static_b].sort)
+        result.size.should eq(2)
+        result.map { |endpoint| endpoint.details.code_paths.map(&.path) }.sort!.should eq([[static_a], [static_b]].sort!)
       ensure
         FileUtils.rm_rf(temp_dir) if Dir.exists?(temp_dir)
       end
@@ -882,7 +1762,7 @@ describe "EndpointOptimizer" do
 
     # The dedup merged four collections and threw every scalar the losing
     # endpoint carried away. `protocol` is the consequential one: taggers run
-    # *after* the optimizer and `WebsocketTagger` keys off exactly this field,
+    # *after* the optimizer and the `websocket` tagger keys off exactly this field,
     # so a `ws` endpoint that lost the source-location tiebreak to a plain
     # HTTP one at the same path silently stopped being tagged.
     it "carries the losing duplicate's protocol, metadata and status code" do
@@ -931,6 +1811,62 @@ describe "EndpointOptimizer" do
       result[0].details.status_code.should eq(200)
     end
 
+    # A row without the mark was not shown to resolve the claim, so a merge
+    # keeps a claim either side marks, whichever row wins (#3567).
+    it "keeps a resolution mark either duplicate carries" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      marked = Endpoint.new("/status", "GET", [] of Param, Details.new(PathInfo.new("api.gen.go", 44)))
+      marked.resolution = {"prefix" => Endpoint::RESOLUTION_UNRESOLVED, "handler" => Endpoint::RESOLUTION_HEURISTIC, "guard" => Endpoint::RESOLUTION_HEURISTIC}
+      plain = Endpoint.new("/status", "GET", [] of Param, Details.new(PathInfo.new("openapi.yaml", 3)))
+
+      [[marked, plain], [plain, marked]].each do |endpoints|
+        result = optimizer.optimize_endpoints(endpoints)
+        result.size.should eq(1)
+        result[0].resolution.should eq({"prefix" => "unresolved", "handler" => "heuristic", "guard" => "heuristic"})
+      end
+      optimizer.optimize_endpoints([plain, plain]).first.resolution.should be_nil
+    end
+
+    it "keeps a registrar template only when none of that call's defaults preserve its handler" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      fixed = tech_endpoint("/post/:id", "GET", "js_express", "activity.js")
+      fixed.handler = Handler.new("activity")
+      registrar = tech_endpoint("/post/:id", "GET", "js_express", "routes.js", 7)
+      registrar.prefix_template = Endpoint::PrefixTemplate.new("/${name}/:id")
+      registrar.handler = Handler.new("redirect")
+      registrar.push_param(Param.new("view", "", "query"))
+      registrar.mark_resolution("prefix", Endpoint::RESOLUTION_HEURISTIC)
+
+      rows = optimizer.optimize_endpoints([fixed, registrar])
+      fallback = rows.find!(&.url.==("/{name}/:id"))
+      fallback.handler.should eq(registrar.handler)
+      fallback.params.should eq(registrar.params)
+      fallback.details.code_paths.should eq([PathInfo.new("routes.js", 7)])
+      fallback.resolution.should eq({"prefix" => "unresolved"})
+
+      alternate = registrar
+      alternate.url = "/article/:id"
+      rows = optimizer.optimize_endpoints([fixed, registrar, alternate])
+      rows.map(&.url).sort!.should eq(["/article/:id", "/post/:id"])
+      rows.find!(&.url.==("/article/:id")).resolution.should eq({"prefix" => "heuristic"})
+
+      # A different call on the same line cannot stand in for the registrar.
+      alternate.prefix_template = Endpoint::PrefixTemplate.new("/${name}/:id")
+      rows = optimizer.optimize_endpoints([fixed, registrar, alternate])
+      rows.find!(&.url.==("/{name}/:id")).handler.should eq(registrar.handler)
+    end
+
+    it "unions different resolution claims when duplicates merge" do
+      prefix = Endpoint.new("/status", "GET")
+      prefix.resolution = {"prefix" => "unresolved"}
+      handler = Endpoint.new("/status", "GET")
+      handler.resolution = {"handler" => "heuristic", "guard" => "heuristic"}
+      [[prefix, handler], [handler, prefix]].each do |rows|
+        EndpointOptimizer.new(logger, options).optimize_endpoints(rows).first.resolution
+          .should eq({"prefix" => "unresolved", "handler" => "heuristic", "guard" => "heuristic"})
+      end
+    end
+
     # `internal` marks a declaration of a request the app *makes*
     # (`@FeignClient`, `@HttpExchange`), which `Deliver#probe_all`
     # reads to skip probing. A served route at the same address is the
@@ -962,6 +1898,26 @@ describe "EndpointOptimizer" do
 
       result.size.should eq(1)
       result[0].internal.should be_true
+    end
+
+    it "keeps other handler locations on merged routes without sharing them with siblings" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      shared = Handler.new("serve", "base.rb", 4)
+      first = tech_endpoint("/status", "GET", "ruby_rails", "routes.rb", 1)
+      first.handler = shared
+      sibling = tech_endpoint("/ready", "GET", "ruby_rails", "routes.rb", 2)
+      sibling.handler = shared
+      alternate = tech_endpoint("/status", "GET", "ruby_rails", "routes.rb", 3)
+      alternate.handler = Handler.new("serve", "base.rb", 4)
+      alternate.handler.not_nil!.dispatch_path = "another_controller.rb"
+
+      rows = optimizer.optimize_endpoints([first, sibling, alternate])
+
+      merged = rows.find!(&.url.==("/status")).handler.not_nil!
+      merged.location.should eq(shared.location)
+      merged.other_locations.should eq([alternate.handler.not_nil!.location])
+      rows.find!(&.url.==("/ready")).handler.not_nil!.other_locations.should be_nil
+      shared.other_locations.should be_nil
     end
 
     it "makes the code handler primary over infra declarations that sort first" do
@@ -1207,6 +2163,23 @@ describe "EndpointOptimizer" do
         elapsed.should be < 5.seconds
       end
 
+      # A collection `:id` URL is a source and a template at once, so every
+      # request used to be tested against every other one.
+      it "merges a collection of path-variable requests in linear time" do
+        timed = ->(n : Int32) do
+          endpoints = (0...n).map { |i| tech_endpoint("/p#{i}/:id", "GET", "postman", "c.json") }
+          result = [] of Endpoint
+          elapsed = measure_without_gc { result = EndpointOptimizer.new(logger, options).optimize_endpoints(endpoints) }
+          result.size.should eq(n)
+          elapsed
+        end
+
+        small = (0...3).min_of { timed.call(1500) }
+        large = (0...3).min_of { timed.call(3000) }
+        # Linear is ~2x; the pairwise scan was ~4x.
+        (large < small * 3 || large < 50.milliseconds).should be_true
+      end
+
       it "orders the list the same way whichever duplicate sorts first" do
         optimizer = EndpointOptimizer.new(logger, options)
 
@@ -1328,6 +2301,24 @@ describe "EndpointOptimizer" do
       result[1].url.should eq("/zip/{code}/x")
       result[2].url.should eq("/d/{day}-{month}")
       result[3].url.should eq("/archive/\\d{4}/")
+    end
+
+    it "writes Starlette's {p:path} converter as the rest-of-path {*p}" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      endpoints = [Endpoint.new("/files/{file_path:path}", "GET"), Endpoint.new("/x/{p:paths}", "GET")]
+
+      result = optimizer.normalize_url_shapes(endpoints)
+      result.map(&.url).should eq(["/files/{*file_path}", "/x/{p}"])
+      optimizer.add_path_parameters(result)[0].params.map(&.name).should eq(["file_path"])
+    end
+
+    it "leaves a regex route's pattern alone" do
+      optimizer = EndpointOptimizer.new(logger, options)
+      regex = Endpoint.new("/user/(?<id>\\d+)", "GET")
+      regex.kind = "regex"
+
+      optimizer.normalize_url_shapes([regex])[0].url.should eq("/user/(?<id>\\d+)")
+      optimizer.optimize_endpoints([regex])[0].url.should eq("/user/(?<id>\\d+)")
     end
 
     it "keeps a chi / gorilla regex constraint, which picks the route" do
@@ -1525,6 +2516,21 @@ describe "EndpointOptimizer" do
       result[1].params.size.should eq(2)
       result[1].params[0].name.should eq("id")
       result[1].params[1].name.should eq("comment_id")
+    end
+
+    # #3298: JAX-RS and Spring bind `{client-uuid}` / `{role.name}`; the
+    # braces delimit the name, so `-` and `.` belong to it.
+    it "keeps brace params whose names contain - or ." do
+      optimizer = EndpointOptimizer.new(logger, options)
+      endpoints = [
+        Endpoint.new("/clients/{client-uuid}/roles/{role.name}", "GET"),
+        Endpoint.new("/x/{-bad}/{bad.}/{a b}", "GET"),
+      ]
+
+      result = optimizer.add_path_parameters(endpoints)
+      result[0].params.map(&.name).should eq(["client-uuid", "role.name"])
+      result[0].params.all? { |p| p.param_type == "path" }.should be_true
+      result[1].params.should be_empty
     end
 
     it "extracts every variable from a comma-packed segment" do
@@ -2018,4 +3024,77 @@ describe "EndpointOptimizer source-document merges" do
     ])
     result.size.should eq(1)
   end
+
+  it "does not copy extra body params from an http_file into a merged code endpoint" do
+    optimizer = EndpointOptimizer.new(logger, create_test_options)
+
+    code_ep = Endpoint.new("/api/v2/echo", "POST", [Param.new("message", "", "json")])
+    code_ep.details = tech_details("src/echo.cr", 14, "crystal_kemal")
+
+    http_ep = Endpoint.new("/api/v2/echo", "POST", [
+      Param.new("message", "hello", "json"),
+      Param.new("timestamp", "2025-01-01T00:00:00Z", "json"),
+      Param.new("debug", "true", "json"),
+    ])
+    http_ep.details = tech_details("requests/api.http", 22, "http_file")
+
+    merged = optimizer.optimize_endpoints([code_ep, http_ep])
+    merged.size.should eq(1)
+    merged[0].params.map(&.name).should eq(["message"])
+    merged[0].params.first.value.should eq("hello")
+  end
+
+  it "keeps a test request's form fields off a handler that reads its own params" do
+    optimizer = EndpointOptimizer.new(logger, create_test_options)
+
+    code_ep = Endpoint.new("/password/reset", "POST", [Param.new("token", "", "query"), Param.new("password", "", "query")])
+    code_ep.details = tech_details("src/main/java/x/C.java", 5, "java_spring")
+
+    http_ep = Endpoint.new("/password/reset", "POST", [
+      Param.new("userId", "42", "form"),
+      Param.new("password", "example-pass", "form"),
+      Param.new("passwordConfirm", "example-pass", "form"),
+    ])
+    http_ep.details = tech_details("src/test/http/probe.http", 2, "http_file")
+
+    {[code_ep, http_ep], [http_ep, code_ep]}.each do |order|
+      merged = optimizer.optimize_endpoints(order)
+      merged.size.should eq(1)
+      merged[0].params.map { |p| "#{p.param_type}:#{p.name}" }.sort!.should eq(["query:password", "query:token"])
+    end
+  end
+
+  it "keeps a test request's body for a handler that reads only a header" do
+    optimizer = EndpointOptimizer.new(logger, create_test_options)
+
+    code_ep = Endpoint.new("/whole", "POST", [Param.new("x-api-key", "", "header")])
+    code_ep.details = tech_details("app.js", 4, "js_express")
+
+    http_ep = Endpoint.new("/whole", "POST", [Param.new("title", "t", "json")])
+    http_ep.details = tech_details("requests.http", 8, "http_file")
+
+    merged = optimizer.optimize_endpoints([code_ep, http_ep])
+    merged.size.should eq(1)
+    merged[0].params.map(&.name).sort!.should eq(["title", "x-api-key"])
+  end
+
+  it "keeps a test request's body as the hint for a handler with no params of its own" do
+    optimizer = EndpointOptimizer.new(logger, create_test_options)
+
+    code_ep = Endpoint.new("/items/{id}", "PUT", [Param.new("id", "", "path")])
+    code_ep.details = tech_details("src/items.js", 3, "js_express")
+
+    http_ep = Endpoint.new("/items/7", "PUT", [Param.new("name", "lamp", "json")])
+    http_ep.details = tech_details("requests/api.http", 4, "http_file")
+
+    merged = optimizer.optimize_endpoints([code_ep, http_ep])
+    merged.size.should eq(1)
+    merged[0].params.map(&.name).sort!.should eq(["id", "name"])
+  end
+end
+
+private def tech_details(path : String, line : Int32, technology : String) : Details
+  details = Details.new(PathInfo.new(path, line))
+  details.technology = technology
+  details
 end

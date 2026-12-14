@@ -61,18 +61,18 @@ describe Noir::JSCalleeExtractor do
         }
       TS
 
-    callees = Noir::JSCalleeExtractor.callees_for_function_body(body, "admin.tsx", 10, language: :typescript)
+    callees = Noir::JSCalleeExtractor.callees_for_function_body(body, "admin.tsx", 10)
     callees.map(&.[0]).should eq(["isLoggedIn", "redirect"])
   end
 
-  it "falls back for TypeScript-only syntax inside a method body" do
+  it "reads TypeScript-only syntax inside a method body with the TypeScript grammar" do
     body = <<-TS
 
         const dto = input as CreateUserDto
         return this.usersService.create(dto satisfies CreateUserDto)
       TS
 
-    callees = Noir::JSCalleeExtractor.callees_for_function_body(body, "users.controller.ts", 20, language: :typescript)
+    callees = Noir::JSCalleeExtractor.callees_for_function_body(body, "users.controller.ts", 20)
     callees.map { |name, _, line| {name, line} }.should eq([
       {"this.usersService.create", 22},
     ])
@@ -102,8 +102,8 @@ describe Noir::JSCalleeExtractor do
       {"deleteUser", 7},
     ])
 
-    Noir::JSCalleeExtractor.exported_function_line(source, "GET").should eq(1)
-    Noir::JSCalleeExtractor.exported_function_line(source, "DELETE").should eq(7)
+    Noir::JSCalleeExtractor.exported_function_line(source, "routes/+server.js", "GET").should eq(1)
+    Noir::JSCalleeExtractor.exported_function_line(source, "routes/+server.js", "DELETE").should eq(7)
   end
 
   it "extracts callees from typed exported arrow handlers" do
@@ -132,7 +132,7 @@ describe Noir::JSCalleeExtractor do
       })
       TS
 
-    callees = Noir::JSCalleeExtractor.callees_for_default_event_handler(source, "server/api/users.post.ts", language: :typescript)
+    callees = Noir::JSCalleeExtractor.callees_for_default_event_handler(source, "server/api/users.post.ts")
     callees.map { |name, _, line| {name, line} }.should eq([
       {"readBody", 2},
       {"AuditLog.write", 3},
@@ -227,5 +227,142 @@ describe Noir::JSCalleeExtractor do
     again.should eq(first)
     first.values.flatten.map(&.[1]).uniq!.should eq(["one.js"])
     other.values.flatten.map(&.[1]).uniq!.should eq(["two.js"])
+  end
+
+  it "reads TypeScript route handlers with generics, typed params and wrappers" do
+    source = <<-TS
+      app.get<{ Params: P }>('/users/:id', async (req: Request<P>, res?: Response): Promise<void> => {
+        const user = await repo.find!(req.params.id as string)
+        this.audit!.log<User>(user)
+        res!.json(user)
+      })
+      TS
+
+    callees = Noir::JSCalleeExtractor.callees_for_routes(source, "routes.ts")
+    callees.values.flatten.map(&.[0]).should eq(["repo.find", "this.audit.log", "res.json"])
+  end
+
+  it "resolves a SvelteKit handler wrapped in satisfies" do
+    source = <<-TS
+      export const GET = (async ({ url }: RequestEvent) => {
+        return json(await loadUsers(url))
+      }) satisfies RequestHandler
+      TS
+
+    callees = Noir::JSCalleeExtractor.callees_for_exported_function(source, "routes/+server.ts", "GET")
+    callees.map(&.[0]).should eq(["json", "loadUsers"])
+  end
+
+  it "parses .tsx bodies with the TSX grammar" do
+    body = <<-TSX
+
+        const node = <Button onClick={() => track("x")} />
+        return render(node)
+      TSX
+
+    callees = Noir::JSCalleeExtractor.callees_for_function_body(body, "page.tsx", 1)
+    callees.map(&.[0]).should eq(["track", "render"])
+  end
+
+  it "names calls chained on constructed, awaited and asserted receivers" do
+    body = <<-TS
+
+        const u = new URL(req.url).searchParams.get('q')
+        const r = new Foo().bar()
+        const s = (await getThing())!.method()
+        const w = (<Foo>x).run()
+        const n = new Response(u)
+      TS
+
+    callees = Noir::JSCalleeExtractor.callees_for_function_body(body, "route.ts", 1)
+    callees.map(&.[0]).should eq(["searchParams.get", "bar", "getThing().method", "x.run"])
+  end
+
+  it "keeps calls made inside the arguments of a named receiver chain" do
+    body = <<-TS
+
+        const rows = (await Promise.all(ids.map((id) => canView(id)))).filter(Boolean)
+        a(b()).c(d())
+      TS
+
+    callees = Noir::JSCalleeExtractor.callees_for_function_body(body, "route.ts", 1)
+    callees.map(&.[0]).should eq(["Promise.all().filter", "ids.map", "canView", "a().c", "b", "d"])
+  end
+
+  it "orders schema-builder chains after work calls so real calls survive the endpoint cap" do
+    lines = (1..25).map { |i| "const field#{i} = z.string#{i}().min(1)" }
+    lines << "await verifyBackupCode(x)"
+    lines << "await streamText(y)"
+    body = lines.join("\n")
+
+    callees = Noir::JSCalleeExtractor.callees_for_function_body(body, "route.ts", 1)
+
+    endpoint = Endpoint.new("/api/test", "POST")
+    callees.each do |name, path, line|
+      endpoint.push_callee(Callee.new(name, path: path, line: line))
+    end
+
+    endpoint.callees.size.should eq(Callee::MAX_PER_ENDPOINT)
+    names = endpoint.callees.map(&.name)
+    names.should contain("verifyBackupCode")
+    names.should contain("streamText")
+
+    verify_idx = names.index!("verifyBackupCode")
+    stream_idx = names.index!("streamText")
+    verify_idx.should be < stream_idx
+
+    z_entries = names.select(&.starts_with?("z."))
+    z_entries.should_not be_empty
+    names.index!(z_entries.first).should be > stream_idx
+  end
+
+  it "partitions other schema builder libraries (yup, joi, valibot, typebox) after work calls" do
+    body = <<-TS
+
+        const a = z.string()
+        const b = zod.string()
+        const c = yup.string()
+        const d = Joi.string()
+        const e = joi.string()
+        const f = v.string()
+        const g = t.Object()
+        const h = t.String()
+        const i = Type.String()
+        workOne()
+        workTwo()
+      TS
+
+    callees = Noir::JSCalleeExtractor.callees_for_function_body(body, "route.ts", 1)
+    names = callees.map(&.[0])
+    names[0..1].should eq(["workOne", "workTwo"])
+    names[2..-1].should eq([
+      "z.string",
+      "zod.string",
+      "yup.string",
+      "Joi.string",
+      "joi.string",
+      "v.string",
+      "t.Object",
+      "t.String",
+      "Type.String",
+    ])
+  end
+
+  it "does not treat plain functions like join, view, zone, or t.other as schema builders" do
+    body = <<-TS
+
+        zone.run()
+        join(a, b)
+        view()
+        t.translate("key")
+      TS
+
+    callees = Noir::JSCalleeExtractor.callees_for_function_body(body, "route.ts", 1)
+    callees.map(&.[0]).should eq([
+      "zone.run",
+      "join",
+      "view",
+      "t.translate",
+    ])
   end
 end

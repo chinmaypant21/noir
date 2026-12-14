@@ -1,4 +1,5 @@
 require "../../engines/ruby_engine"
+require "../../../miniparsers/ruby_case_branches"
 
 module Analyzer::Ruby
   class Webrick < RubyEngine
@@ -47,11 +48,16 @@ module Analyzer::Ruby
     # scans per file.
     WEBRICK_EVIDENCE_RE = Regex.union("webrick", "WEBrick", "mount_proc")
 
-    # `extract_webrick_params`'s per-line cookie-scan gate OR-ed two
-    # String#includes? scans as a standalone boolean gate. Folded into one
-    # precompiled union so it costs a single PCRE2 match instead of up to
-    # two naive substring scans per line of the handler body.
-    COOKIE_LINE_GATE_RE = Regex.union("cookies", ".name")
+    # shortcut: stop at the first block closer; use a Ruby block parser if
+    # nested predicates or alias assignments need to be followed.
+    COOKIE_BLOCK_RE = /(?<![\w.@])(?:req|request)\.cookies\.\w+[!?]?\s*(?:(\{)|do\b)\s*\|\s*([a-z_]\w*)\s*\|((?:[^'"]|'[^']*'|"[^"]*")*?)(?(1)\}|\bend\b)/
+    COOKIE_NAME_RE  = /
+      (?<![\w.@])(?<binding>[a-z_]\w*)\.name(?:\s*===?\s*|\.eql\?\s*(?<paren>\()?\s*)
+      (?<quote>['"])(?<name>[^'"]+)\k<quote>(?(paren)\s*\))
+      |
+      (?<reverse_quote>['"])(?<reverse_name>[^'"]+)\k<reverse_quote>\s*===?\s*
+      (?<reverse_binding>[a-z_]\w*)\.name\b
+    /x
 
     # `extract_webrick_params` builds a `/#{Regex.escape(var)}\[...\]/`
     # subscript matcher for each variable name it discovers (the LHS of a
@@ -165,7 +171,7 @@ module Analyzer::Ruby
         # Support both mount_proc("..") and mount_proc ".." (no parens, common in examples)
         if m = stripped.match(/\.mount_proc\s*\(?\s*['"]([^'"]+)['"]/)
           raw_path = m[1]
-          mount_path = normalize_webrick_path(raw_path)
+          mount_path = Noir::URLPath.normalize(Noir::URLPath.brace_interpolation(raw_path), trim: true)
           # Try to grab the block body for verbs + params + callees
           handler_body = ""
           handler_start_line = idx + 1
@@ -180,11 +186,14 @@ module Analyzer::Ruby
 
           verbs_found = ["GET"] if verbs_found.empty?
 
+          request_arg = stripped[/\bdo\s*\|\s*(req|request)\s*[,|]/, 1]?
+          bodies = Noir::RubyCaseBranches.bodies(handler_body, request_arg, "request_method", verbs_found) if request_arg
+
           verbs_found.uniq.each do |verb|
             endpoint = Endpoint.new(mount_path, verb)
             endpoint.details = Details.new(PathInfo.new(path, idx + 1))
 
-            extract_webrick_params(handler_body, verb).each do |param|
+            extract_webrick_params(bodies.try(&.[verb]?) || handler_body, verb).each do |param|
               endpoint.push_param(param)
             end
 
@@ -202,7 +211,7 @@ module Analyzer::Ruby
         # Support mount ".." , Cls   and mount("..", Cls)
         if m = stripped.match(/\.mount\s*\(?\s*['"]([^'"]+)['"]\s*,\s*([A-Z][A-Za-z0-9_:]*)/)
           raw_path = m[1]
-          mount_path = normalize_webrick_path(raw_path)
+          mount_path = Noir::URLPath.normalize(Noir::URLPath.brace_interpolation(raw_path), trim: true)
           cls_ref = m[2]
           cls = cls_ref.to_s.split("::").last
 
@@ -227,14 +236,6 @@ module Analyzer::Ruby
           end
         end
       end
-    end
-
-    private def normalize_webrick_path(p : String) : String
-      # Support "#{VAR}/foo" -> "{VAR}/foo" like other ruby analyzers
-      np = p.gsub(/\#\{([^}]+)\}/) { |_| "{#{$~[1].strip}}" }
-      np = "/" + np unless np.starts_with?("/")
-      np = np[0...-1] if np.ends_with?("/") && np != "/"
-      np.empty? ? "/" : np
     end
 
     private def extract_verbs_from_handler_body(body : String) : Array(String)
@@ -283,18 +284,11 @@ module Analyzer::Ruby
         seen << "header:#{name}"
       end
 
-      # cookies: req.cookies.find { |c| c.name == 'session' } or similar literal near cookies
-      # Use line-scoped to avoid cross-line greedy match.
-      clean.each_line do |ln|
-        next unless ln.matches?(COOKIE_LINE_GATE_RE)
-        ln.scan(/(?:req|request)\.cookies[^\n]*['"]([^'"]+)['"]/) do |m|
-          name = m[1].strip
-          next if name.empty? || seen.includes?("cookie:#{name}")
-          params << Param.new(name, "", "cookie")
-          seen << "cookie:#{name}"
-        end
-        ln.scan(/\.name\s*==\s*['"]([^'"]+)['"]/) do |m|
-          name = m[1].strip
+      clean.scan(COOKIE_BLOCK_RE) do |cookie_block|
+        cookie_block[3].scan(COOKIE_NAME_RE) do |m|
+          binding = m["binding"]? || m["reverse_binding"]
+          next unless binding == cookie_block[2]
+          name = (m["name"]? || m["reverse_name"]).strip
           next if name.empty? || seen.includes?("cookie:#{name}")
           params << Param.new(name, "", "cookie")
           seen << "cookie:#{name}"

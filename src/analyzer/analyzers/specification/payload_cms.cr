@@ -69,7 +69,7 @@ module Analyzer::Specification
         next unless File.exists?(path)
         begin
           content = read_file_content(path)
-          Noir::JSObjectConfigExtractor.extract(content, ["routes"]).each do |config|
+          Noir::JSObjectConfigExtractor.extract(content, ["routes"], path).each do |config|
             routes = config.hash("routes")
             next unless routes
             api = routes["api"]?
@@ -85,7 +85,7 @@ module Analyzer::Specification
     end
 
     private def parse_collections(content : String, source : String, api_prefix : String)
-      Noir::JSObjectConfigExtractor.extract(content, ["slug", "fields"]).each do |config|
+      Noir::JSObjectConfigExtractor.extract(content, ["slug", "fields"], source).each do |config|
         slug = config.string("slug")
         next if slug.nil? || slug.empty?
 
@@ -103,7 +103,8 @@ module Analyzer::Specification
     private def emit_collection(base : String, slug : String, body_params : Array(Param),
                                 config : Noir::JSObjectConfigExtractor::ConfigObject, details : Details)
       item_url = "#{base}/{id}"
-      list_params = global_query_params + filter_params(config.array("fields"))
+      read_params = read_query_params(drafts: config.possibly_enabled?("versions", "drafts"))
+      list_params = read_params + list_query_params + filter_params(config.array("fields"))
 
       emit(@result, base, "GET", list_params, details, "payload", "collection-list:#{slug}", TAG_SOURCE)
       emit(@result, base, "POST", body_params.dup, details, "payload", "collection-create:#{slug}", TAG_SOURCE)
@@ -111,7 +112,7 @@ module Analyzer::Specification
       emit(@result, base, "PATCH", body_params + [Param.new("where", "", "query")], details, "payload", "collection-update-bulk:#{slug}", TAG_SOURCE)
       emit(@result, base, "DELETE", [Param.new("where", "", "query")], details, "payload", "collection-delete-bulk:#{slug}", TAG_SOURCE)
       emit(@result, "#{base}/count", "GET", [Param.new("where", "", "query")], details, "payload", "collection-count:#{slug}", TAG_SOURCE)
-      emit(@result, item_url, "GET", global_query_params, details, "payload", "collection-read:#{slug}", TAG_SOURCE)
+      emit(@result, item_url, "GET", read_params, details, "payload", "collection-read:#{slug}", TAG_SOURCE)
       emit(@result, item_url, "PATCH", body_params.dup, details, "payload", "collection-update:#{slug}", TAG_SOURCE)
       emit(@result, item_url, "DELETE", [] of Param, details, "payload", "collection-delete:#{slug}", TAG_SOURCE)
     end
@@ -137,7 +138,7 @@ module Analyzer::Specification
     end
 
     private def emit_version_routes(base : String, slug : String, details : Details)
-      emit(@result, "#{base}/versions", "GET", global_query_params, details, "payload", "versions-list:#{slug}", TAG_SOURCE)
+      emit(@result, "#{base}/versions", "GET", read_query_params + list_query_params, details, "payload", "versions-list:#{slug}", TAG_SOURCE)
       emit(@result, "#{base}/versions/{id}", "GET", [] of Param, details, "payload", "versions-read:#{slug}", TAG_SOURCE)
       emit(@result, "#{base}/versions/{id}", "POST", [] of Param, details, "payload", "versions-restore:#{slug}", TAG_SOURCE)
     end
@@ -159,7 +160,7 @@ module Analyzer::Specification
     end
 
     private def parse_globals(content : String, source : String, api_prefix : String)
-      Noir::JSObjectConfigExtractor.extract(content, ["slug", "fields"]).each do |config|
+      Noir::JSObjectConfigExtractor.extract(content, ["slug", "fields"], source).each do |config|
         slug = config.string("slug")
         next if slug.nil? || slug.empty?
 
@@ -167,39 +168,45 @@ module Analyzer::Specification
         body_params = field_params(config.array("fields"))
         url = api_mount_join(api_mount_join(api_prefix, "globals"), slug)
 
-        emit(@result, url, "GET", global_query_params, details, "payload", "global-read:#{slug}", TAG_SOURCE)
+        emit(@result, url, "GET", read_query_params(drafts: config.possibly_enabled?("versions", "drafts")), details, "payload", "global-read:#{slug}", TAG_SOURCE)
         # Globals are updated with POST, not PATCH.
         emit(@result, url, "POST", body_params, details, "payload", "global-update:#{slug}", TAG_SOURCE)
         emit_custom_endpoints(url, slug, config, details)
       end
     end
 
-    private def global_query_params : Array(Param)
-      ["depth", "limit", "page", "sort", "where", "locale", "draft", "select", "populate"].map do |name|
+    private def read_query_params(*, drafts : Bool = false) : Array(Param)
+      names = %w[depth locale select populate]
+      names << "draft" if drafts
+      names.map { |name| Param.new(name, "", "query") }
+    end
+
+    private def list_query_params : Array(Param)
+      %w[limit page sort where].map do |name|
         Param.new(name, "", "query")
       end
     end
 
-    # Payload filters through `?where[<field>][equals]=`; the bare field
-    # name is not a query key.
+    # Payload equality filters address fields, including dotted child paths
+    # inside structural fields such as groups.
     private def filter_params(fields : Array(Noir::JSObjectConfigExtractor::ConfigValue)?) : Array(Param)
       params = [] of Param
-      field_params(fields).each do |param|
+      field_params(fields, include_containers: false).each do |param|
         break if params.size >= MAX_FILTER_PARAMS
         push_param_once(params, Param.new("where[#{param.name}][equals]", "", "query"))
       end
       params
     end
 
-    private def field_params(fields : Array(Noir::JSObjectConfigExtractor::ConfigValue)?) : Array(Param)
+    private def field_params(fields : Array(Noir::JSObjectConfigExtractor::ConfigValue)?, *, include_containers : Bool = true) : Array(Param)
       params = [] of Param
       return params unless fields
-      collect_fields(fields, "", 0, params)
+      collect_fields(fields, "", 0, params, include_containers)
       params
     end
 
     private def collect_fields(fields : Array(Noir::JSObjectConfigExtractor::ConfigValue), prefix : String,
-                               depth : Int32, sink : Array(Param))
+                               depth : Int32, sink : Array(Param), include_containers : Bool)
       return if depth > MAX_FIELD_DEPTH
 
       fields.each do |entry|
@@ -214,7 +221,7 @@ module Analyzer::Specification
         # level in the stored document.
         if PRESENTATIONAL_TYPES.includes?(type)
           nested = entry["fields"]?
-          collect_fields(nested, prefix, depth, sink) if nested.is_a?(Array(Noir::JSObjectConfigExtractor::ConfigValue))
+          collect_fields(nested, prefix, depth, sink, include_containers) if nested.is_a?(Array(Noir::JSObjectConfigExtractor::ConfigValue))
           next
         end
 
@@ -229,9 +236,9 @@ module Analyzer::Specification
             next unless tab_fields.is_a?(Array(Noir::JSObjectConfigExtractor::ConfigValue))
             tab_name = tab["name"]?
             if tab_name.is_a?(String) && !tab_name.empty?
-              collect_fields(tab_fields, "#{prefix}#{tab_name}.", depth + 1, sink)
+              collect_fields(tab_fields, "#{prefix}#{tab_name}.", depth + 1, sink, include_containers)
             else
-              collect_fields(tab_fields, prefix, depth, sink)
+              collect_fields(tab_fields, prefix, depth, sink, include_containers)
             end
           end
           next
@@ -241,7 +248,9 @@ module Analyzer::Specification
         qualified = "#{prefix}#{name}"
 
         if NESTING_TYPES.includes?(type)
-          push_param_once(sink, Param.new(qualified, type_hint(type, FIELD_TYPE_HINTS), "json"))
+          if include_containers
+            push_param_once(sink, Param.new(qualified, type_hint(type, FIELD_TYPE_HINTS), "json"))
+          end
 
           if type == "blocks"
             blocks = entry["blocks"]?
@@ -249,12 +258,12 @@ module Analyzer::Specification
               blocks.each do |block|
                 next unless block.is_a?(Hash(String, Noir::JSObjectConfigExtractor::ConfigValue))
                 block_fields = block["fields"]?
-                collect_fields(block_fields, "#{qualified}.", depth + 1, sink) if block_fields.is_a?(Array(Noir::JSObjectConfigExtractor::ConfigValue))
+                collect_fields(block_fields, "#{qualified}.", depth + 1, sink, include_containers) if block_fields.is_a?(Array(Noir::JSObjectConfigExtractor::ConfigValue))
               end
             end
           else
             nested = entry["fields"]?
-            collect_fields(nested, "#{qualified}.", depth + 1, sink) if nested.is_a?(Array(Noir::JSObjectConfigExtractor::ConfigValue))
+            collect_fields(nested, "#{qualified}.", depth + 1, sink, include_containers) if nested.is_a?(Array(Noir::JSObjectConfigExtractor::ConfigValue))
           end
           next
         end

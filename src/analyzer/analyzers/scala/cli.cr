@@ -1,5 +1,6 @@
 require "../../../models/analyzer"
 require "../../engines/cli_endpoint_support"
+require "../../../minilexers/scala_lexer"
 
 module Analyzer::Scala
   # Surfaces the command-line attack surface of Scala programs as `cli://`
@@ -60,30 +61,29 @@ module Analyzer::Scala
     MARKERS = /\bscopt\b|\bOParser\b|\bcom\.monovore\.decline\b|\bOpts\.(?:option|flag|argument|arguments)\b|\bmainargs\b|\borg\.rogach\.scallop\b|\bScallopConf\b|\bcom\.twitter\.app\b/
     WEB_RE  = /\bimport\s+(?:akka\.http|org\.apache\.pekko\.http|play\.api|org\.http4s|cask|com\.twitter\.finatra|com\.linecorp\.armeria|zhttp|zio\.http)\b/
 
-    # One precompiled `Regex.union` scan (PCRE2 JIT) replaces four separate
-    # `String#includes?` scans of the same buffer -- Crystal's `includes?` is
-    # not Boyer-Moore accelerated, so a single regex pass over `lower` is
-    # cheaper than four. Equivalent to the OR-of-substrings it replaces
-    # (union escapes each literal).
-    CLI_TEST_PATH_RE = Regex.union("/test/", "/it/", "spec.scala", "test.scala")
+    CLI_TEST_SOURCES = Noir::FileRole::Convention.new(:test, path: Regex.union("/test/", "/it/", "spec.scala", "test.scala"), lowercase_path: true)
 
     def analyze
       endpoints = {} of String => Endpoint
       get_files_by_extension(".scala").each do |path|
-        next if cli_test_path?(path)
-        next unless File.exists?(path)
+        next if file_role(path, CLI_TEST_SOURCES).test?
         begin
           content = read_file_content(path)
           next unless content.matches?(MARKERS)
           root_url = "cli://#{cli_binary_name(path)}"
           emit_env = !content.matches?(WEB_RE)
 
+          lexer = Noir::ScalaLexer.new(content)
+          code_lines = lexer.code_lines
+          masked_lines = lexer.masked_lines
+          code_text = lexer.code.join
+
           # Decide, once per file, which library families are actually
           # present so their (textually overlapping) regexes never run
           # against a file that uses a different library.
-          has_scopt_decline = content.matches?(SCOPT_DECLINE_MARKER)
-          has_scallop = content.matches?(SCALLOP_MARKER)
-          has_twitter = content.matches?(TWITTER_MARKER)
+          has_scopt_decline = code_text.matches?(SCOPT_DECLINE_MARKER)
+          has_scallop = code_text.matches?(SCALLOP_MARKER)
+          has_twitter = code_text.matches?(TWITTER_MARKER)
 
           pending_cmd_url = root_url
           in_children = false
@@ -93,7 +93,8 @@ module Analyzer::Scala
           in_subcommand = false
           subcommand_depth = 0
 
-          content.each_line.with_index do |line, index|
+          code_lines.each_with_index do |line, index|
+            masked_line = masked_lines[index]? || ""
             line_no = index + 1
 
             if has_scopt_decline
@@ -113,7 +114,7 @@ module Analyzer::Scala
                 fetch_endpoint(endpoints, target, path, line_no).push_param(Param.new(m[1], "", "argument"))
               end
               if in_children
-                children_depth += line.count('(') - line.count(')')
+                children_depth += masked_line.count('(') - masked_line.count(')')
                 if children_depth <= 0
                   in_children = false
                   children_depth = 0
@@ -146,7 +147,7 @@ module Analyzer::Scala
                 fetch_endpoint(endpoints, starget, path, line_no).push_param(Param.new(m[1], "", "argument"))
               end
               if in_subcommand
-                subcommand_depth += line.count('{') - line.count('}')
+                subcommand_depth += masked_line.count('{') - masked_line.count('}')
                 if subcommand_depth <= 0
                   in_subcommand = false
                   subcommand_depth = 0
@@ -184,12 +185,6 @@ module Analyzer::Scala
         end
       end
       stem
-    end
-
-    private def cli_test_path?(path : String) : Bool
-      # Scan-base-relative, never absolute: a `test/` or `it/` directory
-      # ABOVE the scan base is not this project's test tree.
-      base_relative_path(path).downcase.matches?(CLI_TEST_PATH_RE)
     end
   end
 end

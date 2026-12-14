@@ -28,16 +28,22 @@ Rails.application.routes.draw do
 
     get "monitor/heartbeat", to: "monitor#heartbeat"
 
-    # Regression guard: an `if Rails.env.test? ... end` conditional (a
-    # common dev/test-only routing idiom) must not pop the surrounding
+    # Regression guard: an `if ENV["DEBUG_ROUTES"] ... end` conditional (a
+    # common opt-in routing idiom) must not pop the surrounding
     # `namespace :admin`. Without crediting the keyword block, the `end`
     # below stripped `/admin` from every route that followed —
     # `after_conditional` leaked out as `/after_conditional`.
-    if Rails.env.test?
+    if ENV["DEBUG_ROUTES"]
       get "debug/echo", to: "monitor#heartbeat"
     end
 
     get "after_conditional", to: "monitor#heartbeat"
+
+    # #3267: a one-segment route names no controller, so Rails uses the
+    # namespace module: `admin#dashboard` in AdminController.
+    get "dashboard"
+    post "rebuild"
+    get "with-dash"
   end
 
   namespace :admin, path: "sekret" do
@@ -124,6 +130,7 @@ Rails.application.routes.draw do
   # `//` left where a middle segment is removed must collapse.
   get "feed(.:format)", to: "monitor#ping"
   get "report(/:section)/rss", to: "monitor#ping"
+  get "archive(/:year)(/:month)", to: "monitor#ping"
 
   # Optional segments in scope prefixes should be normalized the same way as
   # route literals; the emitted URL is `/localized_ping`, not `/(/:locale)/...`.
@@ -141,6 +148,8 @@ Rails.application.routes.draw do
   end
 
   devise_for :users
+  devise_for :managers
+  devise_for :operators
   devise_for :admins, only: [:sessions]
   devise_for :members, only: [:sessions, :registrations], skip: [:registrations]
   devise_scope :user do get 'login', to: 'devise/sessions#new' end
@@ -152,6 +161,25 @@ Rails.application.routes.draw do
     controller: "monitor",
     action: :ping
   )
+
+  # Hash-rocket `scope :module =>` adds no path segment; `namespace
+  # module:` names the controllers; a slashed `ctrl#action` inside a
+  # namespace still gets its module; `namespace path: ""` adds none.
+  namespace :api, :path => "api/0.6" do
+    resources :changesets, :path => "changeset", :only => [:show] do
+      scope :module => :changesets do
+        resource :download, :only => :show
+      end
+    end
+    post "changeset/:changeset_id/hide" => "changesets/visibilities#destroy"
+  end
+  namespace :profile, :module => :profiles do
+    resource :description, :only => [:show]
+    resource :summary, :path => "(:kind)", :only => :show
+  end
+  namespace :feeds, :path => "" do
+    resource :legacy, :path => "/feeds/legacy", :only => :show
+  end
 
   draw :external
 

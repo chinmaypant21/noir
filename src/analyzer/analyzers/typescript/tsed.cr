@@ -21,13 +21,16 @@ module Analyzer::Typescript
       "CookiesParams"  => {"cookie", nil},
       "MultipartFile"  => {"body", nil},
     } of String => Tuple(String, String?)
-    PARAM_RE = param_decorator_re(PARAMS.keys)
 
     BOOTSTRAP_RE = /@(?:Configuration|ServerSettings)\s*\(/
     MOUNT_RE     = /\bmount\s*:\s*\{\s*(['"`])([^'"`]+)\1\s*:/
 
     protected def app_root_markers : Array(String)
       ["\"@tsed/"]
+    end
+
+    protected def global_prefix_source?(content : String, _path : String) : Bool
+      content.matches?(BOOTSTRAP_RE)
     end
 
     # ponytail: only the first `mount` key is read; a server mounting

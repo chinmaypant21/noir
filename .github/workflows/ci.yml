@@ -4,13 +4,22 @@ name: CI
 # workflow-level `paths:` list. A workflow-level filter can only answer "run the
 # whole thing or none of it", which was wrong in both directions here: a
 # docs-only push to main still paid for two Docker builds and a 10-minute
-# snapcraft build, while a non-Crystal fixture change (`spec/**` is mostly .py /
-# .java / .ts) or a hand-edit to a generated table in README.md matched nothing
-# and silently ran no CI at all.
+# snapcraft build (both have since moved to nightly runs of their own), while
+# a non-Crystal fixture change (`spec/**` is mostly .py / .java / .ts) or a
+# hand-edit to a generated table in README.md matched nothing and silently ran
+# no CI at all.
 on:
   pull_request:
     branches: [main]
   push:
+    branches: [main]
+  # Inert until a merge queue is switched on for main. With a queue, this is
+  # the run that tests the tree main is about to become (the pull request's
+  # own run tested it against whatever main was when it was pushed), and
+  # `ci-ok` at the bottom is the single check the branch rule requires.
+  # (A pull request retargeted to main from another base gets no run from the
+  # retarget itself; push to it or reopen it.)
+  merge_group:
     branches: [main]
   workflow_dispatch:
     inputs:
@@ -20,16 +29,15 @@ on:
         default: ""
 
 # Rapid pushes to a PR branch used to leave every superseded Docker build
-# running to completion. Pushes to main are never cancelled — publish-ghcr and
-# the murals key off them.
+# running to completion. Pushes to main are never cancelled: each one is the
+# only run that tests that exact merged tree.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Nothing here publishes: the images are built with `push: false` and the
-# snapcraft job already asked for this explicitly. Stating it at the workflow
-# level also covers dorny/paths-filter, which reads the pull request's file
-# list through the API.
+# Nothing here publishes: the images are built with `push: false`. Stating it
+# at the workflow level also covers dorny/paths-filter, which reads the pull
+# request's file list through the API.
 permissions:
   contents: read
 
@@ -41,15 +49,19 @@ jobs:
     # pipeline itself has to re-prove the whole pipeline.
     name: Detect changed paths
     runs-on: ubuntu-latest
+    # dorny/paths-filter reads a pull request's file list through the API.
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
-      crystal: ${{ steps.gate.outputs.crystal }}
       spec: ${{ steps.gate.outputs.spec }}
       lint: ${{ steps.gate.outputs.lint }}
-      docker: ${{ steps.gate.outputs.docker }}
-      action: ${{ steps.gate.outputs.action }}
+      image: ${{ steps.gate.outputs.image }}
+      image_contract: ${{ steps.gate.outputs.image_contract }}
       generated_docs: ${{ steps.gate.outputs.generated_docs }}
-      snap: ${{ steps.gate.outputs.snap }}
       nix: ${{ steps.gate.outputs.nix }}
+      tag_rules: ${{ steps.gate.outputs.tag_rules }}
+      test_versions: ${{ steps.gate.outputs.test_versions }}
     steps:
       # `push` events resolve the base from `github.event.before`, which needs
       # the git history present; `pull_request` events use the API and would not
@@ -58,7 +70,12 @@ jobs:
       - uses: dorny/paths-filter@v4
         id: filter
         with:
+          # Only `everything_files` is read (by the gate step below), but the
+          # option is per-step, not per-filter.
+          list-files: json
           filters: |
+            # `crystal` and `docker` are not gates of their own any more; they
+            # stay as the shared path lists the gates below are built from.
             crystal: &crystal
               - .github/workflows/ci.yml
               - shard.yml
@@ -72,16 +89,29 @@ jobs:
               - .ameba.yml
             docker: &docker
               - .github/workflows/ci.yml
-              - Dockerfile
-              - .dockerignore
+              - packaging/docker/**
               - shard.yml
               - shard.lock
               - src/**
               - github-action/entrypoint.sh
-            action:
+            image:
               - *docker
               - action.yml
-              - github-action/**
+              # The scripts only: the README next to them is not in the image
+              # and neither test reads it.
+              - github-action/*.sh
+            # The part of `image` that is about the image itself rather than
+            # the program inside it. The merge queue rebuilds the images only
+            # for these: two pull requests that each passed alone (one changes
+            # the Dockerfile, one the entrypoint) meet for the first time in
+            # the queue.
+            image_contract:
+              - .github/workflows/ci.yml
+              - packaging/docker/**
+              - shard.yml
+              - shard.lock
+              - action.yml
+              - github-action/*.sh
             generated_docs:
               # Mirrors what scripts/generate_supported_docs.cr writes — see the
               # TARGETS table and `docs_dir` in that script. Kept slightly wide
@@ -94,9 +124,6 @@ jobs:
               - docs/content/_index.md
               - docs/content/_index.ko.md
               - docs/content/usage/supported/**
-            snap:
-              - *crystal
-              - snap/**
             nix:
               # Deliberately not the whole of `src/**`: the flake pins its
               # dependency set from shard.lock, so ordinary analyzer changes
@@ -105,92 +132,112 @@ jobs:
               - .github/workflows/ci.yml
               - flake.nix
               - flake.lock
-              - shards.nix
+              - packaging/nix/shards.nix
               - shard.yml
               - shard.lock
               - scripts/check_shards_nix.cr
               - src/ext/**
+            tag_rules:
+              - .github/workflows/ci.yml
+              - scripts/check_tag_rules.cr
+              - src/tagger/rule_tagger.cr
+              - src/tagger/rules/**
+            # Not a gate: its file list is what the step below reads to tell a
+            # rules-only change set from everything else.
+            everything:
+              - '**'
       - name: Resolve job gates
         id: gate
         # A manual run has no "before" commit to diff against, so the filter
         # step sees an empty change set and would skip every job. Running the
         # workflow by hand is an explicit request for a full run, so force all
         # gates open — this is also what makes the `workflow_dispatch` entry
-        # point (and build-snapcraft's dispatch path) still mean something.
+        # point still mean something.
+        #
+        # A change set made up of nothing but tag rule files takes a short path.
+        # Those files are data: `scripts/check_tag_rules.cr` (the tag-rules job)
+        # proves each rule against its own examples in seconds, and the spec
+        # suite still runs once as the full check. What a rule file cannot
+        # affect is skipped: a second Crystal version, lint and both Docker
+        # images with their action e2e. windows.yml carries
+        # the matching `!src/tagger/rules/**`. The first contribution most
+        # people make is a word added to one of these files, and without this a
+        # room of them queues eleven jobs each for a one-line YAML edit.
         env:
           MATCHED: ${{ steps.filter.outputs.changes }}
+          CHANGED_FILES: ${{ steps.filter.outputs.everything_files }}
           FORCE_ALL: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
-          for gate in crystal spec lint docker action generated_docs snap nix; do
+          rules_only=false
+          if [ "$FORCE_ALL" != "true" ]; then
+            rules_only=$(jq -r 'length > 0 and all(.[]; test("^src/tagger/rules/[^/]+\\.ya?ml$"))' <<<"${CHANGED_FILES:-[]}")
+          fi
+          echo "rules_only=$rules_only"
+
+          for gate in spec lint image image_contract generated_docs nix tag_rules; do
             if [ "$FORCE_ALL" = "true" ]; then
               value=true
             else
               value=$(jq -r --arg g "$gate" 'index($g) != null' <<<"$MATCHED")
             fi
+            if [ "$rules_only" = "true" ]; then
+              case "$gate" in
+                lint | image | image_contract) value=false ;;
+              esac
+            fi
             echo "$gate=$value" >> "$GITHUB_OUTPUT"
             echo "$gate=$value"
           done
 
-  build-crystal:
+          if [ "$rules_only" = "true" ]; then
+            test_versions='["1.22.0"]'
+          else
+            test_versions='["1.21.0", "1.22.0"]'
+          fi
+          echo "test_versions=$test_versions" >> "$GITHUB_OUTPUT"
+          echo "test_versions=$test_versions"
+
+  tag-rules:
+    # Seconds, not minutes: the checker requires only the rule loader, so there
+    # is no `shards install` and no tree-sitter build. Keep it that way; if
+    # this job ever needs either, something has pulled the analyzers into the
+    # rule loader. Failures are also written as annotations, so they show next
+    # to the rule file in the pull request.
+    name: Tag rule examples
     needs: changes
-    if: needs.changes.outputs.crystal == 'true'
+    if: needs.changes.outputs.tag_rules == 'true'
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        crystal-version: [1.21.0, 1.22.0]
     steps:
       - uses: actions/checkout@v7
-      - name: Refresh apt package indexes
-        run: sudo apt-get update
+      - name: Refresh Ubuntu package indexes
+        # Crystal's system dependencies come from Ubuntu's archive.
+        run: sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
       - uses: crystal-lang/install-crystal@v1
         with:
-          crystal: ${{ matrix.crystal-version }}
-      - name: Cache shards
-        uses: actions/cache@v6
-        with:
-          path: |
-            lib
-            .shards.info
-          key: shards-${{ runner.os }}-${{ hashFiles('shard.lock') }}
-      - name: Cache tree-sitter objects
-        id: ts-cache
-        uses: actions/cache@v6
-        with:
-          path: |
-            src/ext/tree_sitter/runtime/lib.o
-            src/ext/tree_sitter/grammars/*/*.o
-          key: treesitter-${{ runner.os }}-${{ hashFiles('src/ext/tree_sitter/build.sh', 'src/ext/tree_sitter/runtime/src/**', 'src/ext/tree_sitter/runtime/include/**', 'src/ext/tree_sitter/grammars/*/*.c', 'src/ext/tree_sitter/grammars/*/tree_sitter/*.h') }}
-      - name: Refresh restored object mtimes
-        if: steps.ts-cache.outputs.cache-hit == 'true'
-        # `build.sh` decides staleness by mtime (`[ "$SRC" -nt "$OBJ" ]`), and
-        # `actions/checkout` stamps every source with the checkout time while
-        # the cache restores objects with their original, older mtime. Without
-        # this the objects always look stale and the cache buys nothing.
-        # Touching them is correct by construction: the cache key hashes every
-        # tree-sitter source plus build.sh, so a hit means the sources are
-        # byte-identical to when these objects were compiled.
-        run: find src/ext/tree_sitter -name '*.o' -exec touch {} +
-      - name: Cache Crystal compiler cache
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/crystal
-          # Crystal fingerprints its own cache entries by content, so a
-          # partially-stale restore is safe — it only ever means some entries
-          # get recompiled. Hence the loose restore-keys ladder.
-          key: crystal-${{ runner.os }}-${{ matrix.crystal-version }}-build-${{ hashFiles('shard.lock', 'src/**/*.cr') }}
-          restore-keys: |
-            crystal-${{ runner.os }}-${{ matrix.crystal-version }}-build-
-            crystal-${{ runner.os }}-${{ matrix.crystal-version }}-
-      - name: Install dependencies
-        run: shards install
-      - name: Build
-        run: shards build
+          crystal: 1.22.0
+      - name: Check every rule against its examples
+        run: crystal run scripts/check_tag_rules.cr
+
   build-docker:
-    # Pull requests only. A push to main builds and *publishes* the very same
-    # Dockerfile for both architectures in publish-ghcr.yml, so running this
-    # here as well bought nothing but a second full image build.
+    # Pull requests and manual runs, not pushes. Every source change reaches
+    # main through a pull request that built both images, and publish-ghcr.yml
+    # builds the release image from main every night, so an image build per
+    # push bought nothing.
+    #
+    # Each leg also runs the image: the composite action `docker pull`s a
+    # published image, so entrypoint.sh would otherwise ship untested. This
+    # used to be a job of its own that built the amd64 image a second time
+    # from the same Dockerfile; here it drives the image that was just built,
+    # and the arm64 image gets run for the first time too.
     needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.docker == 'true'
+    # In the merge queue only when the image's own inputs changed (see
+    # `image_contract`): a source change was already built into both images by
+    # its pull request, and what a rebase onto main can break there is what
+    # the test jobs cover.
+    if: >-
+      github.event_name != 'push' &&
+      (github.event_name == 'merge_group' && needs.changes.outputs.image_contract == 'true' ||
+      github.event_name != 'merge_group' && needs.changes.outputs.image == 'true')
     # linux/arm64 used to cross-build under QEMU on an x86 runner, which took
     # 58 minutes on a cold cache and dominated the whole pipeline. Building on
     # a native arm runner — the arrangement publish-ghcr.yml already uses — is
@@ -208,6 +255,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+      - name: Unit-test image tag resolver
+        run: bash github-action/test-resolve-image-tag.sh
       - name: Setup Docker buildx
         uses: docker/setup-buildx-action@v4
       - name: Extract Docker metadata
@@ -220,51 +269,34 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
+          file: packaging/docker/Dockerfile
           push: false
-          tags: ${{ steps.meta.outputs.tags }}
+          # Into the local daemon, for the entrypoint run below. One platform
+          # per leg, built on its own architecture, so `load` works for both.
+          load: true
+          tags: |
+            ${{ steps.meta.outputs.tags }}
+            noir-action:ci
           labels: ${{ steps.meta.outputs.labels }}
           platforms: ${{ matrix.arch }}
-          # Read publish-ghcr.yml's scope as well as this job's own. GitHub
-          # scopes its Actions cache per ref, so a pull request can only read
-          # entries written on its own branch or on main — and now that this
-          # job no longer runs on pushes to main, its own scope is never
-          # populated there. publish-ghcr.yml builds the identical Dockerfile
-          # on every main push, so its layers are what keep pull requests off
-          # a cold cache.
-          cache-from: |
-            type=gha,scope=ci-${{ matrix.slug }}
-            type=gha,scope=ghcr-${{ matrix.slug }}
-          cache-to: type=gha,mode=max,scope=ci-${{ matrix.slug }}
-  test-action:
-    # End-to-end coverage for the GitHub Action runtime. The composite
-    # action `docker pull`s a pre-built published image and build-docker
-    # above never runs the container, so entrypoint.sh would otherwise ship
-    # untested. Build the image from the current tree and drive the
-    # entrypoint exactly as action.yml does, asserting the output contract.
-    name: GitHub Action entrypoint (e2e)
-    needs: changes
-    if: needs.changes.outputs.action == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      - name: Unit-test image tag resolver
-        run: bash github-action/test-resolve-image-tag.sh
-      - name: Setup Docker buildx
-        uses: docker/setup-buildx-action@v4
-      - name: Build action image from current tree
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: Dockerfile
-          load: true
-          platforms: linux/amd64
-          tags: noir-action:ci
-          cache-from: |
-            type=gha,scope=action-ci
-            type=gha,scope=ghcr-linux-amd64
-          cache-to: type=gha,mode=max,scope=action-ci
+          # A plain build, not `--release`: the release compile was ~13 of
+          # this job's ~14 minutes, and what this job proves (the Dockerfile
+          # builds and links statically on both arches) does not depend on
+          # optimizer output. publish-ghcr.yml builds the release image every
+          # night, so a release-only break surfaces there.
+          build-args: NOIR_BUILD_FLAGS=
+          # Read publish-ghcr.yml's layers and write none. GitHub scopes its
+          # Actions cache per ref, so a pull request can only read entries
+          # written on its own branch or on main, and this job does not run on
+          # main. A `cache-to` here therefore wrote `mode=max` blobs (about
+          # 133 MB each) that only a later push to the same pull request could
+          # read. publish-ghcr.yml builds the identical Dockerfile from main
+          # (nightly, when an image input changed), so its layers (base image,
+          # packages, shards) are what keep pull requests off a cold cache.
+          cache-from: type=gha,scope=ghcr-${{ matrix.slug }}
       - name: Run entrypoint end-to-end
+        # Drive the entrypoint exactly as action.yml does and assert the
+        # output contract.
         run: bash github-action/test-entrypoint.sh noir-action:ci
   docs-generated:
     # The supported-technology tables and the headline framework/language
@@ -283,8 +315,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Refresh apt package indexes
-        run: sudo apt-get update
+      - name: Refresh Ubuntu package indexes
+        run: sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
       - uses: crystal-lang/install-crystal@v1
         with:
           crystal: 1.22.0
@@ -307,8 +339,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Refresh apt package indexes
-        run: sudo apt-get update
+      - name: Refresh Ubuntu package indexes
+        run: sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
       - uses: crystal-lang/install-crystal@v1
         with:
           crystal: 1.22.0
@@ -361,11 +393,13 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        crystal-version: [1.21.0, 1.22.0]
+        # Both versions, except for a rules-only change set (one is enough
+        # there; see the gate step in `changes`).
+        crystal-version: ${{ fromJSON(needs.changes.outputs.test_versions) }}
     steps:
       - uses: actions/checkout@v7
-      - name: Refresh apt package indexes
-        run: sudo apt-get update
+      - name: Refresh Ubuntu package indexes
+        run: sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
       - uses: crystal-lang/install-crystal@v1
         with:
           crystal: ${{ matrix.crystal-version }}
@@ -383,14 +417,30 @@ jobs:
           path: |
             src/ext/tree_sitter/runtime/lib.o
             src/ext/tree_sitter/grammars/*/*.o
-          key: treesitter-${{ runner.os }}-${{ hashFiles('src/ext/tree_sitter/build.sh', 'src/ext/tree_sitter/runtime/src/**', 'src/ext/tree_sitter/runtime/include/**', 'src/ext/tree_sitter/grammars/*/*.c', 'src/ext/tree_sitter/grammars/*/tree_sitter/*.h') }}
+          key: treesitter-${{ runner.os }}-${{ hashFiles('src/ext/tree_sitter/build.sh', 'src/ext/tree_sitter/runtime/src/**', 'src/ext/tree_sitter/runtime/include/**', 'src/ext/tree_sitter/grammars/**/*.c', 'src/ext/tree_sitter/grammars/**/*.h') }}
       - name: Refresh restored object mtimes
         if: steps.ts-cache.outputs.cache-hit == 'true'
-        # See the identical step in build-crystal for why this is needed and
-        # why it is safe.
+        # `build.sh` decides staleness by mtime (`[ "$SRC" -nt "$OBJ" ]`), and
+        # `actions/checkout` stamps every source with the checkout time while
+        # the cache restores objects with their original, older mtime. Without
+        # this the objects always look stale and the cache buys nothing.
+        # Touching them is correct by construction: the cache key hashes
+        # build.sh and every C source and header under runtime/ and grammars/
+        # (grammars/ts_common/scanner.h included, which an earlier key
+        # missed), so a hit means the inputs are byte-identical to when these
+        # objects were compiled.
         run: find src/ext/tree_sitter -name '*.o' -exec touch {} +
-      - name: Cache Crystal compiler cache
-        uses: actions/cache@v6
+      # Restored on every run, saved only from main (the save step is at the
+      # end of the job). A cache saved by a pull request can be read by that
+      # pull request alone, so it only ever helped a second push to the same
+      # branch, and each one is 190-250 MB per Crystal version against the
+      # repository's 10 GB limit, which the caches had passed (11.2 GB in 227
+      # entries). A pull request restores what main saved: the entry for its
+      # own src/ if there is one, otherwise the newest for this Crystal
+      # version.
+      - name: Restore Crystal compiler cache
+        id: crystal-cache
+        uses: actions/cache/restore@v6
         with:
           path: ~/.cache/crystal
           # `spec/**/*.cr` is deliberately not in the key. Nearly every pull
@@ -402,12 +452,11 @@ jobs:
           # recompile, which they were going to do anyway. Keying on
           # `shard.lock` plus `src/**/*.cr` lets a run whose src/ is unchanged
           # hit the primary key instead. Note that a primary-key hit also means
-          # actions/cache does not re-save, so the entry ages until src/ moves.
+          # the save step below is skipped, so the entry ages until src/ moves.
           # Watch the `--stats` lines on the build step for the effect.
           key: crystal-${{ runner.os }}-${{ matrix.crystal-version }}-spec-${{ hashFiles('shard.lock', 'src/**/*.cr') }}
           restore-keys: |
             crystal-${{ runner.os }}-${{ matrix.crystal-version }}-spec-
-            crystal-${{ runner.os }}-${{ matrix.crystal-version }}-
       - name: Install dependencies
         run: shards install
       # This job used to run four `crystal spec` steps (unit, functional, and
@@ -432,6 +481,7 @@ jobs:
       # the spec DSL passes its own file and line. Reproduce such a failure with
       # `just spec-build`, which keeps debug info on purpose.
       - name: Build the spec binary
+        id: spec-build
         # `--no-export-dynamic` is load-bearing, not tidiness. Crystal passes
         # `-rdynamic` so backtraces can symbolize, which exports every Crystal
         # symbol into `.dynsym`. For this binary that was 133,142 entries in
@@ -467,7 +517,13 @@ jobs:
       # reason: bin/noir has crossed the `.dynsym` size where the loader
       # misreads `.gnu.version` and every exec dies with
       # `undefined symbol: xmlFree, version src/analyzer/analyzer.cr:32`.
+      #
+      # This is also the workflow's only build of the application on the
+      # runner itself (the Docker legs build it inside Alpine). A separate
+      # build-crystal job used to compile the same program once more per
+      # Crystal version and never run it.
       - name: Build noir for the CLI specs
+        id: app-build
         run: shards build --no-debug --link-flags="-Wl,--no-export-dynamic"
       # Spec files load in directory order, which differs between macOS and
       # Linux, so an example that depends on state another example left behind
@@ -493,13 +549,18 @@ jobs:
       # cross-half dependency has to fail here rather than only on a
       # contributor's machine.
       #
-      # Every run is single-threaded and takes ~0.3GB, so all four go at once
-      # and the full randomized run (~18s) sets the wall time. Each writes to
-      # its own file, replayed in a collapsed group afterwards, because runners
-      # sharing a stdout interleave their progress dots and their failure
-      # reports.
+      # Every run is single-threaded and takes under 1 GB, so all four go at
+      # once and a whole-suite run sets the wall time (2:49 on a runner in
+      # November 2026, with the suite at 46,085 examples; dropping one of the
+      # four was measured and saved nothing). Each writes to its own file,
+      # replayed in a collapsed group afterwards, because runners sharing a
+      # stdout interleave their progress dots and their failure reports.
       - name: Run the suite
         run: |
+          # Top-level spec code shares one `__crystal_main` frame, which has
+          # reached the 8 MB default main stack (see `spec_stack_flags` in the
+          # justfile); Linux takes the main stack size from the limit.
+          ulimit -s 65536
           ./bin/noir_spec > /tmp/spec-default.log 2>&1 & pid_default=$!
           ./bin/noir_spec --order random > /tmp/spec-random.log 2>&1 & pid_random=$!
           ./bin/noir_spec --tag functional > /tmp/spec-functional.log 2>&1 & pid_functional=$!
@@ -515,31 +576,45 @@ jobs:
             echo "::endgroup::"
           done
           exit $failed
+      - name: Save Crystal compiler cache
+        # From main only (a push or a manual run there), and only once both
+        # programs were built: a key is written once, so a save after one
+        # build would leave the other out for good. `always()` keeps two fresh
+        # builds when an example fails. Skipped when the restore step already
+        # hit this exact key.
+        if: >-
+          always() && github.ref == 'refs/heads/main' &&
+          steps.spec-build.outcome == 'success' && steps.app-build.outcome == 'success' &&
+          steps.crystal-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/crystal
+          key: ${{ steps.crystal-cache.outputs.cache-primary-key }}
   nix:
     # Nix is one of the documented install paths (`nix profile add
     # github:owasp-noir/noir`), and nothing in CI ever looked at it — so the
-    # flake was free to drift from the rest of the tree. `shards.nix` is the
+    # flake was free to drift from the rest of the tree. `packaging/nix/shards.nix` is the
     # sharpest edge: it is generated by crystal2nix and has no other guard, so
     # a dependency bump that nobody regenerated leaves the Nix build pinned to
     # the old shard.
     #
     # The check-and-evaluate half is cheap enough to run on every pull request.
-    # The release build costs about as much as build-snapcraft below and is
-    # gated the same way.
+    # The release build takes about ten minutes, so it runs only on pushes to
+    # main that touch the flake's inputs, and on manual runs.
     name: Nix flake
     needs: changes
     if: needs.changes.outputs.nix == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Refresh apt package indexes
-        run: sudo apt-get update
+      - name: Refresh Ubuntu package indexes
+        run: sudo apt-get update -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-
       - uses: crystal-lang/install-crystal@v1
         with:
           crystal: 1.22.0
-      - name: Check shards.nix against shard.lock
+      - name: Check packaging/nix/shards.nix against shard.lock
         run: crystal run scripts/check_shards_nix.cr
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -550,25 +625,24 @@ jobs:
           github.event_name == 'push' && github.ref == 'refs/heads/main' ||
           github.event_name == 'workflow_dispatch'
         run: nix build .#default --print-build-logs
-  build-snapcraft:
-    # ~10 minutes, and it only ever proves that snap/snapcraft.yaml still builds
-    # the current source — so it needs neither pull requests nor pushes that
-    # leave both untouched.
-    needs: changes
-    if: >-
-      needs.changes.outputs.snap == 'true' &&
-      (github.event_name == 'push' && github.ref == 'refs/heads/main' ||
-      github.event_name == 'workflow_dispatch')
+  ci-ok:
+    # The one check to require on main. Requiring the jobs above by name does
+    # not work: a job skipped by its path gate reports under a different name
+    # than its matrix legs (`tests`, not `tests (1.22.0)`), and a job whose
+    # `needs` failed is skipped, which a required check counts as passing.
+    # This job always runs and fails unless every job above succeeded or was
+    # skipped on purpose.
+    name: ci-ok
+    if: always()
+    # Reads nothing but the results handed to it.
+    permissions: {}
+    needs: [changes, tag-rules, build-docker, docs-generated, lint, tests, nix]
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [amd64]
     steps:
-      - name: Check out Git repository
-        uses: actions/checkout@v7
-      - name: Build snapcraft package
-        uses: canonical/action-build@v1
-        id: build
+      - name: Every job succeeded or was skipped by its gate
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.value.result)\t\(.key)"' <<<"$RESULTS"
+          # `changes` decides every gate, so it has to have succeeded itself.
+          jq -e '.changes.result == "success" and all(.[]; .result == "success" or .result == "skipped")' <<<"$RESULTS" >/dev/null

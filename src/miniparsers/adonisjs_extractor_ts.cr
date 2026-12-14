@@ -2,6 +2,7 @@ require "../utils/url_path"
 require "../ext/tree_sitter/tree_sitter"
 require "../models/endpoint"
 require "./js_callee_extractor"
+require "./js_ts_ast_helpers"
 
 module Noir
   # Tree-sitter-backed AdonisJS extractor.
@@ -53,6 +54,7 @@ module Noir
   #   * Domain / subdomain routing.
   module TreeSitterAdonisJsExtractor
     extend self
+    include JSTSAstHelpers
 
     HTTP_VERB_METHODS = {
       "get"     => "GET",
@@ -111,17 +113,124 @@ module Noir
       getter path : String
       getter line : Int32
       getter callees : Array(JSCalleeExtractor::Entry)
+      # `{controller, action}` named by a route, or inputs of its inline handler.
+      property controller : Tuple(String, String)? = nil
+      property request_params = [] of Tuple(String, String)
 
       def initialize(@verb, @path, @line, @callees = [] of JSCalleeExtractor::Entry)
       end
     end
 
-    def extract_routes(source : String, include_callees : Bool = false) : Array(Route)
+    def extract_routes(source : String, include_callees : Bool = false, path : String = "") : Array(Route)
       routes = [] of Route
-      Noir::TreeSitter.parse_javascript(source) do |root|
+      Noir::TreeSitter.parse_js_family(source, path) do |root|
         walk(root, source, "", routes, 0, include_callees)
       end
       routes
+    end
+
+    # Index inputs once so routes sharing an action do not rescan its body.
+    def method_params(source : String, path : String = "") : Hash(String, Array(Tuple(String, String)))
+      methods = {} of String => Array(Tuple(String, String))
+      Noir::TreeSitter.parse_js_family(source, path) do |root|
+        collect_method_params(root, source, methods)
+      end
+      methods
+    end
+
+    private def collect_method_params(node : LibTreeSitter::TSNode, source : String, methods : Hash(String, Array(Tuple(String, String))))
+      if Noir::TreeSitter.node_type(node) == "class_body"
+        Noir::TreeSitter.each_named_child(node) do |member|
+          next unless Noir::TreeSitter.node_type(member) == "method_definition"
+          name = Noir::TreeSitter.field(member, "name") || next
+          body = Noir::TreeSitter.field(member, "body") || next
+          methods[Noir::TreeSitter.node_text(name, source)] ||= request_params(body, source)
+        end
+      else
+        Noir::TreeSitter.each_named_child(node) { |child| collect_method_params(child, source, methods) }
+      end
+    end
+
+    REQUEST_PARAM_GROUPS = [:input, :only, :qs, :body, :destructured, :header, :cookie]
+    REQUEST_INPUT_TYPES  = {"input" => {:input, "merged"}, "header" => {:header, "header"},
+                            "cookie" => {:cookie, "cookie"}, "plainCookie" => {:cookie, "cookie"}, "encryptedCookie" => {:cookie, "cookie"}}
+    REQUEST_DICTIONARIES = {"qs" => "query", "body" => "json", "all" => "merged"}
+
+    private def request_params(root : LibTreeSitter::TSNode, source : String) : Array(Tuple(String, String))
+      reads = Hash(Symbol, Array(Tuple(String, String))).new { |hash, key| hash[key] = [] of Tuple(String, String) }
+      Noir::TreeSitter.walk(root) do |node|
+        case Noir::TreeSitter.node_type(node)
+        when "call_expression"
+          method = request_method(node, source) || next
+          arg = argument_at(node, 0) || next
+          if input = REQUEST_INPUT_TYPES[method]?
+            key = request_key(arg, source) || next
+            reads[input[0]] << {key, input[1]} unless key.empty?
+          elsif method == "only" && Noir::TreeSitter.node_type(arg) == "array"
+            Noir::TreeSitter.each_named_arg(arg) do |element|
+              key = request_key(element, source) || next
+              reads[:only] << {key, "merged"} unless key.empty?
+            end
+          end
+        when "member_expression", "subscript_expression"
+          object = Noir::TreeSitter.field(node, "object") || next
+          method = request_method(object, source) || next
+          next unless method.in?("qs", "body")
+          property = Noir::TreeSitter.field(node, "property") || Noir::TreeSitter.field(node, "index") || next
+          key = Noir::TreeSitter.node_type(property) == "property_identifier" ? Noir::TreeSitter.node_text(property, source) : request_key(property, source)
+          next if key.nil? || key.empty?
+          reads[method == "qs" ? :qs : :body] << {key, REQUEST_DICTIONARIES[method]}
+        when "variable_declarator", "assignment_expression"
+          value = Noir::TreeSitter.field(node, "value") || Noir::TreeSitter.field(node, "right") || next
+          method = request_method(value, source) || next
+          type = REQUEST_DICTIONARIES[method]? || next
+          pattern = Noir::TreeSitter.field(node, "name") || Noir::TreeSitter.field(node, "left") || next
+          next unless Noir::TreeSitter.node_type(pattern) == "object_pattern"
+          Noir::TreeSitter.each_named_child(pattern) do |binding|
+            key = case Noir::TreeSitter.node_type(binding)
+                  when "shorthand_property_identifier_pattern"
+                    Noir::TreeSitter.node_text(binding, source)
+                  when "pair_pattern"
+                    Noir::TreeSitter.field(binding, "key").try do |name|
+                      Noir::TreeSitter.node_type(name) == "property_identifier" ? Noir::TreeSitter.node_text(name, source) : request_key(name, source)
+                    end
+                  when "object_assignment_pattern"
+                    Noir::TreeSitter.field(binding, "left").try { |name| Noir::TreeSitter.node_text(name, source) }
+                  end
+            reads[:destructured] << {key, type} if key && !key.empty?
+          end
+        end
+      end
+      # Preserve the adapter's parameter-category order.
+      REQUEST_PARAM_GROUPS.compact_map { |group| reads[group]? }.flatten.uniq!
+    end
+
+    private def request_method(call : LibTreeSitter::TSNode, source : String) : String?
+      call = Noir::TreeSitter.unwrap_expression(call)
+      return unless Noir::TreeSitter.node_type(call) == "call_expression"
+      function = Noir::TreeSitter.field(call, "function") || return
+      return unless Noir::TreeSitter.node_type(function) == "member_expression"
+      object = Noir::TreeSitter.field(function, "object") || return
+      object = Noir::TreeSitter.unwrap_expression(object)
+      receiver = case Noir::TreeSitter.node_type(object)
+                 when "identifier" then Noir::TreeSitter.node_text(object, source)
+                 when "member_expression"
+                   Noir::TreeSitter.field(object, "property").try { |property| Noir::TreeSitter.node_text(property, source) }
+                 end
+      return unless receiver == "request"
+      Noir::TreeSitter.field(function, "property").try { |property| Noir::TreeSitter.node_text(property, source) }
+    end
+
+    private def request_key(node : LibTreeSitter::TSNode, source : String) : String?
+      node = Noir::TreeSitter.unwrap_expression(node)
+      return unless STRING_LITERAL_TYPES.includes?(Noir::TreeSitter.node_type(node))
+      visited = false
+      Noir::TreeSitter.each_named_child(node) do |child|
+        visited = true
+        return if Noir::TreeSitter.node_type(child) == "template_substitution"
+      end
+      return unless visited
+      decode_string(node, source)
     end
 
     # ---- traversal --------------------------------------------------
@@ -213,7 +322,8 @@ module Noir
     private def walk_group(call : LibTreeSitter::TSNode, source : String, prefix : String, routes : Array(Route), depth : Int32, include_callees : Bool)
       args = arguments_node(call)
       return unless args
-      Noir::TreeSitter.each_named_child(args) do |arg|
+      Noir::TreeSitter.each_named_arg(args) do |arg|
+        arg = Noir::TreeSitter.unwrap_expression(arg)
         next unless Noir::TreeSitter.node_type(arg) == "arrow_function" ||
                     Noir::TreeSitter.node_type(arg) == "function_expression" ||
                     Noir::TreeSitter.node_type(arg) == "function"
@@ -229,7 +339,41 @@ module Noir
       full = Noir::URLPath.join_trimmed(prefix, path)
       line = Noir::TreeSitter.call_name_row(call)
       callees = include_callees ? route_callees(call, source, line) : [] of JSCalleeExtractor::Entry
-      routes << Route.new(verb, full, line, callees)
+      route = Route.new(verb, full, line, callees)
+      route.controller = controller_reference(call, source)
+      route.request_params = function_argument(call).try { |fn| request_params(fn, source) } || [] of Tuple(String, String)
+      routes << route
+    end
+
+    # `[NotesController, 'store']` (v6), `'NotesController.store'` (v5),
+    # or `[() => import('#controllers/notes_controller'), 'store']`.
+    private def controller_reference(call : LibTreeSitter::TSNode, source : String) : Tuple(String, String)?
+      if text = string_argument_at(call, source, 1)
+        dot = text.rindex('.') || return
+        return {text[0, dot], text[(dot + 1)..]}
+      end
+      arg = argument_at(call, 1) || return
+      return unless Noir::TreeSitter.node_type(arg) == "array"
+      parts = [] of String
+      Noir::TreeSitter.each_named_arg(arg) do |elem|
+        parts << array_element_text(Noir::TreeSitter.unwrap_expression(elem), source)
+      end
+      # `[NotesController]` alone calls `handle`.
+      parts.size >= 1 ? {parts[0], parts[1]? || "handle"} : nil
+    end
+
+    private def array_element_text(elem : LibTreeSitter::TSNode, source : String) : String
+      type = Noir::TreeSitter.node_type(elem)
+      return decode_string(elem, source) if STRING_LITERAL_TYPES.includes?(type)
+      lazy_import_specifier(elem, source) || Noir::TreeSitter.node_text(elem, source)
+    end
+
+    # `() => import('#controllers/notes_controller')` — the specifier,
+    # not the arrow's source text.
+    private def lazy_import_specifier(node : LibTreeSitter::TSNode, source : String) : String?
+      type = Noir::TreeSitter.node_type(node)
+      return unless type == "arrow_function" || type == "function_expression" || type == "function" || type == "call_expression"
+      Noir::TreeSitter.node_text(node, source).match(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/).try(&.[1])
     end
 
     private def emit_resource(call : LibTreeSitter::TSNode, source : String, prefix : String, actions : Array(String), routes : Array(Route), include_callees : Bool)
@@ -242,7 +386,9 @@ module Noir
         next unless actions.includes?(action)
         url = suffix.empty? ? base : "#{base.rstrip('/')}#{suffix}"
         callees = include_callees ? [{controller_action(call, source, action), "", line + 1}] : [] of JSCalleeExtractor::Entry
-        routes << Route.new(verb, url, line, callees)
+        route = Route.new(verb, url, line, callees)
+        route.controller = resource_controller(call, source).try { |controller| {controller, action} }
+        routes << route
       end
     end
 
@@ -253,8 +399,7 @@ module Noir
       parents.map { |parent| "#{parent}/:#{singular(parent).underscore.tr("-", "_")}_id" }.push(main).join('/')
     end
 
-    # ponytail: English plural rules for the common cases; an irregular
-    # plural only misnames the placeholder, never the route structure.
+    # Irregular plurals can misname a placeholder. They leave the route structure intact.
     private def singular(word : String) : String
       return "#{word[0...-3]}y" if word.ends_with?("ies") && word.size > 3
       return word[0...-1] if word.ends_with?('s') && !word.ends_with?("ss")
@@ -271,6 +416,17 @@ module Noir
       entries
     end
 
+    # `resource('notes', NotesController)` / `'NotesController'`.
+    private def resource_controller(call : LibTreeSitter::TSNode, source : String) : String?
+      if text = string_argument_at(call, source, 1)
+        return text
+      end
+      arg = argument_at(call, 1) || return
+      type = Noir::TreeSitter.node_type(arg)
+      return Noir::TreeSitter.node_text(arg, source) if type == "identifier"
+      lazy_import_specifier(arg, source)
+    end
+
     private def controller_action(call : LibTreeSitter::TSNode, source : String, action : String) : String
       controller = string_argument_at(call, source, 1) || "resource"
       "#{controller}.#{action}"
@@ -278,28 +434,13 @@ module Noir
 
     # ---- shape helpers ----------------------------------------------
 
-    # `Route.get(...)` and `Route.group(...).prefix(...)` both
-    # produce call_expressions whose callee is a member_expression
-    # ending in a `property_identifier`. Return that property name;
-    # empty string when the callee is a bare identifier
-    # (`foo(...)` — not in our shape).
-    private def chain_method_name(call : LibTreeSitter::TSNode, source : String) : String
-      callee = Noir::TreeSitter.first_named_child(call)
-      return "" unless callee
-      return "" unless Noir::TreeSitter.node_type(callee) == "member_expression"
-      Noir::TreeSitter.each_named_child(callee) do |child|
-        return Noir::TreeSitter.node_text(child, source) if Noir::TreeSitter.node_type(child) == "property_identifier"
-      end
-      ""
-    end
-
     # The receiver in a chain (the previous `call_expression` link)
     # is the first child of the callee `member_expression`.
     private def chain_receiver(call : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
       callee = Noir::TreeSitter.first_named_child(call)
       return unless callee
       return unless Noir::TreeSitter.node_type(callee) == "member_expression"
-      Noir::TreeSitter.first_named_child(callee)
+      Noir::TreeSitter.first_named_child(callee).try { |receiver| Noir::TreeSitter.unwrap_expression(receiver) }
     end
 
     # True for a trailing method name the walker knows how to handle.
@@ -330,6 +471,7 @@ module Noir
     private def chain_root_identifier(node : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
       current = node
       64.times do
+        current = Noir::TreeSitter.unwrap_expression(current)
         case Noir::TreeSitter.node_type(current)
         when "identifier"
           return current
@@ -355,15 +497,22 @@ module Noir
       routes << Route.new("GET", full, line)
     end
 
-    private def arguments_node(call : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
-      Noir::TreeSitter.each_named_child(call) do |child|
-        return child if Noir::TreeSitter.node_type(child) == "arguments"
-      end
-      nil
-    end
-
     private def first_string_argument(call : LibTreeSitter::TSNode, source : String) : String?
       string_argument_at(call, source, 0)
+    end
+
+    # The nth argument (comments skipped). `string_argument_at`,
+    # `controller_reference` and `resource_controller` all used to walk
+    # this themselves.
+    private def argument_at(call : LibTreeSitter::TSNode, target_index : Int32) : LibTreeSitter::TSNode?
+      args = arguments_node(call) || return
+      index = 0
+      Noir::TreeSitter.each_named_child(args) do |arg|
+        next if Noir::TreeSitter.node_type(arg) == "comment"
+        return Noir::TreeSitter.unwrap_expression(arg) if index == target_index
+        index += 1
+      end
+      nil
     end
 
     # Index over EVERY argument, not only the string-shaped ones.
@@ -375,24 +524,16 @@ module Noir
     # because the template literal was invisible to this counter and the
     # controller string landed on index 0.
     private def string_argument_at(call : LibTreeSitter::TSNode, source : String, target_index : Int32) : String?
-      args = arguments_node(call)
-      return unless args
-      index = 0
-      Noir::TreeSitter.each_named_child(args) do |arg|
-        type = Noir::TreeSitter.node_type(arg)
-        next if type == "comment"
-        if index == target_index
-          return STRING_LITERAL_TYPES.includes?(type) ? decode_string(arg, source) : nil
-        end
-        index += 1
-      end
-      nil
+      arg = argument_at(call, target_index) || return
+      type = Noir::TreeSitter.node_type(arg)
+      STRING_LITERAL_TYPES.includes?(type) ? decode_string(arg, source) : nil
     end
 
     private def function_argument(call : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
       args = arguments_node(call)
       return unless args
-      Noir::TreeSitter.each_named_child(args) do |arg|
+      Noir::TreeSitter.each_named_arg(args) do |arg|
+        arg = Noir::TreeSitter.unwrap_expression(arg)
         type = Noir::TreeSitter.node_type(arg)
         return arg if type == "arrow_function" || type == "function_expression" || type == "function"
       end
@@ -403,9 +544,11 @@ module Noir
       result = [] of String
       args = arguments_node(call)
       return result unless args
-      Noir::TreeSitter.each_named_child(args) do |arg|
+      Noir::TreeSitter.each_named_arg(args) do |arg|
+        arg = Noir::TreeSitter.unwrap_expression(arg)
         next unless Noir::TreeSitter.node_type(arg) == "array"
-        Noir::TreeSitter.each_named_child(arg) do |elem|
+        Noir::TreeSitter.each_named_arg(arg) do |elem|
+          elem = Noir::TreeSitter.unwrap_expression(elem)
           if Noir::TreeSitter.node_type(elem) == "string"
             result << decode_string(elem, source)
           end
@@ -414,44 +557,10 @@ module Noir
       result
     end
 
+    # `field("body")`: TypeScript puts a `return_type` between the
+    # parameters and the body.
     private def function_body(fn : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
-      seen_params = false
-      Noir::TreeSitter.each_named_child(fn) do |child|
-        ty = Noir::TreeSitter.node_type(child)
-        if !seen_params && (ty == "formal_parameters" || ty == "identifier")
-          seen_params = true
-          next
-        end
-        return child if seen_params
-      end
-      nil
-    end
-
-    private def decode_string(node : LibTreeSitter::TSNode, source : String) : String
-      buf = String.build do |io|
-        Noir::TreeSitter.each_named_child(node) do |child|
-          case Noir::TreeSitter.node_type(child)
-          when "string_fragment"
-            io << Noir::TreeSitter.node_text(child, source)
-          when "escape_sequence"
-            io << Noir::TreeSitter.unescape(Noir::TreeSitter.node_text(child, source))
-          when "template_substitution"
-            # `` `/users/${id}` `` — keep the hole as a `{id}` placeholder
-            # rather than dropping it, which would collapse the path to
-            # `/users/` (or `/users//edit` for an interior hole). Same
-            # convention the Python f-string and Kotlin template decoders
-            # use, and the shape downstream path-param extraction expects.
-            io << Noir::TreeSitter.node_text(child, source).lchop('$')
-          end
-        end
-      end
-      return buf unless buf.empty?
-      raw = Noir::TreeSitter.node_text(node, source)
-      if raw.size >= 2 && (raw[0] == '\'' || raw[0] == '"' || raw[0] == '`') && raw[0] == raw[-1]
-        raw[1..-2]
-      else
-        raw
-      end
+      Noir::TreeSitter.field(fn, "body")
     end
   end
 end

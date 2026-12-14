@@ -1,23 +1,31 @@
 require "../../engines/python_engine"
 require "../../../utils/top_level_split"
+require "../../../miniparsers/python_route_extractor_ts"
 require "./python_helper"
+require "../../../miniparsers/python_declarations"
+require "../../../miniparsers/python_factory_call"
 
 module Analyzer::Python
   class FastAPI < PythonEngine
     analyzer_for "python_fastapi"
 
-    PATH_PARAM_REGEX       = /\{(#{PYTHON_VAR_NAME_REGEX})(?::[a-zA-Z_][a-zA-Z0-9_]*)?\}/
-    TYPED_PATH_PARAM_REGEX = /\{(#{PYTHON_VAR_NAME_REGEX}):[a-zA-Z_][a-zA-Z0-9_]*\}/
-
     # Constant-only matchers hoisted out of the per-line analyze loops so
     # they aren't recompiled (Crystal rebuilds an interpolated regex
     # literal on every evaluation). The `.to_s` expansion of the
     # interpolated constants is byte-identical to the previous inline form.
-    FASTAPI_INSTANCE_RE   = /(#{PYTHON_VAR_NAME_REGEX})(?::#{DOT_NATION})?=(?:fastapi\.)?FastAPI\(/
-    APIROUTER_INSTANCE_RE = /(#{PYTHON_VAR_NAME_REGEX})(?::#{DOT_NATION})?=(?:fastapi\.)?APIRouter\(/
-    VAR_NAME_FULL_RE      = /^#{PYTHON_VAR_NAME_REGEX}$/
-    HANDLER_CALL_RE       = /^(#{PYTHON_VAR_NAME_REGEX}(?:\.#{PYTHON_VAR_NAME_REGEX})?)\s*\(/
-    HANDLER_REF_RE        = /^#{PYTHON_VAR_NAME_REGEX}(?:\.#{PYTHON_VAR_NAME_REGEX})?$/
+    FASTAPI_INSTANCE_RE = /(#{PYTHON_VAR_NAME_REGEX})(?::#{DOT_NATION})?=(?:fastapi\.)?FastAPI\(/
+    # `def init_views(app: FastAPI)` (space-stripped): the app built
+    # elsewhere and handed in; its `include_router` / `@app.get` calls in
+    # this file register on it too.
+    FASTAPI_PARAM_RE = /(?:^|[(,])(#{PYTHON_VAR_NAME_REGEX}):(?:fastapi\.)?FastAPI(?:[,)=]|$)/
+    # Library subclasses of `fastapi.APIRouter`, constructed like it.
+    LIBRARY_ROUTER_CLASSES = %w[APIRouter VersionedAPIRouter InferringRouter]
+    # `class UserRouter(APIRouter):` — a project router class, constructed
+    # like APIRouter itself.
+    ROUTER_SUBCLASS_RE = /^class\s+(#{PYTHON_VAR_NAME_REGEX})\s*\(([^)]*)\)\s*:/m
+    VAR_NAME_FULL_RE   = /^#{PYTHON_VAR_NAME_REGEX}$/
+    HANDLER_CALL_RE    = /^(#{PYTHON_VAR_NAME_REGEX}(?:\.#{PYTHON_VAR_NAME_REGEX})?)\s*\(/
+    HANDLER_REF_RE     = /^#{PYTHON_VAR_NAME_REGEX}(?:\.#{PYTHON_VAR_NAME_REGEX})?$/
 
     # Route-registration matchers that interpolate a discovered instance
     # name (`app`, `router`, ...) — they can't be class constants, but a
@@ -51,33 +59,62 @@ module Analyzer::Python
       end
     end
 
-    @fastapi_import_cache = Hash(::String, Hash(::String, Tuple(::String, Int32))).new
+    private alias LoopCalls = Hash(Tuple(Int32, Int32), Array(::String))
 
-    REQUEST_ATTR_TYPES = {"query_params" => "query", "headers" => "header", "cookies" => "cookie"}
-    @request_attr_regex_cache = Hash(::String, Regex).new
+    @fastapi_import_cache = Hash(::String, Hash(::String, Tuple(::String, Int32))).new
+    @fastapi_loop_calls = Hash(Tuple(::String, ::String), LoopCalls).new
+    @fastapi_project_roots = [] of ::String
 
     def analyze
       include_router_map = Hash(::String, Hash(::String, Router)).new
       fastapi_app_instances = [] of Tuple(::String, ::String)
+      parameter_app_instances = [] of Tuple(::String, ::String)
+      module_level_routers = Set(Tuple(::String, ::String)).new
 
       begin
         # Iterate through all Python files in all base paths. Pulls from
         # the detector-built file_map so subtree pruning and
         # --exclude-path apply to this pass too.
         python_files = python_source_files
+        router_names = router_class_names(python_files)
+        custom_router_names = router_names.reject(&.ends_with?("Router"))
+        router_classes = router_names.map { |name| Regex.escape(name) }.join("|")
+        router_ctor_re = /\b(?:fastapi\.)?(?:#{router_classes})\s*\(/
+        router_instance_re = /(#{PYTHON_VAR_NAME_REGEX})(?::#{DOT_NATION})?=(?:fastapi\.)?(#{router_classes})\(/
         base_paths.each do |current_base_path|
           python_files.each do |path|
             next unless path_under_root?(path, current_base_path)
             source = read_file_content(path)
+
+            # This pass only discovers FastAPI app and APIRouter instances.
+            # Resolving imports for every Python module is wasted work when
+            # it cannot declare either one. Keep project-defined router
+            # subclasses in the gate too: their names need not contain
+            # "Router" (for example, `class UserAPI(APIRouter)`).
+            custom_router_name_present = custom_router_names.any? { |name| source.includes?(name) }
+            next unless source.includes?("FastAPI") || source.includes?("Router") || custom_router_name_present
 
             import_modules = find_fastapi_imported_modules(current_base_path, path, source)
             codelines = source.split("\n")
             codelines.each_with_index do |original_line, index|
               next if original_line.lstrip.starts_with?("#")
 
-              effective_line = coalesce_constructor_call(codelines, index, original_line, "APIRouter")
-              line = effective_line.gsub(" ", "")
+              line = original_line.gsub(" ", "")
+              router_constructor = line.includes?("Router(")
+              if !router_constructor && custom_router_name_present && line.includes?("=")
+                router_constructor = custom_router_names.any? { |name| line.includes?("#{name}(") }
+              end
+              effective_line = original_line
+              if original_line.includes?("=") && router_constructor && original_line.matches?(router_ctor_re)
+                effective_line = join_until_python_call_closes(codelines, index, original_line)
+                line = effective_line.gsub(" ", "")
+              end
               match = line.includes?("FastAPI(") ? line.match(FASTAPI_INSTANCE_RE) : nil
+              parameter_app = false
+              if match.nil? && (line.includes?(":FastAPI") || line.includes?(":fastapi.FastAPI"))
+                match = line.match(FASTAPI_PARAM_RE)
+                parameter_app = !match.nil?
+              end
               unless match.nil?
                 fastapi_instance_name = match[1]
                 if include_router_map.has_key?(path)
@@ -100,26 +137,42 @@ module Analyzer::Python
                 # APIRouter detection further down must still run on the
                 # remaining lines.
                 app_key = {path, fastapi_instance_name}
-                fastapi_app_instances << app_key unless fastapi_app_instances.includes?(app_key)
+                # A parameter app (`lifespan(app: FastAPI)` in a top-level
+                # helper) is no project root: it must not anchor imports.
+                instances = parameter_app ? parameter_app_instances : fastapi_app_instances
+                instances << app_key unless instances.includes?(app_key)
               end
 
               # https://fastapi.tiangolo.com/tutorial/bigger-applications/
-              match = line.includes?("APIRouter(") ? line.match(APIROUTER_INSTANCE_RE) : nil
+              match = router_constructor && line.includes?("=") ? line.match(router_instance_re) : nil
               unless match.nil?
-                prefix = ""
+                router = Router.new("")
                 router_instance_name = match[1]
-                if param_codes = effective_line.split("APIRouter", 2)[1]?
+                # `module.router` names the module-level router, so a
+                # function-local one of the same name (a factory's) does not
+                # replace its prefix.
+                module_level = !original_line.starts_with?(' ') && !original_line.starts_with?('\t')
+                next if !module_level && module_level_routers.includes?({path, router_instance_name})
+                module_level_routers << {path, router_instance_name} if module_level
+                if param_codes = effective_line.split(match[2], 2)[1]?
                   if raw_prefix = extract_python_keyword_expression(param_codes, "prefix")
-                    prefix = resolve_string_expression(raw_prefix, source, import_modules) || ""
+                    router = router_prefix(raw_prefix, source, import_modules)
                   end
                 end
 
                 if include_router_map.has_key?(path)
-                  include_router_map[path][router_instance_name] = Router.new(prefix)
+                  include_router_map[path][router_instance_name] = router
                 else
-                  include_router_map[path] = {router_instance_name => Router.new(prefix)}
+                  include_router_map[path] = {router_instance_name => router}
                 end
               end
+            end
+
+            # Where a function binds the name of a module-level router
+            # again, its routes and includes belong to that local.
+            include_router_map[path]?.try &.each do |name, registered|
+              next unless module_level_routers.includes?({path, name}) && Noir::PythonFactoryCall.rebound_in_function?(source, name)
+              registered.module_scope = Noir::PythonFactoryCall.owned_ranges(codelines, 0...codelines.size, name)
             end
           end
         end
@@ -128,6 +181,9 @@ module Analyzer::Python
       end
 
       fastapi_base_paths = fastapi_project_roots(fastapi_app_instances)
+      @fastapi_project_roots = fastapi_base_paths
+      @fastapi_import_cache.clear
+      @fastapi_loop_calls.clear
 
       begin
         # Seed prefix configuration from every FastAPI app instance. A
@@ -146,26 +202,38 @@ module Analyzer::Python
           extract_app_mount_calls(source, app_instance).each do |args|
             next unless mount = parse_app_mount(args, source, import_modules)
             target = resolve_router_reference(app_file, source, import_modules, include_router_map, mount[1])
-            next unless target && target != {app_file, app_instance}
-            next if target[0] != app_file && !declares_own_routes?(source, app_instance)
-            mounted_apps << target
+            next unless target && target.key != {app_file, app_instance}
+            next if target.key[0] != app_file && !declares_own_routes?(source, app_instance)
+            mounted_apps << target.key
           end
         end
-        fastapi_app_instances.each do |app_file, app_instance|
+        (fastapi_app_instances + (parameter_app_instances - fastapi_app_instances)).each do |app_file, app_instance|
           next if mounted_apps.includes?({app_file, app_instance})
           app_base_path = fastapi_base_path_for(app_file, fastapi_base_paths)
           configure_router_prefix(app_file, include_router_map, app_base_path, "", app_instance, prefix_visited)
         end
+        seed_unmounted_router_roots(include_router_map, fastapi_base_paths,
+          (fastapi_app_instances + parameter_app_instances).to_set, prefix_visited)
 
+        emit_map = imported_instance_mounts(include_router_map, fastapi_base_paths)
         include_router_map.each do |path, router_map|
+          (emit_map[path] ||= [] of Tuple(::String, Router)).concat(router_map.flat_map { |name, registered| registered.mounts.map { |router| {name, router} } })
+        end
+
+        emit_map.each do |path, instance_mounts|
           source = read_file_content(path)
           import_base_path = fastapi_base_path_for(path, fastapi_base_paths)
           definition_base_path = python_base_path_for(path)
           import_modules = find_fastapi_imported_modules(import_base_path, path, source)
           codelines = source.split("\n")
-          router_map.flat_map { |name, registered| registered.mounts.map { |router| {name, router} } }.each do |instance_name, router_class|
+          # A worked `@app.get(...)` example in a docstring is prose.
+          in_docstring = Helper.docstring_line_flags(codelines)
+          loop_calls = bound_route_calls(path, import_base_path, source, import_modules)
+          instance_mounts.each do |instance_name, router_class|
+            programmatic_guard = instance_regexes(instance_name).programmatic_guard
             codelines.each_with_index do |line, index|
-              next if line.lstrip.starts_with?("#")
+              next if in_docstring[index] || line.lstrip.starts_with?("#")
+              next unless router_class.covers?(index)
 
               # FastAPI route decorators routinely span multiple
               # lines:
@@ -204,7 +272,15 @@ module Analyzer::Python
                 # style stacks.
                 def_line = find_def_line(codelines, index) || (index + 1)
 
-                params = extract_fastapi_handler_params(codelines, def_line, http_route_path, source, import_modules)
+                # Path parameters come from the whole served path: a router
+                # prefix's `{group_slug}` binds a handler or dependency
+                # parameter of that name just like the route's own.
+                full_path = Noir::URLPath.strip_type_converters(router_class.join(http_route_path))
+                params = extract_fastapi_handler_params(codelines, def_line, full_path, source, import_modules, path, import_base_path)
+                (class_view_params(codelines, index, full_path, source, path, import_base_path) +
+                  decorator_dependency_params(effective_line, full_path, source, path, import_base_path)).each do |param|
+                  params << param unless params.any? { |known| known.name == param.name && known.param_type == param.param_type }
+                end
 
                 # Honor `methods=[...]` on `@router.route(...)` /
                 # `@router.api_route(...)` decorators by emitting
@@ -216,8 +292,8 @@ module Analyzer::Python
                 emit_methods = declared_methods.empty? ? [http_method_name] : declared_methods
 
                 details = Details.new(PathInfo.new(path, index + 1))
-                full_path = normalize_fastapi_path_params(router_class.join(http_route_path))
                 base_endpoint = Endpoint.new(full_path, emit_methods.first, params, details)
+                base_endpoint = mark_router_resolution(base_endpoint, router_class)
                 base_endpoint.protocol = "ws" if websocket_route
                 base_endpoint.handler = handler_at(codelines, def_line, path)
 
@@ -242,6 +318,7 @@ module Analyzer::Python
                                       Endpoint.new(full_path, method, params, details).tap do |dup_ep|
                                         dup_ep.protocol = "ws" if websocket_route
                                         dup_ep.handler = base_endpoint.handler
+                                        dup_ep.resolution = base_endpoint.resolution
                                         base_endpoint.callees.each { |c| dup_ep.push_callee(c) }
                                       end
                                     end
@@ -257,14 +334,13 @@ module Analyzer::Python
               # without trying to find a handler def — the handler is
               # passed by reference as the 2nd positional argument.
               prog_line = coalesce_programmatic_call(codelines, index, line, instance_name)
-              if prog_call = parse_fastapi_programmatic_route(prog_line, instance_name, source, import_modules)
-                prog_attr, prog_path, prog_tail = prog_call
+              each_programmatic_route(prog_line, instance_name, source, import_modules, loop_iterations(loop_calls, line, index, programmatic_guard)) do |prog_attr, prog_path, prog_tail|
                 prog_websocket_route = prog_attr.includes?("websocket")
                 prog_methods = extract_declared_methods(prog_tail)
                 if prog_methods.empty?
                   prog_methods = prog_websocket_route ? ["GET"] : ["GET"]
                 end
-                prog_full = normalize_fastapi_path_params(router_class.join(prog_path))
+                prog_full = Noir::URLPath.strip_type_converters(router_class.join(prog_path))
                 prog_details = Details.new(PathInfo.new(path, index + 1))
                 prog_params = [] of Param
                 prog_callees = [] of Callee
@@ -281,7 +357,7 @@ module Analyzer::Python
                   handler_imports = handler_path == path ? import_modules : find_fastapi_imported_modules(import_base_path, handler_path, handler_source)
                   if handler_def_line = find_function_def_line(handler_lines, handler_name)
                     prog_handler = handler_at(handler_lines, handler_def_line, handler_path)
-                    prog_params = extract_fastapi_handler_params(handler_lines, handler_def_line, prog_full, handler_source, handler_imports)
+                    prog_params = extract_fastapi_handler_params(handler_lines, handler_def_line, prog_full, handler_source, handler_imports, handler_path, import_base_path)
                     if handler_codeblock = parse_code_block(handler_lines[handler_def_line..])
                       prog_callees.concat(build_callees_from(
                         handler_codeblock,
@@ -295,6 +371,7 @@ module Analyzer::Python
                 end
                 prog_methods.each do |m|
                   endpoint = Endpoint.new(prog_full, m, prog_params, prog_details)
+                  endpoint = mark_router_resolution(endpoint, router_class)
                   endpoint.protocol = "ws" if prog_websocket_route
                   endpoint.handler = prog_handler
                   prog_callees.each { |c| endpoint.push_callee(c) }
@@ -304,7 +381,9 @@ module Analyzer::Python
 
               mount_line = coalesce_mount_call(codelines, index, line, instance_name)
               if static_mount_path = parse_fastapi_static_mount(mount_line, instance_name, source, import_modules)
-                result << Endpoint.new(static_route_path(router_class.join(static_mount_path)), "GET", Details.new(PathInfo.new(path, index + 1)))
+                endpoint = Endpoint.new(static_route_path(router_class.join(static_mount_path)), "GET", Details.new(PathInfo.new(path, index + 1)))
+                endpoint = mark_router_resolution(endpoint, router_class)
+                result << endpoint
               end
             end
           end
@@ -317,20 +396,53 @@ module Analyzer::Python
       result
     end
 
-    # Concatenate two URL-prefix segments, normalising the
-    # boundary so `combine_router_prefixes("/api/v1", "/users")`
-    # gives `/api/v1/users` and `combine_router_prefixes("",
-    # "/users")` gives `/users`. Trailing slashes are dropped on
-    # the parent so we don't end up with `/api/v1//users`.
-    private def combine_router_prefixes(parent : ::String, own : ::String) : ::String
-      return own if parent.empty?
-      return parent if own.empty?
-      normalized_parent = parent.ends_with?("/") ? parent[0..-2] : parent
-      if own.starts_with?("/")
-        "#{normalized_parent}#{own}"
-      else
-        "#{normalized_parent}/#{own}"
+    IMPORTED_DECORATOR_RE = /^[ \t]*@[ \t]*(#{PYTHON_VAR_NAME_REGEX}(?:\.#{PYTHON_VAR_NAME_REGEX})*)[ \t]*\.[ \t]*(?:get|post|put|patch|delete|head|options|trace|query|route|api_route|websocket)[ \t]*\(/m
+
+    # `{name, mounted router}` per file that decorates routes on an app or
+    # router declared in another module (`from srv.application import app`),
+    # served under the mounts of the instance it names.
+    private def imported_instance_mounts(include_router_map : Hash(::String, Hash(::String, Router)),
+                                         project_roots : Array(::String)) : Hash(::String, Array(Tuple(::String, Router)))
+      uses = Hash(::String, Array(Tuple(::String, Router))).new
+      python_source_files.each do |path|
+        source = read_file_content(path)
+        next unless source.includes?('@')
+        local = include_router_map[path]?
+        names = Set(::String).new
+        source.scan(IMPORTED_DECORATOR_RE) { |m| names << m[1] unless local.try(&.has_key?(m[1])) }
+        next if names.empty?
+        import_modules = find_fastapi_imported_modules(fastapi_base_path_for(path, project_roots), path, source)
+        names.each do |name|
+          next unless (target = resolve_router_reference(path, source, import_modules, include_router_map, name)) && target.key[0] != path
+          next unless router = include_router_map[target.key[0]]?.try(&.[target.key[1]]?)
+          # A function-local router is not the module attribute imported
+          # here, and the lines a mount covers are the defining file's.
+          (uses[path] ||= [] of Tuple(::String, Router)).concat(router.mounts.reject(&.scope).map { |mounted| {name, Router.new(mounted.prefix, target.guessed || mounted.guessed?, mounted.registration_unknown?)} })
+        end
       end
+      uses
+    end
+
+    # `APIRouter` and every project class deriving from it, directly or
+    # through another project router class (`class UserAPIRouter(APIRouter)`
+    # that only pins `dependencies=`). Their instances take `prefix=` and
+    # serve routes exactly like an APIRouter.
+    private def router_class_names(files : Array(::String)) : Array(::String)
+      bases = Hash(::String, Array(::String)).new
+      files.each do |path|
+        source = read_file_content(path)
+        next unless source.includes?("Router")
+        source.scan(ROUTER_SUBCLASS_RE) do |m|
+          bases[m[1]] = m[2].split(",").map(&.strip.split(".").last)
+        end
+      end
+      names = LIBRARY_ROUTER_CLASSES.dup
+      loop do
+        added = bases.keys.select { |name| !names.includes?(name) && bases[name].any? { |b| names.includes?(b) } }
+        break if added.empty?
+        names.concat(added)
+      end
+      names
     end
 
     private def find_fastapi_imported_modules(app_base_path : ::String,
@@ -343,18 +455,122 @@ module Analyzer::Python
 
       import_modules = find_imported_modules(app_base_path, file_path, source)
       local_base_path = File.dirname(file_path)
-      if local_base_path == app_base_path
-        @fastapi_import_cache[cache_key] = import_modules
-        return import_modules
+      unless local_base_path == app_base_path
+        local_import_modules = find_imported_modules(local_base_path, file_path, source)
+        local_import_modules.each do |name, import_info|
+          import_modules[name] = import_info unless import_modules.has_key?(name)
+        end
       end
 
-      local_import_modules = find_imported_modules(local_base_path, file_path, source)
-      local_import_modules.each do |name, import_info|
-        import_modules[name] = import_info unless import_modules.has_key?(name)
+      # Every FastAPI project root that contains the file acts like another
+      # `sys.path` entry: a dead `FastAPI()` file at a shallower path must
+      # not hide the real app's `from app.routers import ...`.
+      @fastapi_project_roots.each do |root|
+        next if root == app_base_path || root == local_base_path
+        next unless Noir::PathScope.under_root?(file_path, root)
+        find_imported_modules(root, file_path, source).each do |name, import_info|
+          existing = import_modules[name]?
+          if import_info[0].empty?
+            import_modules[name] ||= import_info
+          else
+            import_modules[name] = import_info if existing.nil? || existing[0].empty?
+          end
+        end
+      end
+
+      # A top-level package that lives under another directory of the
+      # checkout (`src/acme/` with `src` on PYTHONPATH, a path-dependency
+      # beside the app) is another `sys.path` entry too: names the roots
+      # above could not place are looked up there.
+      package_root_imports(file_path, source || read_file_content(file_path), app_base_path).each do |name, import_info|
+        existing = import_modules[name]?
+        import_modules[name] = import_info if existing.nil? || existing[0].empty?
+      end
+
+      # The module resolver leaves a name bound to a package — `from .
+      # import auth` (auth/), or `from app.routes import router` defined in
+      # routes/__init__.py — with an empty path, which cut every prefix
+      # chain that runs through a package `__init__.py`. Fill those from
+      # the symbol resolver, following explicit package re-exports.
+      # Try the app, local and registered project roots just like the module
+      # lookup above; nested files may need the app's root for absolute imports.
+      ([app_base_path, local_base_path] + @fastapi_project_roots).uniq.each do |root|
+        break unless import_modules.any? { |_, info| info[0].empty? }
+        Noir::ImportGraph::Python.find_imported_symbols(root, file_path, source).each do |name, symbol|
+          existing = import_modules[name]?
+          next unless existing && existing[0].empty?
+          import_modules[name] = {symbol[0], existing[1]}
+        end
       end
 
       @fastapi_import_cache[cache_key] = import_modules
       import_modules
+    end
+
+    @package_roots : Hash(::String, Array(::String))?
+    @package_root_imports = Hash(::String, Hash(::String, Tuple(::String, Int32))).new
+
+    # `name` as `path` imports it: from the app's own roots, else from
+    # another package root in the checkout.
+    private def fastapi_import(name : ::String, path : ::String, source : ::String,
+                               base_path : ::String) : Tuple(::String, Int32)?
+      info = find_fastapi_imported_modules(base_path, path, source)[name]?
+      return info if info && !info[0].empty?
+      package_root_imports(path, source, base_path)[name]?
+    end
+
+    # Imports of `path` resolved against a top-level package elsewhere in
+    # the same scan base, as another `sys.path` entry would: a
+    # path-dependency `shared/shared/` beside the app, or `core/` next to
+    # `routers/` in a service run from its source dir. Each root only
+    # answers for the package it was picked for. A root containing the
+    # file wins (deepest first); a package several unrelated roots hold is
+    # ambiguous and left alone.
+    # A vendored copy of a dependency can be treated as the import target even without a project
+    # marker.
+    private def package_root_imports(path : ::String, source : ::String,
+                                     base_path : ::String) : Hash(::String, Tuple(::String, Int32))
+      @package_root_imports.fetch(path) do
+        imports = Hash(::String, Tuple(::String, Int32)).new
+        resolved = Hash(::String, Hash(::String, Tuple(::String, Int32))).new
+        imported_packages(path, source).values.uniq!.each do |package|
+          roots_for_package(package, path).each do |root|
+            # Already asked by `find_fastapi_imported_modules`.
+            next if root == base_path || root == File.dirname(path)
+            package_dir = File.join(root, package) + "/"
+            (resolved[root] ||= find_imported_modules(root, path, source)).each do |name, info|
+              imports[name] = info if info[0].starts_with?(package_dir) && !imports.has_key?(name)
+            end
+          end
+        end
+        @package_root_imports[path] = imports
+      end
+    end
+
+    private def roots_for_package(package : ::String, path : ::String, allow_ambiguous : Bool = false) : Array(::String)
+      roots = package_roots[package]? || return [] of ::String
+      own_base = python_base_path_for(path)
+      roots = roots.select { |root| python_base_path_for(root) == own_base }
+      containing = roots.select { |root| Noir::PathScope.under_root?(path, root) }
+      return containing.sort_by!(&.size).reverse! unless containing.empty?
+      allow_ambiguous || roots.size == 1 ? roots : [] of ::String
+    end
+
+    # Top-level package name => the directories holding it (a package dir
+    # whose parent is not a package), across every scanned production
+    # `__init__.py`.
+    private def package_roots : Hash(::String, Array(::String))
+      @package_roots ||= begin
+        package_dirs = get_files_by_basename("__init__.py").reject do |init|
+          base_relative_path(init).includes?("/site-packages/") || python_test_path?(init)
+        end.map { |init| File.dirname(init) }.to_set
+        roots = Hash(::String, Array(::String)).new
+        package_dirs.each do |dir|
+          parent = File.dirname(dir)
+          (roots[File.basename(dir)] ||= [] of ::String) << parent unless package_dirs.includes?(parent)
+        end
+        roots
+      end
     end
 
     # Configures the prefix for each router
@@ -363,12 +579,14 @@ module Analyzer::Python
                                 app_base_path : ::String,
                                 router_prefix : ::String = "",
                                 target_instance_name : ::String? = nil,
-                                visited : Set(::String) = Set(::String).new)
+                                visited : Set(::String) = Set(::String).new, guessed : Bool = false,
+                                own_prefix : Router? = nil)
       return if file.empty? || !File.exists?(file)
 
       # Parse the source file for router configuration
       source = read_file_content(file)
       import_modules = find_fastapi_imported_modules(app_base_path, file, source)
+      loop_calls = bound_route_calls(file, app_base_path, source, import_modules)
       include_router_map[file].each do |instance_name, router_class|
         next if target_instance_name && instance_name != target_instance_name
 
@@ -380,7 +598,8 @@ module Analyzer::Python
         # diamond-shaped include graph is not re-walked once per path.
         visit_key = "#{file}::#{instance_name}"
         next if visited.includes?(visit_key)
-        next unless visited.add?("#{visit_key}\0#{router_prefix}")
+        scope = own_prefix.try(&.scope)
+        next unless visited.add?("#{visit_key}\0#{router_prefix}\0#{guessed}\0#{own_prefix.try(&.prefix)}\0#{scope}")
         visited.add(visit_key)
 
         # PREPEND the inherited prefix to the router's own. The
@@ -393,8 +612,17 @@ module Analyzer::Python
         # `items.router` both declare `prefix=...` at construction
         # time, but their routes were surfacing without the
         # `/users` / `/items` segment.
-        mounted = Router.new(combine_router_prefixes(router_prefix, router_class.prefix))
-        router_class.mounted_prefixes << mounted.prefix unless router_class.mounted_prefixes.includes?(mounted.prefix)
+        #
+        # A router a factory function built takes its prefix from the
+        # call's arguments, so the call site's own prefix stands in for the
+        # constructor's. Such a router is a local of the factory, so the
+        # mount serves only the routes and includes in the factory's body
+        # (two factories in one file may both name theirs `router`).
+        own = own_prefix || router_class
+        mounted = Router.new(combine_fastapi_router_prefixes(router_prefix, own.prefix))
+        inherited_guess = guessed || own.guessed?
+        router_class.add_mount(mounted.prefix, inherited_guess, scope)
+        own_lines = own_prefix ? scope : router_class.module_scope
 
         # Parse `{app}.include_router(...)` calls. Real FastAPI apps
         # often use keyword form (`router=users.router`) and nested
@@ -402,48 +630,150 @@ module Analyzer::Python
         # with the same top-level splitter used by route decorators
         # instead of a comma split or a regex that stops at the first
         # nested `)`.
-        extract_include_router_calls(source, instance_name).each do |args|
+        extract_include_router_calls(source, instance_name, loop_calls, own_lines).each do |args|
           router_instance_name = extract_include_router_target(args)
           next if router_instance_name.empty?
 
-          prefix = ""
-          if raw_value = extract_python_keyword_expression(args, "prefix")
-            # Only set prefix when the value is a quoted string
-            # literal. Anything else — `prefix=settings.API_V1_STR`,
-            # `prefix=f"{base}/v1"`, `prefix=API_PREFIX` — is a
-            # cross-file reference we can't resolve from the call
-            # site alone. Letting the raw expression flow through
-            # to `router_class.join` used to surface garbage URLs
-            # like `/settings.API_V1_STR/me` (regression seen on
-            # full-stack-fastapi-template). Try one more rescue
-            # path before falling back to empty: when the value
-            # is a bare top-level constant (`API_V1_STR`) imported
-            # via `from … import …`, look up its definition.
-            if lit = raw_value.match(/^['"]([^'"]*)['"]/)
-              prefix = lit[1]
-            elsif resolved = resolve_string_expression(raw_value, source, import_modules)
-              prefix = resolved
-            end
-          end
+          raw_value = top_level_keyword_expression(args, "prefix")
+          prefix = raw_value ? router_prefix(raw_value, source, import_modules, keep_leading_literal: true) : Router.new("")
 
           # Register router's prefix recursively, so the included router's
           # OWN `include_router` calls are processed under the inherited
           # prefix too.
-          if target = resolve_router_reference(file, source, import_modules, include_router_map, router_instance_name)
-            configure_router_prefix(target[0], include_router_map, app_base_path, mounted.join(prefix), target[1], visited)
+          # A call (`make_router("/v2")`) builds its router; a name that no
+          # router answers to may be bound to such a call.
+          factory_prefix = nil
+          target = Noir::PythonFactoryCall.parse_call(router_instance_name) ? nil : resolve_router_reference(file, source, import_modules, include_router_map, router_instance_name)
+          if target.nil? && (built = resolve_router_factory_call(file, source, import_modules, include_router_map, router_instance_name))
+            target, factory_prefix = built
+          end
+          if target
+            configure_router_prefix(target.key[0], include_router_map, app_base_path, mounted.join_prefix(prefix.prefix), target.key[1], visited, inherited_guess || prefix.guessed? || target.guessed, own_prefix: factory_prefix)
           end
         end
 
         # `app.mount("/sub", subapi)` serves the sub-application's routes
         # under the mount path, like an include_router prefix.
-        extract_app_mount_calls(source, instance_name).each do |args|
+        extract_app_mount_calls(source, instance_name, own_lines).each do |args|
           next unless mount = parse_app_mount(args, source, import_modules)
+          mount_path = mount[0]
           if target = resolve_router_reference(file, source, import_modules, include_router_map, mount[1])
-            configure_router_prefix(target[0], include_router_map, app_base_path, mounted.join(mount[0]), target[1], visited)
+            configure_router_prefix(target.key[0], include_router_map, app_base_path, mounted.join_prefix(mount_path.prefix), target.key[1], visited, inherited_guess || mount_path.guessed? || target.guessed)
           end
         end
         visited.delete(visit_key)
       end
+    end
+
+    private def combine_fastapi_router_prefixes(parent : ::String, own : ::String) : ::String
+      unresolved = parent.includes?(Router::UNREAD_PREFIX) || own.includes?(Router::UNREAD_PREFIX)
+      combined = combine_router_prefixes(parent.gsub(Router::UNREAD_PREFIX, ""), own.gsub(Router::UNREAD_PREFIX, ""))
+      unresolved ? "#{Router::UNREAD_PREFIX}#{combined}" : combined
+    end
+
+    # A router handed to a helper that includes its parameter into an app is
+    # served under its own prefix, and the routers it includes under it.
+    # Polar builds `APIRouter(prefix="/v1")` and passes it to
+    # `add_versioned_routers(app, router, ...)`, whose
+    # `app.include_router(api_router)` names a parameter: every router below
+    # lost `/v1`, and `/customer-portal` in turn. Only such a router is
+    # seeded, and only when nothing includes it: a router never mounted (dead
+    # code) or mounted only from a test keeps its bare own-prefix routes, as
+    # before, rather than lending its prefix to a whole subtree.
+    private def seed_unmounted_router_roots(include_router_map : Hash(::String, Hash(::String, Router)),
+                                            project_roots : Array(::String),
+                                            apps : Set(Tuple(::String, ::String)),
+                                            visited : Set(::String)) : Nil
+      included = Set(Tuple(::String, ::String)).new
+      include_router_map.each do |file, routers|
+        source = read_file_content(file)
+        next unless source.includes?("include_router")
+        base_path = fastapi_base_path_for(file, project_roots)
+        import_modules = find_fastapi_imported_modules(base_path, file, source)
+        loop_calls = bound_route_calls(file, base_path, source, import_modules)
+        routers.each_key do |name|
+          extract_include_router_calls(source, name, loop_calls).each do |args|
+            target_name = extract_include_router_target(args)
+            next if target_name.empty?
+            if target = resolve_router_reference(file, source, import_modules, include_router_map, target_name)
+              included << target.key
+            end
+          end
+        end
+      end
+      handed = routers_handed_to_include_helpers(include_router_map, project_roots)
+      return if handed.empty?
+      include_router_map.each do |file, routers|
+        routers.each do |name, router|
+          key = {file, name}
+          next unless router.mounted_prefixes.empty? && handed.includes?(key)
+          next if apps.includes?(key) || included.includes?(key)
+          configure_router_prefix(file, include_router_map, fastapi_base_path_for(file, project_roots), Router::UNREAD_PREFIX, name, visited)
+        end
+      end
+    end
+
+    HELPER_DEF    = /^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/
+    INCLUDE_PARAM = /\.\s*include_router\s*\(\s*([A-Za-z_]\w*)\s*[,)]/
+
+    # The routers passed, as an argument a function includes into an app or
+    # router (`def add_routers(app, api_router): app.include_router(api_router)`),
+    # at one of that function's call sites.
+    private def routers_handed_to_include_helpers(include_router_map : Hash(::String, Hash(::String, Router)),
+                                                  project_roots : Array(::String)) : Set(Tuple(::String, ::String))
+      handed = Set(Tuple(::String, ::String)).new
+      helpers = Hash(::String, Array(Tuple(Int32, ::String))).new
+      sources = python_source_files.map { |path| {path, read_file_content(path)} }
+      sources.each do |_, source|
+        next unless source.includes?("include_router")
+        lines = source.split("\n")
+        lines.each_with_index do |line, idx|
+          next unless m = line.match(HELPER_DEF)
+          header = join_until_python_call_closes(lines, idx, line)
+          params = split_python_arguments(header.partition('(')[2].rpartition(')')[0]).compact_map do |arg|
+            arg.strip.lstrip('*').match(/\A[A-Za-z_]\w*/).try(&.[0])
+          end
+          indent = m[1].size
+          # The body starts past the signature, whose `) -> None:` may sit
+          # back at the `def`'s indent.
+          body_start = idx
+          while body_start < lines.size && !strip_python_comment(lines[body_start]).rstrip.ends_with?(':')
+            body_start += 1
+          end
+          lines[(body_start + 1)..].each do |body_line|
+            next if body_line.blank?
+            break if body_line.size - body_line.lstrip.size <= indent
+            if (included = body_line.match(INCLUDE_PARAM)) && (position = params.index(included[1]))
+              (helpers[m[2]] ||= [] of Tuple(Int32, ::String)) << {position, included[1]}
+            end
+          end
+        end
+      end
+      return handed if helpers.empty?
+      call_re = /(?<![\w.])(?:[A-Za-z_]\w*\.)?(#{helpers.keys.map { |name| Regex.escape(name) }.join('|')})\s*\(/
+      sources.each do |path, source|
+        next unless source.matches?(call_re)
+        import_modules : Hash(::String, Tuple(::String, Int32))? = nil
+        lines = source.split("\n")
+        lines.each_with_index do |line, idx|
+          next if line.lstrip.starts_with?("def ") || line.lstrip.starts_with?("async def ")
+          next unless call = line.match(call_re)
+          text = join_until_python_call_closes(lines, idx, line)
+          tail = text[(text.index(call[0]) || 0) + call[0].size..]
+          args = split_python_arguments(tail.rpartition(')')[0])
+          helpers[call[1]].each do |position, param|
+            arg = args.find(&.strip.starts_with?("#{param}=")).try(&.partition('=')[2]) ||
+                  (args[position]?.try { |positional| positional.includes?('=') ? nil : positional })
+            name = arg.try(&.strip) || next
+            next unless name.matches?(/\A[A-Za-z_]\w*\z/)
+            import_modules ||= find_fastapi_imported_modules(fastapi_base_path_for(path, project_roots), path, source)
+            if target = resolve_router_reference(path, source, import_modules, include_router_map, name)
+              handed << target.key
+            end
+          end
+        end
+      end
+      handed
     end
 
     private def fastapi_project_roots(app_instances : Array(Tuple(::String, ::String))) : Array(::String)
@@ -451,6 +781,8 @@ module Analyzer::Python
       app_instances.each do |app_file, _|
         root = fastapi_project_root_for(app_file)
         roots << root unless roots.includes?(root)
+        legacy_root = fastapi_legacy_root(app_file)
+        roots << legacy_root unless roots.includes?(legacy_root)
       end
       # Prefer the shallow app root. Deep helper modules can also construct
       # FastAPI instances, but imports such as `from app...` resolve from the
@@ -459,8 +791,53 @@ module Analyzer::Python
       roots
     end
 
+    # The parent of the app file's directory, the root `from app.main import
+    # ...` resolves from when the app lives in `app/`. When that parent lies
+    # above the scan base (the scan is rooted at the package directory
+    # itself), the base stands in: what the parent would resolve lies under
+    # the base, and the import resolver reads `app.x` there as `x`.
+    private def fastapi_legacy_root(app_file : ::String) : ::String
+      legacy_root = Path.new(File.dirname(app_file)).parent.to_s
+      base = import_boundary_for(app_file)
+      return legacy_root if base.empty?
+      normalized_base = Noir::PathScope.normalize_root(base)
+      normalized_root = Noir::PathScope.normalize_root(legacy_root)
+      return legacy_root if normalized_root == normalized_base || !Noir::PathScope.under_normalized_root?(normalized_base, normalized_root)
+      base
+    end
+
     private def fastapi_project_root_for(app_file : ::String) : ::String
-      Path.new(File.dirname(app_file)).parent.to_s
+      legacy_root = fastapi_legacy_root(app_file)
+      root = python_project_root(app_file)
+      # The marker index holds expanded directories, while a relative scan
+      # keys files by the base as typed (`./app/main.py`, `proj/app/...`).
+      # Respell the root the same way, or the imports it resolves never
+      # match a scanned file. A root at the base itself is the base.
+      unless Path.new(app_file).absolute?
+        base = import_boundary_for(app_file)
+        unless base.empty? || Path.new(base).absolute?
+          if Noir::PathScope.normalize_root(root) == Noir::PathScope.normalize_root(base)
+            root = base
+          else
+            relative_root = Noir::PathScope.relative_under(root, base)
+            root = base == "." ? relative_root : File.join(base, relative_root)
+          end
+        end
+      end
+      return legacy_root if Noir::PathScope.normalize_root(root) == Noir::PathScope.normalize_root(legacy_root)
+
+      # Custom `sys.path` edits are ignored. Use the project root only when it resolves an import
+      # the legacy root misses.
+      source = read_file_content(app_file)
+      project_imports = find_imported_modules(root, app_file, source)
+      legacy_imports = find_imported_modules(legacy_root, app_file, source)
+      if project_imports.any? do |name, info|
+           !info[0].empty? && legacy_imports[name]?.try(&.[0].empty?) != false
+         end
+        root
+      else
+        legacy_root
+      end
     end
 
     private def fastapi_base_path_for(path : ::String, project_roots : Array(::String)) : ::String
@@ -469,16 +846,19 @@ module Analyzer::Python
       project_roots.find { |root| Noir::PathScope.under_root?(path, root) } || python_base_path_for(path)
     end
 
-    private def extract_include_router_calls(source : ::String, instance_name : ::String) : Array(::String)
+    # With `scope`, only the calls on those lines (a factory's own router).
+    private def extract_include_router_calls(source : ::String, instance_name : ::String, loop_calls : LoopCalls?,
+                                             scope : Router::Scope? = nil) : Array(::String)
       res = instance_regexes(instance_name)
-      extract_instance_calls(source, "include_router", res.include_router_guard, res.include_router_call)
+      extract_instance_calls(source, "include_router", res.include_router_guard, res.include_router_call, scope, loop_calls)
     end
 
     # Argument text of every `<instance>.mount(...)` that mounts an app
     # rather than `StaticFiles` (those are emitted as static routes).
-    private def extract_app_mount_calls(source : ::String, instance_name : ::String) : Array(::String)
+    private def extract_app_mount_calls(source : ::String, instance_name : ::String,
+                                        scope : Router::Scope? = nil) : Array(::String)
       res = instance_regexes(instance_name)
-      extract_instance_calls(source, ".mount", res.mount_guard, res.static_mount).reject(&.includes?("StaticFiles"))
+      extract_instance_calls(source, ".mount", res.mount_guard, res.static_mount, scope).reject(&.includes?("StaticFiles"))
     end
 
     # Whether `instance` serves anything itself: a route decorator, an
@@ -491,16 +871,26 @@ module Analyzer::Python
         source.matches?(res.include_router_guard) || source.matches?(res.programmatic_guard)
     end
 
-    private def extract_instance_calls(source : ::String, needle : ::String, guard : Regex, call : Regex) : Array(::String)
+    private def extract_instance_calls(source : ::String, needle : ::String, guard : Regex, call : Regex,
+                                       scope : Router::Scope? = nil, loop_calls : LoopCalls? = nil) : Array(::String)
       calls = [] of ::String
       # One scan of the source before splitting it: most instances make
       # no such call, and this runs once per instance per file.
       return calls unless source.matches?(guard)
       lines = source.split("\n")
       lines.each_with_index do |line, index|
+        next if scope && scope.none?(&.includes?(index))
         stripped = line.lstrip
         next if stripped.starts_with?("#")
         next unless line.includes?(needle) && line.matches?(guard)
+
+        if iterations = loop_iterations(loop_calls, line, index, guard)
+          args = iterations.compact_map { |text| text.match(call).try(&.[1]) }
+          unless args.empty?
+            calls.concat(args)
+            next
+          end
+        end
 
         logical_line = join_until_python_call_closes(lines, index, line)
         match = logical_line.match(call)
@@ -512,15 +902,15 @@ module Analyzer::Python
     # `{prefix, target}` of an app mount: `mount("/sub", sub)` or
     # `mount(path="/sub", app=sub)`.
     private def parse_app_mount(args : ::String, source : ::String,
-                                import_modules : Hash(::String, Tuple(::String, Int32))) : Tuple(::String, ::String)?
+                                import_modules : Hash(::String, Tuple(::String, Int32))) : Tuple(Router, ::String)?
       positional = split_python_arguments(args).map(&.strip).reject(&.empty?).take_while { |arg| !top_level_keyword_argument?(arg) }
       target = extract_python_keyword_expression(args, "app").try(&.strip) || positional[1]?
       path_expr = positional[0]? || extract_python_keyword_expression(args, "path")
       return unless target && path_expr
-      return unless path = resolve_string_expression(path_expr, source, import_modules)
-
-      {path, target}
+      {router_prefix(path_expr, source, import_modules), target}
     end
+
+    private record RouterReference, key : Tuple(::String, ::String), guessed : Bool = false
 
     # `{file, instance}` a router or app reference used in `file` is
     # registered under: a same-file name, an imported name (aliases
@@ -529,12 +919,12 @@ module Analyzer::Python
                                          source : ::String,
                                          import_modules : Hash(::String, Tuple(::String, Int32)),
                                          include_router_map : Hash(::String, Hash(::String, Router)),
-                                         name : ::String) : Tuple(::String, ::String)?
+                                         name : ::String) : RouterReference?
       case name.count(".")
       when 0
         # A router included from the SAME file (e.g. dispatch's
         # `api_router.include_router(authenticated_organization_api_router)`).
-        return {file, name} if include_router_map[file].has_key?(name)
+        return RouterReference.new({file, name}) if include_router_map[file]?.try(&.has_key?(name))
         return unless imported = import_modules[name]?
         import_module_path = imported.first
         return unless target_map = include_router_map[import_module_path]?
@@ -547,14 +937,157 @@ module Analyzer::Python
         # dropping the ENTIRE sub-router prefix tree — the dominant
         # FastAPI accuracy bug on real apps (fastapi-realworld,
         # Netflix/dispatch) that lean on `import router as X`.
-        {import_module_path, resolve_original_import_name(source, name, target_map)}
-      when 1
-        module_name, attr = name.split(".")
+        original, guessed = fastapi_original_import_name(file, source, name, import_module_path, target_map)
+        RouterReference.new({import_module_path, original}, guessed)
+      else
+        # `module.router`, `pkg.router` re-exported by `pkg/__init__.py`, or
+        # a chain of modules (`api.v1.users.router`), read left to right.
+        module_name, _, rest = name.partition('.')
         return unless imported = import_modules[module_name]?
-        import_module_path = imported.first
-        return unless include_router_map.has_key?(import_module_path)
-        {import_module_path, attr}
+        current = imported.first
+        attrs = rest.split('.')
+        attrs.each_with_index do |attr, i|
+          last = i == attrs.size - 1
+          return RouterReference.new({current, attr}) if last && include_router_map.has_key?(current)
+          return if current.empty?
+          symbol = Noir::ImportGraph::Python.find_imported_symbols(fastapi_base_path_for(current, @fastapi_project_roots),
+            current, read_file_content(current))[attr]? || return
+          if symbol[1].empty?
+            current = symbol[0]
+          else
+            return unless last && include_router_map[symbol[0]]?.try(&.has_key?(symbol[1]))
+            return RouterReference.new({symbol[0], symbol[1]})
+          end
+        end
+        nil
       end
+    end
+
+    # The router a factory call builds, and the prefix it gets from the
+    # call's arguments: `make_router("/v2")` for
+    # `def make_router(prefix): router = APIRouter(prefix=prefix); ...;
+    # return router`, called inline, through a module, or via a name bound
+    # to the call.
+    private def resolve_router_factory_call(file : ::String,
+                                            source : ::String,
+                                            import_modules : Hash(::String, Tuple(::String, Int32)),
+                                            include_router_map : Hash(::String, Hash(::String, Router)),
+                                            expression : ::String) : Tuple(RouterReference, Router)?
+      expr = expression.strip
+      if expr.matches?(VAR_NAME_FULL_RE)
+        lines = source.split("\n")
+        index = lines.index(&.matches?(/^\s*#{Regex.escape(expr)}\s*(?::[^=]+)?=\s*[A-Za-z_]/)) || return
+        expr = join_until_python_call_closes(lines, index, lines[index]).partition('=')[2]
+      end
+      call = Noir::PythonFactoryCall.parse_call(expr) || return
+      factory_file, factory_name = resolve_factory_definition(file, source, call.callee) || return
+      factory_source = read_file_content(factory_file)
+      lines = factory_source.split("\n")
+      def_line, body = Noir::PythonFactoryCall.function_span(lines, factory_name) || return
+      routers = include_router_map[factory_file]? || return
+      # The router is the factory's own local: its routes are the ones on
+      # the factory's lines, not those of a same-named router elsewhere in
+      # the file or in a nested function that binds the name again.
+      router_name, scope, constructor = Noir::PythonFactoryCall.returned_names(lines, body).uniq.compact_map do |name|
+        next unless routers.has_key?(name)
+        owned = Noir::PythonFactoryCall.owned_ranges(lines, body, name)
+        next unless owned.any? { |range| Noir::PythonFactoryCall.returned_names(lines, range).includes?(name) }
+        ctor = owned.each.flat_map(&.each).find { |i| lines[i].matches?(/^\s*#{Regex.escape(name)}\s*(?::[^=]+)?=.*\(/) } || next
+        {name, owned, ctor}
+      end.first? || return
+      constructor_call = join_until_python_call_closes(lines, constructor, lines[constructor]).partition('(')[2]
+      raw_prefix = extract_python_keyword_expression(constructor_call, "prefix")
+      return {RouterReference.new({factory_file, router_name}), Router.new("", scope: scope)} unless raw_prefix
+
+      factory_modules = find_fastapi_imported_modules(fastapi_base_path_for(factory_file, @fastapi_project_roots), factory_file, factory_source)
+      params = parse_function_def(lines, def_line).try(&.params) || [] of FunctionParameter
+      call_args = split_python_arguments(call.args).map(&.strip).reject(&.empty?)
+      bindings = Hash(::String, ::String).new
+      params.each_with_index do |param, position|
+        name = param.name
+        next if name.starts_with?('*') || name.empty?
+        keyword = call_args.find(&.matches?(/\A#{Regex.escape(name)}\s*=(?!=)/)).try(&.partition('=')[2].strip)
+        positional = call_args.reject { |arg| top_level_keyword_argument?(arg) }[position]?
+        if value = keyword || positional
+          if resolved = resolve_string_expression(value, source, import_modules)
+            bindings[name] = resolved
+          end
+        elsif !param.default.empty? && (resolved = resolve_string_expression(param.default, factory_source, factory_modules))
+          bindings[name] = resolved
+        end
+      end
+
+      prefix = router_prefix(substitute_factory_params(raw_prefix, bindings), factory_source, factory_modules, keep_leading_literal: true)
+      {RouterReference.new({factory_file, router_name}), Router.new(prefix.prefix, prefix.guessed?, scope: scope)}
+    end
+
+    # Bind the call's string arguments into a prefix expression: a bare
+    # parameter, a `+` operand, or an f-string `{field}`.
+    private def substitute_factory_params(expression : ::String, bindings : Hash(::String, ::String)) : ::String
+      return expression if bindings.empty?
+      (split_python_expression(expression, '+') || [expression]).map do |part|
+        operand = part.strip
+        if value = bindings[operand]?
+          value.inspect
+        elsif operand.matches?(/\A[rRuU]*[fF][rRuU]*['"]/)
+          bindings.reduce(operand) { |text, (name, value)| text.gsub("{#{name}}", value) }
+        else
+          operand
+        end
+      end.join(" + ")
+    end
+
+    # The file and name of the function a call's callee names: defined in
+    # `file`, or imported by name, alias or module.
+    private def resolve_factory_definition(file : ::String,
+                                           source : ::String,
+                                           callee : ::String) : Tuple(::String, ::String)?
+      module_name, _, name = callee.rpartition('.')
+      if module_name.empty? && source.matches?(/^\s*(?:async\s+)?def\s+#{Regex.escape(name)}\s*\(/)
+        return {file, name}
+      end
+
+      ([fastapi_base_path_for(file, @fastapi_project_roots), File.dirname(file)] + @fastapi_project_roots).uniq.each do |root|
+        symbols = Noir::ImportGraph::Python.find_imported_symbols(root, file, source)
+        if module_name.empty?
+          symbol = symbols[name]? || next
+          return symbol if symbol[0].presence && !symbol[1].empty?
+        else
+          symbol = symbols[module_name]? || next
+          return {symbol[0], name} if symbol[1].empty? && !symbol[0].empty?
+        end
+      end
+      nil
+    end
+
+    # The expression of a top-level `keyword=...` argument, so a keyword
+    # inside a nested call does not stand in for it.
+    private def top_level_keyword_expression(args : ::String, keyword : ::String) : ::String?
+      split_python_arguments(args).each do |arg|
+        if match = arg.strip.match(/\A#{Regex.escape(keyword)}\s*=(?!=)\s*(.*)\z/m)
+          value = match[1].strip
+          return value unless value.empty?
+        end
+      end
+      nil
+    end
+
+    private def fastapi_original_import_name(file : ::String,
+                                             source : ::String,
+                                             local_name : ::String,
+                                             target_path : ::String,
+                                             target_map : Hash(::String, Router)) : Tuple(::String, Bool)
+      original, guessed = resolve_original_import_name(source, local_name, target_map)
+      return {original, guessed} if target_map.has_key?(original)
+
+      roots = [fastapi_base_path_for(file, @fastapi_project_roots), File.dirname(file)] + @fastapi_project_roots
+      roots.uniq.each do |root|
+        symbols = Noir::ImportGraph::Python.find_imported_symbols(root, file, source)
+        if imported = symbols[local_name]?
+          return {imported[1], false} if imported[0] == target_path && target_map.has_key?(imported[1])
+        end
+      end
+      {original, guessed}
     end
 
     # Translate a locally-used router name back to the symbol it is
@@ -575,22 +1108,28 @@ module Analyzer::Python
     # Falls back to the local name (the prior behaviour) otherwise.
     private def resolve_original_import_name(importing_source : ::String,
                                              local_name : ::String,
-                                             target_map : Hash(::String, Router)) : ::String
-      return local_name if target_map.has_key?(local_name)
+                                             target_map : Hash(::String, Router)) : Tuple(::String, Bool)
+      return {local_name, false} if target_map.has_key?(local_name)
 
+      aliased = false
       importing_source.each_line do |raw|
         stripped = raw.lstrip
-        next unless stripped.starts_with?("from ") || stripped.starts_with?("import ")
+        # Any line: a parenthesised import puts `router as users_router,`
+        # on a line of its own.
         next unless stripped.includes?(" as ") && stripped.includes?(local_name)
         if match = stripped.match(/\b(#{PYTHON_VAR_NAME_REGEX})\s+as\s+#{Regex.escape(local_name)}\b/)
           original = match[1]
-          return original if target_map.has_key?(original)
+          return {original, false} if target_map.has_key?(original)
+          aliased = true
         end
       end
 
-      return target_map.first_key if target_map.size == 1
+      # An import under its own name that the file does not register names
+      # something else (a router of a class noir does not know); handing it
+      # the file's one router moved that router's prefix onto it.
+      return {target_map.first_key, true} if aliased && target_map.size == 1
 
-      local_name
+      {local_name, false}
     end
 
     private def extract_include_router_target(args : ::String) : ::String
@@ -625,7 +1164,7 @@ module Analyzer::Python
     # to an empty prefix so we never surface raw Python expressions
     # in URLs.
     def resolve_constant_value(expression : ::String,
-                               import_modules : Hash(::String, Tuple(::String, Int32))) : ::String?
+                               import_modules : Hash(::String, Tuple(::String, Int32)), prefix : Bool = false) : ::String?
       expr = expression.strip
       module_path = nil
       const_name = nil
@@ -646,11 +1185,14 @@ module Analyzer::Python
       return unless File.exists?(module_path)
 
       module_source = read_file_content(module_path)
+      if prefix && (value = environment_attribute(module_source, expr, module_member: true))
+        return value
+      end
       # Match either a typed assignment (`NAME: str = "..."`) or a
       # bare assignment (`NAME = "..."`). Indented assignments are
       # accepted because BaseSettings-style configs nest the
       # constant inside a class body.
-      pattern = /^\s*#{Regex.escape(const_name)}\s*(?::[^=]+)?=\s*['"]([^'"]*)['"]/m
+      pattern = /^\s*#{Regex.escape(const_name)}\s*(?::[^=\n#]+)?=\s*['"]([^'"]*)['"]/m
       if match = module_source.match(pattern)
         return match[1]
       end
@@ -661,14 +1203,14 @@ module Analyzer::Python
     private def resolve_string_expression(expression : ::String,
                                           source : ::String,
                                           import_modules : Hash(::String, Tuple(::String, Int32)),
-                                          depth : Int32 = 0) : ::String?
+                                          depth : Int32 = 0, prefix : Bool = false) : ::String?
       return if depth > 3
 
       expr = expression.strip
       if parts = split_python_expression(expr, '+')
         resolved_parts = [] of ::String
         parts.each do |part|
-          resolved = resolve_string_expression(part, source, import_modules, depth + 1)
+          resolved = resolve_string_expression(part, source, import_modules, depth + 1, prefix)
           return unless resolved
           resolved_parts << resolved
         end
@@ -679,32 +1221,41 @@ module Analyzer::Python
         prefixes = lit[1].downcase
         value = lit[2]
         if prefixes.includes?("f") && value.includes?("{")
-          return resolve_f_string(value, source, import_modules, depth + 1)
+          return resolve_f_string(value, source, import_modules, depth + 1, prefix)
         end
         return value
       end
 
-      if local = resolve_constant_in_source(expr, source, import_modules, depth)
+      if prefix
+        if value = Noir::PythonDeclarations.environment_default(expr)
+          return "#{ENV_DEFAULT}#{value}"
+        end
+        if (expr.includes?('.') || expr.ends_with?("()")) && (value = environment_attribute(source, expr))
+          return value
+        end
+      end
+
+      if local = resolve_constant_in_source(expr, source, import_modules, depth, prefix)
         return local
       end
 
-      if local_attr = resolve_local_factory_attribute(expr, source, import_modules, depth)
+      if local_attr = resolve_local_factory_attribute(expr, source, import_modules, depth, prefix)
         return local_attr
       end
 
-      resolve_constant_value(expr, import_modules)
+      resolve_constant_value(expr, import_modules, prefix)
     end
 
     private def resolve_local_factory_attribute(expression : ::String,
                                                 source : ::String,
                                                 import_modules : Hash(::String, Tuple(::String, Int32)),
-                                                depth : Int32) : ::String?
+                                                depth : Int32, prefix : Bool = false) : ::String?
       return if depth > 3
       attr_match = expression.match(/^([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)$/)
       return unless attr_match
 
       object_name, attr_name = attr_match[1], attr_match[2]
-      call_match = source.match(/^\s*#{Regex.escape(object_name)}\s*(?::[^=]+)?=\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*\(/m)
+      call_match = source.match(/^\s*#{Regex.escape(object_name)}\s*(?::[^=\n#]+)?=\s*([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*\(/m)
       return unless call_match
 
       callee = call_match[1]
@@ -712,7 +1263,7 @@ module Analyzer::Python
       callee_name = callee.split(".")[-1]
       if imported = import_modules[callee_root]?
         module_path = imported.first
-        return resolve_attribute_from_file(module_path, attr_name, callee_name, depth + 1) unless module_path.empty?
+        return resolve_attribute_from_file(module_path, attr_name, callee_name, depth + 1, prefix) unless module_path.empty?
       end
 
       nil
@@ -721,18 +1272,21 @@ module Analyzer::Python
     private def resolve_attribute_from_file(module_path : ::String,
                                             attr_name : ::String,
                                             factory_name : ::String?,
-                                            depth : Int32) : ::String?
+                                            depth : Int32, prefix : Bool = false) : ::String?
       return if depth > 4
       return unless File.exists?(module_path)
 
       module_source = read_file_content(module_path)
+      if prefix && factory_name && (value = class_environment_attribute(module_source, factory_name, attr_name))
+        return value
+      end
       if value = resolve_attribute_default_in_source(module_source, attr_name)
         return value
       end
 
       if factory_name
         if return_type = extract_function_return_annotation(module_source, factory_name)
-          if value = resolve_class_attribute_from_file(module_path, module_source, return_type, attr_name, depth + 1)
+          if value = resolve_class_attribute_from_file(module_path, module_source, return_type, attr_name, depth + 1, prefix)
             return value
           end
         end
@@ -745,9 +1299,12 @@ module Analyzer::Python
                                                   module_source : ::String,
                                                   class_name : ::String,
                                                   attr_name : ::String,
-                                                  depth : Int32) : ::String?
+                                                  depth : Int32, prefix : Bool = false) : ::String?
       return if depth > 4
 
+      if prefix && (value = class_environment_attribute(module_source, class_name, attr_name))
+        return value
+      end
       if value = resolve_class_attribute_default(module_source, class_name, attr_name)
         return value
       end
@@ -757,7 +1314,7 @@ module Analyzer::Python
         imported_path = imported.first
         return if imported_path.empty? || imported_path == module_path
         imported_source = read_file_content(imported_path)
-        return resolve_class_attribute_from_file(imported_path, imported_source, class_name, attr_name, depth + 1)
+        return resolve_class_attribute_from_file(imported_path, imported_source, class_name, attr_name, depth + 1, prefix)
       end
 
       nil
@@ -786,7 +1343,7 @@ module Analyzer::Python
     end
 
     private def resolve_attribute_default_in_source(source : ::String, attr_name : ::String) : ::String?
-      pattern = /^\s*#{Regex.escape(attr_name)}\s*(?::[^=]+)?=\s*['"]([^'"]*)['"]/m
+      pattern = /^\s*#{Regex.escape(attr_name)}\s*(?::[^=\n#]+)?=\s*['"]([^'"]*)['"]/m
       if match = source.match(pattern)
         return match[1]
       end
@@ -807,7 +1364,7 @@ module Analyzer::Python
     private def resolve_f_string(value : ::String,
                                  source : ::String,
                                  import_modules : Hash(::String, Tuple(::String, Int32)),
-                                 depth : Int32) : ::String?
+                                 depth : Int32, prefix : Bool = false) : ::String?
       # `String#[]` walks from the start on every call for non-ASCII
       # content, so indexing `value` directly inside this while loop was
       # O(n^2); `chars` (Array(Char)) gives O(1) random access instead.
@@ -828,7 +1385,7 @@ module Analyzer::Python
             return unless end_index
             expression = value[(index + 1)...end_index].strip
             return if expression.empty? || expression.includes?(":") || expression.includes?("!")
-            resolved = resolve_string_expression(expression, source, import_modules, depth + 1)
+            resolved = resolve_string_expression(expression, source, import_modules, depth + 1, prefix)
             return unless resolved
             io << resolved
             index = end_index + 1
@@ -847,14 +1404,14 @@ module Analyzer::Python
     private def resolve_constant_in_source(expression : ::String,
                                            source : ::String,
                                            import_modules : Hash(::String, Tuple(::String, Int32)),
-                                           depth : Int32) : ::String?
+                                           depth : Int32, prefix : Bool = false) : ::String?
       return unless expression.matches?(/^[A-Za-z_][A-Za-z0-9_]*$/)
       pattern = /^\s*#{Regex.escape(expression)}\s*(?::[^=]+)?=\s*([^#]+)/
       source.each_line do |line|
         next unless match = line.match(pattern)
         raw_value = match[1].strip
         next if raw_value.empty?
-        return resolve_string_expression(raw_value, source, import_modules, depth + 1)
+        return resolve_string_expression(raw_value, source, import_modules, depth + 1, prefix)
       end
       nil
     end
@@ -928,22 +1485,52 @@ module Analyzer::Python
       {attr, path, args}
     end
 
-    private def parse_fastapi_programmatic_route(line : ::String,
-                                                 instance_name : ::String,
-                                                 source : ::String,
-                                                 import_modules : Hash(::String, Tuple(::String, Int32))) : Tuple(::String, ::String, ::String)?
-      match = line.match(instance_regexes(instance_name).programmatic_route)
-      return unless match
+    private def each_programmatic_route(line : ::String,
+                                        instance_name : ::String,
+                                        source : ::String,
+                                        import_modules : Hash(::String, Tuple(::String, Int32)),
+                                        iterations : Array(::String)?, &)
+      # A call in a loop over a literal table runs once per row, read from
+      # the call text with the loop targets bound; when no row yields a
+      # path, the call is read as written.
+      routes = (iterations || [] of ::String).compact_map { |text| programmatic_route(text, instance_name, source, import_modules) }
+      routes << (programmatic_route(line, instance_name, source, import_modules) || return) if routes.empty?
+      routes.each { |route| yield *route }
+    end
 
-      attr = match[1]
-      args = match[2]
-      path_expr = extract_route_path_expression(args)
-      return unless path_expr
+    private def programmatic_route(line : ::String, instance_name : ::String, source : ::String,
+                                   import_modules : Hash(::String, Tuple(::String, Int32))) : Tuple(::String, ::String, ::String)?
+      match = line.match(instance_regexes(instance_name).programmatic_route) || return
+      path_expr = extract_route_path_expression(match[2]) || return
+      path = resolve_string_expression(path_expr, source, import_modules) || return
+      {match[1], path, match[2]}
+    end
 
-      path = resolve_string_expression(path_expr, source, import_modules)
-      return unless path
+    # The iterations of the loop-bound call this instance's
+    # call on row `index` belongs to: the last call statement
+    # starting on that row at or before it. Calls sharing a row each keep
+    # their own.
+    private def loop_iterations(loop_calls : LoopCalls?, line : ::String, index : Int32, guard : Regex) : Array(::String)?
+      return if loop_calls.nil? || loop_calls.empty?
+      match = line.match(guard) || return
+      column = line.char_index_to_byte_index(match.begin(0)) || return
+      key = loop_calls.each_key.select { |(row, col)| row == index && col <= column }.max_by? { |(_, col)| col }
+      key.try { |found| loop_calls[found] }
+    end
 
-      {attr, path, args}
+    private def bound_route_calls(path : ::String, base_path : ::String, source : ::String,
+                                  import_modules : Hash(::String, Tuple(::String, Int32))) : LoopCalls?
+      return unless source.includes?("for ") && (source.includes?("add_api_") || source.includes?("include_router"))
+      @fastapi_loop_calls[{path, base_path}] ||= Noir::TreeSitterPythonRouteExtractor.loop_bound_calls(source) do |name|
+        imported_table_literal(name, import_modules)
+      end
+    end
+
+    # The literal table an imported `name` is bound to in its module.
+    private def imported_table_literal(name : ::String, import_modules : Hash(::String, Tuple(::String, Int32))) : ::String?
+      module_path = import_modules[name]?.try(&.first)
+      return if module_path.nil? || module_path.empty? || !File.exists?(module_path)
+      Noir::TreeSitterPythonRouteExtractor.module_table_literal(read_file_content(module_path), name)
     end
 
     private def parse_fastapi_static_mount(line : ::String,
@@ -1057,76 +1644,208 @@ module Analyzer::Python
     private def extract_fastapi_handler_params(codelines : Array(::String),
                                                def_line : Int32,
                                                route_path : ::String,
-                                               source : ::String,
-                                               import_modules : Hash(::String, Tuple(::String, Int32))) : Array(Param)
+                                               handler_source : ::String,
+                                               import_modules : Hash(::String, Tuple(::String, Int32)),
+                                               handler_path : ::String,
+                                               base_path : ::String,
+                                               depth : Int32 = 0) : Array(Param)
       params = [] of Param
       function_definition = parse_function_def(codelines, def_line)
       return params unless function_definition
 
-      path_param_names = fastapi_path_param_names(route_path)
+      path_param_names = Noir::URLPath.names(route_path, Noir::URLPath::BRACE_CONVERTER).uniq!
 
+      # Each body occupies one slot. Only a lone, unembedded slot can be
+      # replaced with top-level fields once the whole signature is known.
+      bodies = Hash(Int32, Array(Param)).new
       function_definition.params.each do |param|
         next if param.name == "*" || path_param_names.includes?(param.name)
         next if param.name.in?(%w[self cls])
         next if param.type == "WebSocket"
+        source, path = handler_source, handler_path
+        receiver, _, attribute = param.type.rpartition('.')
+        binding = receiver.empty? ? attribute : receiver
+        if depth < 3 && (VAR_NAME_FULL_RE.matches?(param.type) || QUALIFIED_NAME_RE.matches?(param.type)) &&
+           (import_modules.has_key?(binding) || source.includes?("Annotated") || source.includes?("import *")) &&
+           (alias_site = annotated_alias(param.type, source, path, base_path))
+          expression, source, path = alias_site
+          param = FunctionParameter.new(param.name, expression, param.default)
+        end
         # `Depends()` on a password-flow form model reads the two
         # `application/x-www-form-urlencoded` fields the client must send.
         if param.type.includes?("OAuth2PasswordRequestForm")
           params << Param.new("username", "", "form") << Param.new("password", "", "form")
           next
         end
-        next if fastapi_dependency_param?(param)
+        # `x: Model = Depends()` / `Depends(Model)`: FastAPI calls the
+        # class, so its `__init__` parameters (or, for a Pydantic model, its
+        # fields as query parameters) are what the request carries.
+        if (dep_class = fastapi_class_dependency(param)) && depth < 3 &&
+           (site = model_site(dep_class, source, path, base_path))
+          params.concat(class_dependency_params(dep_class, site, base_path, depth))
+          next
+        end
+        if fastapi_dependency_param?(param)
+          # A dependency function's own parameters are request parameters
+          # too: FastAPI resolves them for the route.
+          params.concat(dependency_function_params(param, route_path, source, path, base_path, depth)) if depth < 3
+          next
+        end
 
         default_value = return_literal_value(param.default)
         param_type = infer_parameter_type(param.default) unless param.default.empty?
         if param_type.nil? && !param.type.empty?
-          param_type = param.type
-          param_type = param_type.split("Annotated[", 2)[-1].split(",", 2)[-1] if param_type.includes?("Annotated[")
-          param_type = param_type.split("Union[", 2)[-1] if param_type.includes?("Union[")
-          param_type = infer_parameter_type(param_type, true)
+          # `payload: dict[str, Any]` / `tags: list[str]` with no `Query()`
+          # is a body field: only the outer type decides, not its `str`.
+          if fastapi_peeled_type(param.type).try(&.matches?(BODY_CONTAINER_TYPE_RE)) && !param.type.matches?(LOCATION_MARKER_RE)
+            param_type = "json"
+          else
+            param_type = param.type
+            param_type = param_type.split("Annotated[", 2)[-1].split(",", 2)[-1] if param_type.includes?("Annotated[")
+            param_type = param_type.split("Union[", 2)[-1] if param_type.includes?("Union[")
+            param_type = infer_parameter_type(param_type, true)
+          end
         else
           param_type = "query" if param_type.nil?
         end
 
-        model = fastapi_model_name(param.type)
+        model = fastapi_model_name(param.type, qualified: true)
 
-        # A lone `Body()` model is the request body itself; `embed=True`
-        # nests it under the parameter name instead.
-        if param_type == "json" && model && !fastapi_param_declaration(param).matches?(BODY_EMBED_RE)
-          fields = model_params_for(model, param.name, source, import_modules)
+        # `q: Annotated[FilterModel, Query()]` (likewise `Header()` /
+        # `Cookie()` / `Form()`): a parameter model, whose fields each
+        # arrive there.
+        if model && (location = param_type) && location.in?(%w[query header cookie form]) && !fastapi_param_declaration(param).empty?
+          fields = model_params_for(model, param.name, source, path, base_path, location)
           unless fields.empty?
             params.concat(fields)
             next
           end
         end
 
-        if param_type.nil?
-          next unless model
-          if model.in?(%w[Request dict])
-            function_codeblock = parse_code_block(codelines[def_line..])
-            next if function_codeblock.nil?
-            params.concat(find_dictionary_params(function_codeblock, FunctionParameter.new(param.name, model, param.default)))
-          else
-            params.concat(model_params_for(model, param.name, source, import_modules))
+        fields = [] of Param
+        if param_type.nil? && model == "Request"
+          if block = parse_code_block(codelines[def_line..])
+            params.concat(find_dictionary_params(block, FunctionParameter.new(param.name, "Request", param.default)))
           end
-        else
-          params << Param.new(fastapi_wire_name(param, param_type), default_value, param_type)
+          next
+        elsif (param_type.nil? || param_type == "json") && fastapi_peeled_type(param.type).try(&.matches?(DICT_BODY_TYPE_RE))
+          param_type = "json"
+          if block = parse_code_block(codelines[def_line..])
+            fields = find_dictionary_params(block, FunctionParameter.new(param.name, "dict", param.default))
+          end
+        elsif model && (param_type.nil? || param_type == "json")
+          fields = model_params_for(model, param.name, source, path, base_path)
+          if fields.any? { |field| field.param_type == "json" }
+            param_type = "json"
+          elsif !fields.empty? && param_type.nil?
+            params.concat(fields) # A string Enum is a query parameter.
+            next
+          elsif unresolved_body_model?(model, source, path, base_path)
+            param_type = "json"
+            fields = [opaque_model_body(model)]
+          elsif param_type.nil?
+            next unless fastapi_query_value_type?(model, source, path, base_path)
+            param_type = "query"
+          else
+            fields.clear
+          end
+        elsif param_type.nil?
+          if peeled = fastapi_peeled_type(param.type)
+            next unless peeled.matches?(QUERY_VALUE_TYPE_RE)
+            param_type = "query"
+          else
+            # An unclassified union may include a body model.
+            param_type = "json"
+            fields = [opaque_model_body(param.type)]
+          end
         end
+
+        result = Param.new(fastapi_wire_name(param, param_type), default_value, param_type)
+        if param_type == "json"
+          embedded = fastapi_param_declaration(param).matches?(BODY_EMBED_RE)
+          bodies[params.size] = embedded ? [] of Param : fields
+          if fields.any? { |field| field.schema || !field.required.nil? }
+            result.schema = ParamSchema.new("object", properties: fields)
+          end
+        end
+        result.schema ||= fastapi_annotation_schema(param.type, source, path, base_path, [] of Tuple(::String?, ::String))
+        result.required = python_input_required(param.default) if result.schema
+        params << result
       end
 
+      if bodies.size == 1 && params.none? { |param| param.param_type == "form" }
+        index, fields = bodies.first
+        params[index, 1] = fields unless fields.empty?
+      end
       params
     end
 
-    private def fastapi_path_param_names(route_path : ::String) : Array(::String)
-      names = [] of ::String
-      route_path.scan(PATH_PARAM_REGEX) do |match|
-        names << match[1] unless names.includes?(match[1])
+    NON_BODY_MODULES = %w[typing typing_extensions uuid datetime decimal enum pathlib ipaddress fastapi starlette pydantic]
+    # Classes FastAPI injects instead of reading from the request.
+    INJECTED_TYPES      = %w[Request Response BackgroundTasks SecurityScopes HTTPConnection WebSocket]
+    ENUM_BASE_RE        = /(?:\A|\.)(?:\w*Enum|IntFlag|Flag)\z/
+    QUERY_VALUE_TYPE_RE = /\A(?:(?:typing(?:_extensions)?\.)?Literal\[|(?:pydantic\.)?con(?:int|float|str|decimal|date|bytes)\()/
+
+    @query_value_types = Hash(Tuple(::String, ::String, ::String), Bool).new
+
+    # Whether a model-less annotation that yields no body fields is a value
+    # FastAPI reads from the query: an unresolved name (`UUID`, `date`,
+    # `PositiveInt`, a stdlib-qualified `datetime.date`) or a project Enum.
+    # Enum detection checks direct base names. Indirect inheritance through a project class is
+    # unsupported.
+    private def fastapi_query_value_type?(model : ::String, source : ::String, path : ::String, base_path : ::String) : Bool
+      @query_value_types.fetch({model, path, base_path}) do
+        receiver, _, name = model.rpartition('.')
+        @query_value_types[{model, path, base_path}] = if INJECTED_TYPES.includes?(name)
+                                                         false
+                                                       elsif resolved = resolve_model_reference(model, source, path, base_path)
+                                                         class_name, class_source, _ = resolved
+                                                         header = class_source.match(/^[ \t]*class[ \t]+#{Regex.escape(class_name)}[ \t]*\(([^)]*)\)/m)
+                                                         !!header && split_python_top_level(header[1], ',').any?(&.strip.matches?(ENUM_BASE_RE))
+                                                       else
+                                                         receiver.empty? || NON_BODY_MODULES.includes?(receiver.split('.').first)
+                                                       end
       end
-      names
     end
 
-    private def normalize_fastapi_path_params(route_path : ::String) : ::String
-      route_path.gsub(TYPED_PATH_PARAM_REGEX) { |_| "{#{$~[1]}}" }
+    @imported_packages = Hash(::String, Hash(::String, ::String)).new
+
+    # Names as bound in the handler module, including imports whose files
+    # are outside the scan. A relative import belongs to the project.
+    private def imported_packages(path : ::String, source : ::String) : Hash(::String, ::String)
+      @imported_packages[path] ||= begin
+        packages = Hash(::String, ::String).new
+        Noir::ImportGraph::Python.each_import_statement(source) do |from, names|
+          names.split(',').each do |spec|
+            original, _, renamed = spec.strip.partition(/\s+as\s+/)
+            next if original.empty? || original == "*"
+            local = renamed.empty? ? original : renamed
+            packages[local] = (from.empty? ? original : from).split('.').first
+          end
+        end
+        packages
+      end
+    end
+
+    private def unresolved_body_model?(model : ::String, source : ::String, path : ::String,
+                                       base_path : ::String) : Bool
+      if resolve_model_reference(model, source, path, base_path)
+        return !fastapi_query_value_type?(model, source, path, base_path)
+      end
+      receiver, _, name = model.rpartition('.')
+      return false if INJECTED_TYPES.includes?(name)
+      packages = imported_packages(path, source)
+      if package = packages[receiver.empty? ? name : receiver]?
+        return !NON_BODY_MODULES.includes?(package)
+      end
+      # An unavailable class annotation can also come from a star import.
+      name.matches?(/\A[A-Z]/) && !NON_BODY_MODULES.includes?(receiver.split('.').first)
+    end
+
+    private def opaque_model_body(model : ::String) : Param
+      Param.new("body", "", "json").tap do |body|
+        body.add_tag(Tag.new("unresolved", "Could not resolve body fields for #{model}", "analyzer"))
+      end
     end
 
     private def fastapi_dependency_param?(param : FunctionParameter) : Bool
@@ -1165,6 +1884,88 @@ module Analyzer::Python
       parts
     end
 
+    # This marker only travels inside a prefix expression (including + and
+    # f-strings). Strip it before joining URLs or comparing router mounts.
+    ENV_DEFAULT = "\u{FDD2}"
+
+    @prefix_declarations = Hash(::String, Noir::PythonDeclarations::Scope).new
+
+    private def environment_attribute(source, expression, module_member = false) : ::String?
+      return unless source.includes?("getenv") || source.includes?("environ") || source.includes?("BaseSettings")
+      scope = @prefix_declarations[source] ||= Noir::PythonDeclarations.parse(source)
+      scope.environment_attribute(expression, module_member).try { |value| "#{ENV_DEFAULT}#{value}" }
+    end
+
+    private def class_environment_attribute(source, class_name, name) : ::String?
+      scope = @prefix_declarations[source] ||= Noir::PythonDeclarations.parse(source)
+      scope.class_environment_default(class_name, name).try { |value| "#{ENV_DEFAULT}#{value}" }
+    end
+
+    private def router_prefix(expression, source, import_modules, keep_leading_literal = false) : Router
+      if value = resolve_string_expression(expression, source, import_modules, prefix: true)
+        return Router.new(value) unless value.includes?(ENV_DEFAULT)
+        path = value.gsub(ENV_DEFAULT, "")
+        return Router.new(path, guessed: true) if path.empty? || path.starts_with?('/')
+      end
+      tail = unread_prefix_tail(expression, source, import_modules)
+      tail ||= expression.match(/^['"]([^'"]*)['"]/).try(&.[1]) if keep_leading_literal
+      Router.new("#{Router::UNREAD_PREFIX}#{tail}")
+    end
+
+    # Only retain a final slash-rooted literal when every earlier operand is
+    # unread. This leaves a literal followed by a runtime value unchanged.
+    # Only `+` concatenation and simple f-string suffixes are resolved.
+    private def unread_prefix_tail(expression : ::String,
+                                   source : ::String,
+                                   import_modules : Hash(::String, Tuple(::String, Int32))) : ::String?
+      if parts = split_python_expression(expression, '+')
+        tail = string_prefix_literal(parts.last) || f_string_prefix_tail(parts.last)
+        return unless tail && tail.starts_with?('/')
+        return unless parts[0...-1].all? { |part| unread_prefix_operand?(part, source, import_modules) }
+        return tail
+      end
+
+      f_string_prefix_tail(expression)
+    end
+
+    private def string_prefix_literal(expression : ::String) : ::String?
+      expression.strip.match(/^([rRuU]*)['"]([^'"]*)['"]$/).try(&.[2])
+    end
+
+    private def f_string_prefix_tail(expression : ::String) : ::String?
+      match = expression.strip.match(/^([rRuUfF]*)(['"])(.*)(['"])$/)
+      return unless match && match[1].downcase.includes?('f') && match[2] == match[4]
+
+      match[3].match(/\A(?:\{[^{}]+\})+(\/[^{}]*)\z/).try(&.[1])
+    end
+
+    private def unread_prefix_operand?(expression : ::String,
+                                       source : ::String,
+                                       import_modules : Hash(::String, Tuple(::String, Int32)),
+                                       depth : Int32 = 0) : Bool
+      return false if depth > 4
+      expr = expression.strip
+      return false if resolve_string_expression(expr, source, import_modules)
+      if parts = split_python_expression(expr, '+')
+        return parts.all? { |part| unread_prefix_operand?(part, source, import_modules, depth + 1) }
+      end
+      if match = expr.match(/^([rRuUfF]*)(['"])(.*)(['"])$/)
+        return match[3].starts_with?("{") if match[1].downcase.includes?('f') && match[2] == match[4]
+        return false
+      end
+      !!expr.match(/^(?:[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\[[^\]]+\])?|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*\()/)
+    end
+
+    private def mark_router_resolution(endpoint : Endpoint, router : Router) : Endpoint
+      endpoint.mark_resolution("registration") if router.registration_unknown?
+      if router.prefix_unresolved?
+        endpoint.mark_resolution("prefix")
+      elsif router.guessed?
+        endpoint.mark_resolution("prefix", Endpoint::RESOLUTION_HEURISTIC)
+      end
+      endpoint
+    end
+
     # Delegates to the shared splitter. `Rules::SHARED_DEPTH_RAW`, not
     # `Rules::PYTHON`: this loop counted `(`, `[` and `{` on ONE depth
     # counter, which is observable on the unbalanced fragments the route
@@ -1173,13 +1974,6 @@ module Analyzer::Python
     # call-site convention, not a splitting rule.
     private def split_python_top_level(input : ::String, delimiter : Char) : Array(::String)
       Noir::TopLevelSplit.split(input, delimiter, Noir::TopLevelSplit::Rules::SHARED_DEPTH_RAW)
-    end
-
-    private def static_route_path(path : ::String) : ::String
-      normalized = path.gsub(/\/+/, "/")
-      normalized = "/#{normalized}" unless normalized.starts_with?("/")
-      normalized = normalized[0...-1] if normalized.ends_with?("/") && normalized != "/"
-      normalized == "/" ? "/*" : "#{normalized}/*"
     end
 
     # The Python identifier a FastAPI handler declares is not always the name
@@ -1242,23 +2036,26 @@ module Analyzer::Python
 
     # Infers the type of the parameter based on its default value or type annotation
     def infer_parameter_type(data : ::String, is_param_type = false) : ::String?
-      if data.matches?(/Cookie/)
+      # Whole names only: a `SigninForm` / `SearchQuery` model is a body,
+      # not `Form()` / `Query()`.
+      if data.matches?(/\bCookie\b/)
         "cookie"
-      elsif data.matches?(/Header/)
+      elsif data.matches?(/\bHeader\b/)
         "header"
-      elsif data.matches?(/Body/)
+      elsif data.matches?(/\bBody\b/)
         "json"
-      elsif data.matches?(/Form/) || data.matches?(/File/)
+      elsif data.matches?(/\b(?:Form|File|UploadFile)\b/)
         "form"
-      elsif data.matches?(/Query/)
+      elsif data.matches?(/\bQuery\b/)
         "query"
-      elsif data.matches?(/WebSocket/)
+      elsif data.matches?(/\bWebSocket\b/)
         "websocket"
+      elsif data.matches?(/\bPath\s*\(/)
+        "path"
       elsif is_param_type
         # default variable type
-        ["str", "int", "float", "bool", "EmailStr"].each do |type|
-          return "query" if data.includes?(type)
-        end
+        # Whole names only: `CreateUserRegistration` is not a `str`.
+        "query" if data.matches?(SCALAR_TYPE_RE)
       end
     end
 
@@ -1268,8 +2065,17 @@ module Analyzer::Python
 
     # The class a parameter annotation names once `Optional[...]`,
     # `Union[X, None]`, `X | None` and `Annotated[X, ...]` are peeled off;
-    # nil when what is left is not a bare identifier.
-    private def fastapi_model_name(type : ::String) : ::String?
+    # nil when what is left is not a bare identifier (with `qualified`,
+    # nor a module-qualified one such as `schemas.Item`).
+    private def fastapi_model_name(type : ::String, qualified : Bool = false) : ::String?
+      fastapi_peeled_type(type).try do |peeled|
+        peeled if VAR_NAME_FULL_RE.matches?(peeled) || (qualified && QUALIFIED_NAME_RE.matches?(peeled))
+      end
+    end
+
+    # The annotation with `Optional[...]`, `Union[X, None]`, `X | None` and
+    # `Annotated[X, ...]` peeled off; nil for a union of several types.
+    private def fastapi_peeled_type(type : ::String) : ::String?
       type = type.strip
       loop do
         if match = type.match(MODEL_TYPE_WRAPPER_RE)
@@ -1280,43 +2086,387 @@ module Analyzer::Python
           type = args.first
         elsif type.includes?('|')
           args = split_python_top_level(type, '|').map(&.strip).reject { |arg| arg == "None" }
-          return unless args.size == 1
+          # `list[A | B]` has its `|` inside brackets: the split hands the
+          # same text back, which is not a bare name and would loop forever.
+          return unless args.size == 1 && args.first != type
           type = args.first
         else
           break
         end
       end
-      type if VAR_NAME_FULL_RE.matches?(type)
+      type
     end
+
+    # Memoised per file: a module with many routes resolves the same model
+    # once per route, and each resolution scans the whole module. Copies are
+    # handed out because a param's tag list is shared between copies.
+    @model_params_memo = Hash(Tuple(::String, ::String, ::String, ::String, ::String), Array(Param)).new
 
     private def model_params_for(model : ::String, param_name : ::String, source : ::String,
-                                 import_modules : Hash(::String, Tuple(::String, Int32))) : Array(Param)
-      if import_modules.has_key?(model)
-        import_module_path = import_modules[model].first
-        return [] of Param if import_module_path.empty?
-        source = read_file_content(import_module_path)
+                                 path : ::String, base_path : ::String, location : ::String = "json") : Array(Param)
+      fields = @model_params_memo[{model, param_name, path, base_path, location}] ||= begin
+        if resolved = resolve_model_reference(model, source, path, base_path)
+          class_name, class_source, class_path = resolved
+          find_base_model_params(class_source, class_name, param_name, path: class_path, base_path: base_path, location: location)
+        elsif location == "json"
+          package_model_fields(model, param_name, source, path)
+        else
+          [] of Param
+        end
       end
-      find_base_model_params(source, model, param_name)
+      fields.map(&.detached_copy)
     end
 
-    # Finds the parameters for a base model class, base classes declared in
-    # the same source first (Pydantic orders inherited fields that way).
-    def find_base_model_params(source : ::String, class_name : ::String, param_name : ::String,
-                               visited : Set(::String) = Set(::String).new) : Array(Param)
+    # When several unrelated roots can supply the import, keep the union
+    # of their fields and mark only the claims the definitions disagree on.
+    private def package_model_fields(model : ::String, param_name : ::String, source : ::String, path : ::String) : Array(Param)
+      receiver, _, attribute = model.rpartition('.')
+      local = receiver.empty? ? model : receiver
+      package = imported_packages(path, source)[local]? || return [] of Param
+      candidates = [] of Array(Param)
+      roots_for_package(package, path, allow_ambiguous: true).each do |root|
+        symbol = Noir::ImportGraph::Python.find_imported_symbols(root, path, source)[local]?
+        next unless symbol
+        file, original = symbol
+        name = receiver.empty? ? original : attribute
+        next if name.empty? || (!receiver.empty? && !original.empty?)
+        next unless site = model_site(name, read_file_content(file), file, root)
+        fields = find_base_model_params(site[0], name, param_name, path: site[1], base_path: root)
+        return fields if Noir::PathScope.under_root?(path, root)
+        candidates << fields
+      end
+      return candidates.first if candidates.size == 1
+
+      candidates.flatten.group_by { |field| {field.name, field.param_type} }.map do |_, variants|
+        field = variants.first
+        defaults_differ = variants.any? { |variant| variant.value != field.value }
+        if variants.size < candidates.size || defaults_differ
+          field.value = "" if defaults_differ
+          field.add_tag(Tag.new("unresolved", "Candidate definitions of #{model} differ on this field", "analyzer"))
+        end
+        field
+      end
+    end
+
+    QUALIFIED_NAME_RE = /^#{PYTHON_VAR_NAME_REGEX}(?:\.#{PYTHON_VAR_NAME_REGEX})+$/
+
+    # `{class name, source, file}` for a model as `path` names it: a bare
+    # name, an import alias (`from .base import Item as BaseItem`), or a
+    # module-qualified name (`schemas.Item`, `import app.schemas as s` then
+    # `s.Item`). A generic subscript (`Page[Item]`) is dropped.
+    @model_references = Hash(Tuple(::String, ::String, ::String), Tuple(::String, ::String, ::String)?).new
+
+    # Memoised per file like `model_params_for`.
+    private def resolve_model_reference(reference : ::String, source : ::String, path : ::String,
+                                        base_path : ::String) : Tuple(::String, ::String, ::String)?
+      @model_references.fetch({reference, path, base_path}) do
+        @model_references[{reference, path, base_path}] = uncached_model_reference(reference, source, path, base_path)
+      end
+    end
+
+    private def uncached_model_reference(reference : ::String, source : ::String, path : ::String,
+                                         base_path : ::String) : Tuple(::String, ::String, ::String)?
+      name = reference.strip.sub(/\[.*\]\z/m, "").strip
+      if VAR_NAME_FULL_RE.matches?(name)
+        if site = model_site(name, source, path, base_path)
+          return {name, site[0], site[1]}
+        end
+      elsif !QUALIFIED_NAME_RE.matches?(name)
+        return
+      end
+
+      receiver, _, attribute = name.rpartition('.')
+      [base_path, File.dirname(path)].uniq!.each do |root|
+        symbol = Noir::ImportGraph::Python.find_imported_symbols(root, path, source)[receiver.empty? ? name : receiver]?
+        next if symbol.nil? || symbol[0].empty? || symbol[0] == path
+        # A bare name must be an alias of another class; a qualified one
+        # must start at a module.
+        class_name = receiver.empty? ? symbol[1] : (symbol[1].empty? ? attribute : nil)
+        next if class_name.nil? || class_name.empty? || (receiver.empty? && class_name == name)
+        if site = model_site(class_name, read_file_content(symbol[0]), symbol[0], base_path)
+          return {class_name, site[0], site[1]}
+        end
+      end
+      nil
+    end
+
+    SCALAR_TYPE_RE = /\b(?:str|int|float|bool|EmailStr)\b/
+    # A bare `dict` keeps reading the keys the handler takes from it.
+    BODY_CONTAINER_TYPE_RE = /\A(?:typing\.)?(?:dict\[|(?:Dict|list|List|set|Set|frozenset|FrozenSet|tuple|Tuple|Sequence)(?:\[|\z))/
+    DICT_BODY_TYPE_RE      = /\A(?:typing\.)?(?:dict|Dict)(?:\[|\z)/
+    LOCATION_MARKER_RE     = /\b(?:Query|Header|Cookie|Body|Form|File|UploadFile|Path|WebSocket|Depends|Security)\b/
+    STAR_IMPORT_RE         = /^from\s+([\w.]+)\s+import\s+\*/m
+    ALIAS_GENERATOR_RE     = /\balias_generator\s*=\s*([\w.]+)/
+    DEPENDS_EMPTY_RE       = /\bDepends\s*\(\s*\)/
+    DEPENDS_CLASS_RE       = /\bDepends\s*\(\s*([A-Z]\w*)\s*\)/
+    INIT_DEF_RE            = /^\s+(?:async\s+)?def\s+__init__\s*\(/
+
+    # `{source, file}` declaring `class model`, as named from `path`: the
+    # same file, else the module it is imported from, following package
+    # re-exports (`from .auth import Model`, `from .auth import *` in an
+    # `__init__.py`).
+    #
+    # With `function`, the same for a top-level `def model`.
+    private def model_site(model : ::String, source : ::String, path : ::String, base_path : ::String,
+                           depth : Int32 = 0, function : Bool = false, defined : Regex? = nil) : Tuple(::String, ::String)?
+      escaped = Regex.escape(model)
+      defined ||= function ? /^(?:async\s+)?def\s+#{escaped}\s*\(/m : /^\s*class\s+#{escaped}\s*[(:]/m
+      return {source, path} if source.matches?(defined)
+      return if depth > 5
+      if (info = fastapi_import(model, path, source, base_path)) && info[0] != path
+        return model_site(model, read_file_content(info[0]), info[0], base_path, depth + 1, function, defined)
+      end
+      source.scan(STAR_IMPORT_RE) do |m|
+        target = Noir::ImportGraph::Python.find_imported_symbols(base_path, path, "from #{m[1]} import #{model}")[model]?
+        next if target.nil? || target[0].empty? || target[0] == path
+        if found = model_site(model, read_file_content(target[0]), target[0], base_path, depth + 1, function, defined)
+          return found
+        end
+      end
+      # A dependency defined inside an app factory (`def create_app():`).
+      # A nested function matches by name anywhere in the route's file, regardless of its enclosing
+      # scope.
+      return {source, path} if function && depth == 0 && source.matches?(/^\s+(?:async\s+)?def\s+#{escaped}\s*\(/m)
+      nil
+    end
+
+    @annotated_aliases = Hash(Tuple(::String, ::String), Tuple(::String, ::String, ::String)?).new
+
+    # The `Annotated[...]` expression a module-level alias names
+    # (`CommonParameters = Annotated[dict, Depends(f)]`, possibly over
+    # several lines), with the source and path of the file assigning it,
+    # followed through imports.
+    private def annotated_alias(name : ::String, source : ::String, path : ::String,
+                                base_path : ::String) : Tuple(::String, ::String, ::String)?
+      @annotated_aliases.fetch({path, name}) do
+        receiver, _, attribute = name.rpartition('.')
+        unless receiver.empty?
+          info = fastapi_import(receiver, path, source, base_path)
+          return @annotated_aliases[{path, name}] = info.try do |file, _|
+            annotated_alias(attribute, read_file_content(file), file, base_path)
+          end
+        end
+        defined = /^#{Regex.escape(name)}\s*(?::[^=\n]+)?=\s*(?:[A-Za-z_]\w*\.)?Annotated\s*\[/m
+        @annotated_aliases[{path, name}] = if site = model_site(name, source, path, base_path, defined: defined)
+                                             fold_python_continuations(site[0].split("\n")).find(&.matches?(defined)).try do |line|
+                                               {line.split('=', 2)[1].strip, site[0], site[1]}
+                                             end
+                                           end
+      end
+    end
+
+    DEPENDS_CALLEE_RE = /\b(?:Depends|Security)\s*\(\s*(?:dependency\s*=\s*)?(#{PYTHON_VAR_NAME_REGEX}(?:\.#{PYTHON_VAR_NAME_REGEX})?)\s*[,)]/
+
+    # The request parameters of the function a `Depends(func)` /
+    # `Depends(module.func)` parameter calls, read from its definition.
+    private def dependency_function_params(param : FunctionParameter, route_path : ::String, source : ::String,
+                                           path : ::String, base_path : ::String, depth : Int32) : Array(Param)
+      callee = param.default.match(DEPENDS_CALLEE_RE).try(&.[1]) || param.type.match(DEPENDS_CALLEE_RE).try(&.[1])
+      return [] of Param unless callee
+      dependency_callee_params(callee, route_path, source, path, base_path, depth)
+    end
+
+    # The request parameters of the dependencies a route decorator lists in
+    # `dependencies=[...]`: FastAPI resolves them for the route like a
+    # parameter's `Depends(...)`. An item may be a name bound to one in the
+    # same file (`internal = Depends(require_internal)`).
+    private def decorator_dependency_params(decorator : ::String, route_path : ::String, source : ::String,
+                                            path : ::String, base_path : ::String) : Array(Param)
       params = [] of Param
-      return params unless visited.add?(class_name)
+      list = extract_python_keyword_expression(decorator, "dependencies") || return params
+      list = list.strip
+      return params unless list.starts_with?('[') && list.ends_with?(']')
+      split_python_arguments(list[1...-1]).each do |item|
+        item = item.strip
+        callee = item.match(DEPENDS_CALLEE_RE).try(&.[1])
+        if callee.nil? && item.matches?(VAR_NAME_FULL_RE)
+          callee = source.match(/^[ \t]*#{Regex.escape(item)}[ \t]*(?::[^=\n]+)?=[ \t]*([^\n]*)/m).try(&.[1].match(DEPENDS_CALLEE_RE)).try(&.[1])
+        end
+        params.concat(dependency_callee_params(callee, route_path, source, path, base_path, 0)) if callee
+      end
+      params
+    end
+
+    # Memoised like `model_params_for`; the route only matters through the
+    # path parameter names, which are left out of the result.
+    @dependency_params_memo = Hash(Tuple(::String, ::String, ::String, Int32, Array(::String)), Array(Param)).new
+
+    private def dependency_callee_params(callee : ::String, route_path : ::String, source : ::String,
+                                         path : ::String, base_path : ::String, depth : Int32) : Array(Param)
+      key = {callee, path, base_path, depth, Noir::URLPath.names(route_path, Noir::URLPath::BRACE_CONVERTER).uniq!}
+      (@dependency_params_memo[key] ||= uncached_dependency_callee_params(callee, route_path, source, path, base_path, depth)).map(&.detached_copy)
+    end
+
+    private def uncached_dependency_callee_params(callee : ::String, route_path : ::String, source : ::String,
+                                                  path : ::String, base_path : ::String, depth : Int32) : Array(Param)
+      module_name, _, name = callee.rpartition('.')
+      site = if module_name.empty?
+               model_site(name, source, path, base_path, function: true)
+             elsif info = fastapi_import(module_name, path, source, base_path)
+               model_site(name, read_file_content(info[0]), info[0], base_path, function: true)
+             end
+      return [] of Param unless site
+      lines = site[0].split("\n")
+      def_re = /^(?:async\s+)?def\s+#{Regex.escape(name)}\s*\(/
+      nested_re = /^\s+(?:async\s+)?def\s+#{Regex.escape(name)}\s*\(/
+      return [] of Param unless def_idx = lines.index(&.matches?(def_re)) || lines.index(&.matches?(nested_re))
+      imports = find_fastapi_imported_modules(base_path, site[1], site[0])
+      extract_fastapi_handler_params(lines, def_idx, route_path, site[0], imports, site[1], base_path, depth + 1)
+    end
+
+    CLASS_HEADER_RE          = /^(\s*)class\s+(#{PYTHON_VAR_NAME_REGEX})\s*(?:\(([^)]*)\))?\s*:/
+    CLASS_DEPENDENCY_ATTR_RE = /^\s*#{PYTHON_VAR_NAME_REGEX}\s*(?::[^=]+)?=\s*(?:Depends|Security)\s*\(/
+
+    # Request parameters a class-based view (`@cbv(router)`, a project
+    # `@controller(router)`) injects into its route method at `index`:
+    # the dependencies its class and in-project bases declare as
+    # `name: T = Depends(...)` attributes, a subclass attribute shadowing a
+    # base one of the same name.
+    private def class_view_params(codelines : Array(::String), index : Int32, route_path : ::String,
+                                  source : ::String, path : ::String, base_path : ::String) : Array(Param)
+      params = [] of Param
+      indent = codelines[index].size - codelines[index].lstrip.size
+      return params if indent == 0
+      class_idx = nil
+      (index - 1).downto(0) do |idx|
+        stripped = codelines[idx].lstrip
+        next if stripped.empty? || stripped.starts_with?('#')
+        next if codelines[idx].size - stripped.size >= indent
+        class_idx = idx if codelines[idx].matches?(CLASS_HEADER_RE)
+        break
+      end
+      return params unless class_idx
+      attrs = [] of Tuple(::String, ::String, ::String)
+      collect_class_view_attrs(codelines, class_idx, source, path, base_path, attrs, Set(::String).new)
+      attrs.each do |_, statement, file|
+        file_source = file == path ? source : read_file_content(file)
+        imports = find_fastapi_imported_modules(base_path, file, file_source)
+        extract_fastapi_handler_params(["def _(#{statement}):"], 0, route_path, file_source, imports, file, base_path, 1).each do |param|
+          params << param unless params.any? { |known| known.name == param.name && known.param_type == param.param_type }
+        end
+      end
+      params
+    end
+
+    private def collect_class_view_attrs(lines : Array(::String), class_idx : Int32, source : ::String, path : ::String,
+                                         base_path : ::String, attrs : Array(Tuple(::String, ::String, ::String)),
+                                         seen : Set(::String))
+      header = lines[class_idx].match(CLASS_HEADER_RE) || return
+      return if seen.size > 12 || !seen.add?("#{path}\0#{header[2]}")
+      class_indent = header[1].size
+      body_indent = nil
+      ((class_idx + 1)...lines.size).each do |idx|
+        stripped = lines[idx].lstrip
+        next if stripped.empty? || stripped.starts_with?('#')
+        line_indent = lines[idx].size - stripped.size
+        break if line_indent <= class_indent
+        body_indent ||= line_indent
+        next unless line_indent == body_indent && stripped.matches?(CLASS_DEPENDENCY_ATTR_RE)
+        statement = strip_python_comment(stripped).strip
+        name = statement.split(/[\s:=]/, 2)[0]
+        attrs << {name, statement, path} unless attrs.any? { |attr| attr[0] == name }
+      end
+      (header[3]? || "").split(',').each do |base|
+        base = base.strip.sub(/\[.*\z/m, "")
+        next unless VAR_NAME_FULL_RE.matches?(base)
+        next unless site = model_site(base, source, path, base_path)
+        base_lines = site[0].split("\n")
+        next unless base_idx = base_lines.index(&.matches?(/^\s*class\s+#{Regex.escape(base)}\s*[(:]/))
+        collect_class_view_attrs(base_lines, base_idx, site[0], site[1], base_path, attrs, seen)
+      end
+    end
+
+    # The class a `Depends()` / `Depends(Class)` parameter instantiates.
+    private def fastapi_class_dependency(param : FunctionParameter) : ::String?
+      [param.default, param.type].each do |expression|
+        next unless expression.includes?("Depends")
+        if expression.matches?(DEPENDS_EMPTY_RE)
+          annotated = param.type.includes?("Depends") ? param.type.sub(/,\s*Depends\s*\(\s*\)\s*\]\s*\z/, "]") : param.type
+          return fastapi_model_name(annotated)
+        elsif m = expression.match(DEPENDS_CLASS_RE)
+          return m[1]
+        end
+      end
+      nil
+    end
+
+    # What a class dependency reads from the request: its `__init__`
+    # parameters, resolved like a handler's, or — without one — a Pydantic
+    # model's fields as query parameters.
+    private def class_dependency_params(class_name : ::String, site : Tuple(::String, ::String),
+                                        base_path : ::String, depth : Int32) : Array(Param)
+      source, file = site
+      lines = source.split("\n")
+      class_idx = lines.index(&.matches?(/^\s*class\s+#{Regex.escape(class_name)}\s*[(:]/)) || return [] of Param
+      class_indent = lines[class_idx].size - lines[class_idx].lstrip.size
+      ((class_idx + 1)...lines.size).each do |idx|
+        line = lines[idx]
+        stripped = line.lstrip
+        next if stripped.empty? || stripped.starts_with?('#')
+        break if line.size - stripped.size <= class_indent
+        if line.matches?(INIT_DEF_RE)
+          imports = find_fastapi_imported_modules(base_path, file, source)
+          return extract_fastapi_handler_params(lines, idx, "", source, imports, file, base_path, depth + 1)
+        end
+      end
+      find_base_model_params(source, class_name, class_name, path: file, base_path: base_path, location: "query")
+    end
+
+    # Finds the parameters for a base model class, base classes first
+    # (Pydantic orders inherited fields that way): those declared in the
+    # same source, else, given `path`, where the source imports them from.
+    # Field names follow an inherited `alias_generator` named for camelCase
+    # unless a `Field(alias=...)` names the field itself.
+    def find_base_model_params(source : ::String, class_name : ::String, param_name : ::String,
+                               visited : Set(::String) = Set(::String).new,
+                               path : ::String? = nil, base_path : ::String? = nil,
+                               location : ::String = "json", schema_ancestors = [] of Tuple(::String?, ::String)) : Array(Param)
+      fields = [] of ModelField
+      result = collect_model_fields(source, class_name, param_name, visited, path, base_path, fields)
+      return result if result.is_a?(Array(Param))
+      camel = result
+      ancestors = schema_ancestors + [{path, class_name}]
+      fields.map do |field|
+        name = field.name
+        name = name.split('_').map_with_index { |part, i| i == 0 ? part : part.capitalize }.join if camel && !field.explicit_alias
+        param = Param.new(name, return_literal_value(field.default), location)
+        param.schema = fastapi_annotation_schema(field.type_hint, field.source, field.path, base_path, ancestors)
+        param.required = python_input_required(field.default)
+        param
+      end
+    end
+
+    private record ModelField, name : ::String, explicit_alias : Bool, type_hint : ::String,
+      default : ::String, source : ::String, path : ::String?
+
+    # Fills `fields` with input declarations for
+    # `class_name` and its bases, returning whether an alias generator
+    # camelizes them (nil when none is set), or the enum shortcut params.
+    private def collect_model_fields(source : ::String, class_name : ::String, param_name : ::String,
+                                     visited : Set(::String), path : ::String?, base_path : ::String?,
+                                     fields : Array(ModelField)) : Bool? | Array(Param)
+      return unless visited.add?("#{path}\u{0}#{class_name}")
       class_codeblock = parse_code_block(source, /\s*class\s*#{class_name}\s*\(/)
-      return params if class_codeblock.nil?
+      return if class_codeblock.nil?
 
       lines = class_codeblock.split("\n")
       bases = lines[0].split("(", 2)[-1].split(")")[0]
       if bases.match(/(\b)*str,\s*(enum\.){0,1}Enum(\b)*/)
         return [Param.new(param_name.strip, "", "query")]
       end
+      camel = nil.as(Bool?)
       split_python_top_level(bases, ',').each do |base|
-        base = base.strip
-        next if base == "BaseModel" || !VAR_NAME_FULL_RE.matches?(base)
-        params.concat(find_base_model_params(source, base, param_name, visited))
+        # `Page[T]` inherits `Page`'s fields; `metaclass=...` is no base.
+        base = base.strip.sub(/\[.*\]\z/m, "").strip
+        next if base.in?("BaseModel", "pydantic.BaseModel") || base.includes?('=')
+        base_source = source
+        base_file = path
+        unless VAR_NAME_FULL_RE.matches?(base) && source.matches?(/^\s*class\s+#{Regex.escape(base)}\s*\(/m)
+          next unless path && base_path && (resolved = resolve_model_reference(base, source, path, base_path))
+          base, base_source, base_file = resolved
+        end
+        inherited = collect_model_fields(base_source, base, param_name, visited, base_file, base_path, fields)
+        camel = inherited if inherited.is_a?(Bool)
       end
 
       in_docstring = Helper.docstring_line_flags(lines)
@@ -1327,50 +2477,116 @@ module Analyzer::Python
         stripped = line.lstrip
         next if stripped.empty? || stripped.starts_with?('#')
         body_indent ||= line.size - stripped.size
-        next unless line.size - stripped.size == body_indent && stripped.matches?(MODEL_FIELD_LINE_RE)
+        next unless line.size - stripped.size == body_indent
+        if generator = stripped.match(ALIAS_GENERATOR_RE)
+          camel = generator[1].downcase.includes?("camel")
+        end
+        next unless stripped.matches?(MODEL_FIELD_LINE_RE)
 
         field = parse_function_def(["def _(#{strip_python_comment(stripped)}):"], 0).try(&.params.first?)
         next if field.nil? || field.type.empty? || field.type.starts_with?("ClassVar")
 
         name = model_field_wire_name(field.name, field.default)
-        params.reject! { |existing| existing.name == name }
-        params << Param.new(name, return_literal_value(field.default), "json")
+        fields.reject! { |existing| existing.name == name }
+        fields << ModelField.new(name, name != field.name, field.type, field.default, source, path)
       end
 
-      params
+      camel
+    end
+
+    private def fastapi_scalar_schema(type_hint : ::String) : ParamSchema?
+      return unless type = fastapi_peeled_type(type_hint)
+      data_type = case type
+                  when "str"   then "string"
+                  when "bool"  then "boolean"
+                  when "int"   then "integer"
+                  when "float" then "number"
+                  end
+      ParamSchema.new(data_type) if data_type
+    end
+
+    private def fastapi_annotation_schema(type_hint : ::String, source : ::String, path : ::String?,
+                                          base_path : ::String?, ancestors : Array(Tuple(::String?, ::String)), depth = 0) : ParamSchema?
+      if scalar = fastapi_scalar_schema(type_hint)
+        return scalar
+      end
+      return if ancestors.size + depth >= 8
+      type = fastapi_peeled_type(type_hint) || type_hint.strip
+      if array = type.match(/\A(?:typing\.)?(?:list|List|set|Set|frozenset|FrozenSet|Sequence|tuple|Tuple)\[(.+)\]\z/m)
+        arguments = split_python_top_level(array[1], ',').map(&.strip).reject(&.empty?)
+        item_type = arguments.first?
+        tuple_type = type.matches?(/\A(?:typing\.)?(?:tuple|Tuple)\[/)
+        homogeneous = arguments.size <= 1 || (arguments.size == 2 && arguments.last? == "...")
+        items = if item_type && (!tuple_type || homogeneous)
+                  fastapi_annotation_schema(item_type, source, path, base_path, ancestors, depth + 1)
+                end
+        return ParamSchema.new("array", items: items)
+      end
+      if literal = type.match(/\A(?:typing(?:_extensions)?\.)?Literal\[(.+)\]\z/m)
+        return fastapi_literal_schema(literal[1])
+      end
+      return ParamSchema.new("object") if type.matches?(DICT_BODY_TYPE_RE)
+      return unless path && base_path && (reference = fastapi_model_name(type, qualified: true))
+      return unless resolved = resolve_model_reference(reference, source, path, base_path)
+      model, model_source, model_path = resolved
+      return if ancestors.includes?({model_path, model})
+
+      fields = find_base_model_params(model_source, model, model, path: model_path, base_path: base_path, schema_ancestors: ancestors)
+      return if fields.empty? || fields.any? { |field| field.request_type != "json" }
+      ParamSchema.new("object", properties: fields)
+    end
+
+    private def fastapi_literal_schema(arguments : ::String) : ParamSchema?
+      values = [] of ParamSchema::Scalar
+      split_python_top_level(arguments, ',').each do |argument|
+        token = argument.strip
+        next if token.empty?
+        if quote = token.match(/\A(?:"([^"\\]*)"|'([^'\\]*)')\z/m)
+          values << (quote[1]? || quote[2])
+        elsif token.in?("True", "False")
+          values << (token == "True")
+        elsif number = token.to_i64?
+          values << number
+        elsif (number = token.to_f64?) && number.finite?
+          values << number
+        else
+          return
+        end
+      end
+
+      return if values.empty?
+      data_type = if values.all?(::String)
+                    "string"
+                  elsif values.all?(Bool)
+                    "boolean"
+                  elsif values.all?(Int64)
+                    "integer"
+                  elsif values.all? { |value| value.is_a?(Int64 | Float64) }
+                    "number"
+                  end
+      ParamSchema.new(data_type, enum_values: values) if data_type
+    end
+
+    private def python_input_required(expression : ::String) : Bool
+      default = expression.strip
+      if call = default.match(/\A(?:[\w.]+\.)?(?:Field|Body|Form|Query|Header|Cookie|Path)\((.*)\)\z/m)
+        arguments = split_python_top_level(call[1], ',')
+        return false if arguments.any?(&.matches?(/^\s*default_factory\s*=/))
+        keyword = arguments.find(&.matches?(/^\s*default\s*=/))
+        return python_input_required(keyword.split('=', 2)[1]) if keyword
+
+        first = arguments.first?.try(&.strip)
+        return true if first.nil? || first.matches?(/\A\w+\s*=/)
+        default = first
+      end
+      default.in?("", "...", "Ellipsis")
     end
 
     # Finds parameters in dictionary structures
     def find_dictionary_params(source : ::String, param : FunctionParameter) : Array(Param)
-      new_params = [] of Param
-      json_variable_names = [] of ::String
-      # Comments out: `# request.query_params.get("old")` is not a read.
-      codelines = source.split("\n").map { |line| strip_python_comment(line) }
-      source = codelines.join('\n')
-      if param.type == "Request"
-        # Parse JSON variable names
-        codelines.each do |codeline|
-          next unless codeline.includes?(param.name) && codeline.includes?("json")
-          match = codeline.match /(#{PYTHON_VAR_NAME_REGEX})\s*(?::\s*#{PYTHON_VAR_NAME_REGEX})?\s*=\s*(await\s*){0,1}#{param.name}.json\(\)/
-          json_variable_names << match[1] if !match.nil? && !json_variable_names.includes?(match[1])
-        end
-
-        new_params = find_json_params(codelines, json_variable_names)
-
-        # Starlette `Request` accessors read in the handler body:
-        # `request.query_params.get("q")`, `request.headers["x-token"]`, ...
-        attr_re = @request_attr_regex_cache[param.name] ||=
-          /(?<![\w.])#{Regex.escape(param.name)}\.(query_params|headers|cookies)(?:\[\s*['"]([^'"]+)['"]\s*\]|\.get(?:list)?\(\s*['"]([^'"]+)['"])/
-        source.scan(attr_re) do |m|
-          found = Param.new((m[2]? || m[3]).to_s, "", REQUEST_ATTR_TYPES[m[1]])
-          new_params << found unless new_params.any? { |p| p.name == found.name && p.param_type == found.param_type }
-        end
-      elsif param.type == "dict"
-        json_variable_names << param.name
-        new_params = find_json_params(codelines, json_variable_names)
-      end
-
-      new_params
+      return [] of Param unless param.type.in?("Request", "dict")
+      Noir::TreeSitterPythonRouteExtractor.extract_request_params(source, param.name,
+        dictionary: param.type == "dict").map { |name, type| Param.new(name, "", type) }
     end
 
     # Like `coalesce_decorator_call`, but for the programmatic
@@ -1393,14 +2609,6 @@ module Analyzer::Python
       join_until_python_call_closes(codelines, index, line)
     end
 
-    private def coalesce_constructor_call(codelines : Array(::String),
-                                          index : Int32,
-                                          line : ::String,
-                                          constructor_name : ::String) : ::String
-      return line unless line.includes?(constructor_name) && line.matches?(/\b#{Regex.escape(constructor_name)}\s*\(/)
-      join_until_python_call_closes(codelines, index, line)
-    end
-
     # Extract `methods=[...]` / `methods=("...")` from a FastAPI
     # `@router.api_route(...)` / `@router.route(...)` decorator tail.
     # Returns the upper-cased verbs in declaration order; empty list
@@ -1408,7 +2616,7 @@ module Analyzer::Python
     # back to the verb implied by the attribute name).
     private def extract_declared_methods(extra_params : ::String) : Array(::String)
       methods = [] of ::String
-      list_match = extra_params.match(/methods\s*=\s*[\[(]([^\])]*)[\])]/)
+      list_match = extra_params.match(/methods\s*=\s*[\[(]([^\])]*)[\])]/) || extra_params.match(/methods\s*=\s*\{([^}]*)\}/)
       if list_match
         list_match[1].scan(/['"]([A-Za-z]+)['"]/) do |m|
           methods << m[1].upcase
@@ -1435,19 +2643,72 @@ module Analyzer::Python
 
   # Router class for handling URL prefix joining
   class Router
+    UNREAD_PREFIX = "\u{FDD0}"
+
+    # Source line ranges a router's routes must sit in.
+    alias Scope = Array(Range(Int32, Int32))
+
     property prefix : ::String
     # Effective prefixes this router is served under, one per inclusion
     # path from an app (`include_router(r, prefix="/v1")` and again under
-    # "/v2" gives two). Empty when no app includes it.
-    getter mounted_prefixes = [] of ::String
+    # "/v2" gives two), each with the lines it serves (nil for the whole
+    # file). Empty when no app includes it.
+    @mounted = [] of Tuple(::String, Scope?)
 
-    def initialize(@prefix : ::String)
+    @guessed_prefixes = Set(Tuple(::String, Scope?)).new
+    getter? guessed : Bool
+    getter? registration_unknown : Bool
+    # A router a factory function builds is a local of that function:
+    # only the routes declared in its body are its own.
+    getter scope : Scope?
+    # For a module-level router whose name a function also binds locally,
+    # the lines where the name means the module-level router.
+    property module_scope : Scope?
+    # Lines a scoped mount of the same name claims, which a mount of the
+    # file-level router does not serve.
+    @excluded : Scope
+
+    def initialize(@prefix : ::String, @guessed = false, @registration_unknown = false,
+                   @scope : Scope? = nil, @excluded : Scope = Scope.new, @module_scope : Scope? = nil)
+    end
+
+    def mounted_prefixes : Array(::String)
+      @mounted.map(&.[0]).uniq!
+    end
+
+    # An exact include establishes this path even if a second alias was guessed.
+    def add_mount(prefix : ::String, guessed : Bool, scope : Scope? = nil)
+      key = {prefix, scope}
+      unless @mounted.includes?(key)
+        @mounted << key
+        @guessed_prefixes << key if guessed
+      end
+      @guessed_prefixes.delete(key) unless guessed
     end
 
     # One router per mounted prefix, or itself when never included.
     def mounts : Array(Router)
-      return [self] if @mounted_prefixes.empty?
-      @mounted_prefixes.map { |mounted_prefix| Router.new(mounted_prefix) }
+      module_lines = @module_scope
+      return [Router.new(@prefix, @guessed, registration_unknown: true, module_scope: module_lines)] if @mounted.empty?
+      claimed = @mounted.compact_map(&.[1]).flatten
+      @mounted.map do |key|
+        if scope = key[1]
+          Router.new(key[0], @guessed_prefixes.includes?(key), scope: scope)
+        else
+          Router.new(key[0], @guessed_prefixes.includes?(key), excluded: claimed, module_scope: module_lines)
+        end
+      end
+    end
+
+    # Whether a route declared on line `index` belongs to this mount.
+    def covers?(index : Int32) : Bool
+      return false if (own = @scope) && own.none?(&.includes?(index))
+      return false if (module_lines = @module_scope) && module_lines.none?(&.includes?(index))
+      @excluded.none?(&.includes?(index))
+    end
+
+    def prefix_unresolved? : Bool
+      @prefix.includes?(UNREAD_PREFIX)
     end
 
     def join(url : ::String) : ::String
@@ -1457,12 +2718,19 @@ module Analyzer::Python
       # trailing slash, e.g. `prefix="/items"` + `"/"` → `/items/`.)
       # Without this guard every `""`-path route in a prefixed router
       # surfaced with a spurious trailing slash (fastapi-realworld).
-      return @prefix if url.empty? && !@prefix.empty?
+      compose_router_url(@prefix.gsub(UNREAD_PREFIX, ""), url)
+    end
 
-      url = url[1..] if prefix.ends_with?("/") && url.starts_with?("/")
-      url = "/#{url}" unless prefix.ends_with?("/") || url.starts_with?("/")
+    def join_prefix(url : ::String) : ::String
+      unresolved = prefix_unresolved? || url.includes?(UNREAD_PREFIX)
+      joined = compose_router_url(@prefix.gsub(UNREAD_PREFIX, ""), url.gsub(UNREAD_PREFIX, ""))
+      unresolved ? "#{UNREAD_PREFIX}#{joined}" : joined
+    end
 
-      @prefix + url
+    private def compose_router_url(prefix : ::String, url : ::String) : ::String
+      return prefix if url.empty? && !prefix.empty?
+
+      Noir::URLPath.join(prefix, url, :require_seam)
     end
   end
 end

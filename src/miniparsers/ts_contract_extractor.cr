@@ -21,9 +21,7 @@ module Noir
   # the file so the outer prefix applies, and are then not reported on
   # their own a second time.
   #
-  # ponytail: same-file resolution only; a router assembled from imported
-  # sub-routers reports each one under its own prefix. Follow imports via
-  # `ImportGraph` if that turns out common.
+  # Imported sub-routers keep their own prefixes because resolution stays within one file.
   module TSContractExtractor
     extend self
 
@@ -76,15 +74,6 @@ module Noir
       end
     end
 
-    # The JavaScript grammar reads `os.$context<{ a: B }>()` and
-    # `Schema.Class<User>("User")` as comparisons, which derails the whole
-    # call chain. Blank generic arguments in front of a call, keeping
-    # every line where it was.
-    GENERIC_ARGS = /(?<=[\w$])(?<g><(?:[^<>()\n;]++|(?&g))*>)(?=\s*\()/
-    # `const BASE: string = '/v1'` is an ERROR node to the JS grammar, so the
-    # constant never resolves; the annotation is blanked the same way.
-    DECLARATION_ANNOTATION = /(\b(?:const|let|var)\s+[A-Za-z_$][\w$]*)(\s*:\s*[^=\n]+)=/
-
     # Curried schema classes: `Schema.Class<X>("X")({ ...fields })`.
     SCHEMA_CLASS_CALLS = Set{"Class", "TaggedClass", "TaggedRequest", "TaggedError"}
     # Schema combinators whose argument contributes fields.
@@ -103,8 +92,8 @@ module Noir
 
     # --- ts-rest -----------------------------------------------------------
 
-    def ts_rest(source : String) : Array(Route)
-      extract(source) { |node, ctx| ts_rest_routes(node, "", ctx) }
+    def ts_rest(source : String, path : String = "") : Array(Route)
+      extract(source, path) { |node, ctx| ts_rest_routes(node, "", ctx) }
     end
 
     # `<x>.router({ ... }, { pathPrefix })`. The server-side
@@ -161,8 +150,8 @@ module Noir
 
     # --- oRPC --------------------------------------------------------------
 
-    def orpc(source : String) : Array(Route)
-      extract(source) { |node, ctx| orpc_routes(node, "", ctx) }
+    def orpc(source : String, path : String = "") : Array(Route)
+      extract(source, path) { |node, ctx| orpc_routes(node, "", ctx) }
     end
 
     # A procedure chain carrying `.route({ path })`, in any link order
@@ -230,8 +219,8 @@ module Noir
 
     # --- Effect HttpApi ----------------------------------------------------
 
-    def effect(source : String) : Array(Route)
-      extract(source) { |node, ctx| effect_routes(node, ctx) }
+    def effect(source : String, path : String = "") : Array(Route)
+      extract(source, path) { |node, ctx| effect_routes(node, ctx) }
     end
 
     # `.prefix(p)` applies to the endpoints already added to its receiver,
@@ -310,19 +299,71 @@ module Noir
       end
     end
 
+    # --- @hono/zod-openapi -------------------------------------------------
+
+    HONO_OPENAPI_FIELDS = {"query" => "query", "headers" => "header", "cookies" => "cookie"}
+
+    private def hono_descriptor(obj : LibTreeSitter::TSNode, line : Int32, ctx : Context) : HonoDescriptor?
+      method = object_string(obj, "method", ctx)
+      path = object_string(obj, "path", ctx)
+      return unless method && path
+      route = Route.new(method.upcase, path, line)
+      middleware = ""
+      each_pair(obj, ctx) do |key, field|
+        middleware = text(field, ctx) if key == "middleware"
+        next unless key == "request" && TreeSitter.node_type(field) == "object"
+        each_pair(field, ctx) do |part, value|
+          if type = HONO_OPENAPI_FIELDS[part]?
+            route.add_fields(schema_fields(value, ctx), type)
+          elsif part == "body"
+            route.add_fields(body_schema_fields(value, ctx), "json")
+          end
+        end
+      end
+      HonoDescriptor.new(route, middleware)
+    end
+
+    private def create_route_call?(node : LibTreeSitter::TSNode, ctx : HonoContext) : Bool
+      return false unless TreeSitter.node_type(node) == "call_expression"
+      function = TreeSitter.field(node, "function") || return false
+      return call_property(node, ctx) == "createRoute" unless TreeSitter.node_type(function) == "identifier"
+      name = text(function, ctx)
+      if imported = ctx.file.imports[name]?
+        return imported == {"@hono/zod-openapi", "createRoute"}
+      end
+      name == "createRoute"
+    end
+
+    # `body: { content: { 'application/json': { schema } } }`, or a helper
+    # that takes the schema first (`jsonContentRequired(schema, '...')`).
+    private def body_schema_fields(value : LibTreeSitter::TSNode, ctx : Context) : Array(String)
+      fields = [] of String
+      case TreeSitter.node_type(value)
+      when "object"
+        each_pair(value, ctx) do |key, child|
+          if key == "schema"
+            fields.concat(schema_fields(child, ctx))
+          elsif TreeSitter.node_type(child).in?("object", "call_expression")
+            fields.concat(body_schema_fields(child, ctx))
+          end
+        end
+      when "call_expression"
+        first_arg(value).try { |arg| fields.concat(schema_fields(arg, ctx)) }
+      end
+      fields.uniq
+    end
+
     # --- shared ------------------------------------------------------------
 
     # Parses `source` and hands each top-level declaration to `collect`.
     # A declaration another router resolved is dropped from the result, so
     # it is reported once, under the outer router's prefix.
-    private def extract(source : String, &collect : LibTreeSitter::TSNode, Context -> Array(Route)) : Array(Route)
+    private def extract(source : String, path : String, &collect : LibTreeSitter::TSNode, Context -> Array(Route)) : Array(Route)
       result = [] of Route
       return result if source.empty?
 
-      normalized = source.gsub(GENERIC_ARGS) { |m| " " * m.size }
-        .gsub(DECLARATION_ANNOTATION) { "#{$~[1]}#{" " * $~[2].size}=" }
-      TreeSitter.parse_javascript(normalized) do |root|
-        ctx = Context.new(normalized)
+      TreeSitter.parse_js_family(source, path) do |root|
+        ctx = Context.new(source)
         roots = [] of Tuple(String?, LibTreeSitter::TSNode)
         each_top_level(root, ctx) do |name, node|
           ctx.decls[name] = node if name
@@ -352,9 +393,9 @@ module Noir
             name = TreeSitter.field(declarator, "name")
             value = TreeSitter.field(declarator, "value")
             next unless name && value
-            yield (TreeSitter.node_type(name) == "identifier" ? text(name, ctx) : nil), value
+            yield (TreeSitter.node_type(name) == "identifier" ? text(name, ctx) : nil), TreeSitter.unwrap_expression(value)
           end
-        when "class_declaration"
+        when "class_declaration", "abstract_class_declaration"
           yield TreeSitter.field(stmt, "name").try { |n| text(n, ctx) }, stmt
         else
           yield nil, stmt
@@ -375,10 +416,14 @@ module Noir
         each_pair(node, ctx) { |key, value| key == SPREAD ? fields.concat(schema_fields(value, ctx, depth + 1)) : fields << key }
       when "identifier"
         ctx.decls[text(node, ctx)]?.try { |decl| fields = schema_fields(decl, ctx, depth + 1) }
-      when "class_declaration"
+      when "class_declaration", "abstract_class_declaration"
         heritage = nil
         TreeSitter.each_named_child(node) { |child| heritage = child if TreeSitter.node_type(child) == "class_heritage" }
-        heritage.try { |h| TreeSitter.first_named_child(h) }.try { |expr| fields = schema_fields(expr, ctx, depth + 1) }
+        # TypeScript wraps the superclass in `extends_clause` (beside any
+        # `implements_clause`); JavaScript puts it directly under the heritage.
+        heritage.try { |h| TreeSitter.first_named_child(h) }
+          .try { |expr| TreeSitter.node_type(expr) == "extends_clause" ? TreeSitter.field(expr, "value") : expr }
+          .try { |expr| fields = schema_fields(expr, ctx, depth + 1) }
       when "call_expression"
         property = call_property(node, ctx)
         arg = first_arg(node)
@@ -412,11 +457,11 @@ module Noir
           value = TreeSitter.field(pair, "value")
           next unless key && value
           name = TreeSitter.node_type(key) == "string" ? string_value(key, ctx) : text(key, ctx)
-          yield name, value if name
+          yield name, TreeSitter.unwrap_expression(value) if name
         when "shorthand_property_identifier"
           yield text(pair, ctx), pair
         when "spread_element"
-          TreeSitter.first_named_child(pair).try { |expr| yield SPREAD, expr }
+          TreeSitter.first_named_child(pair).try { |expr| yield SPREAD, TreeSitter.unwrap_expression(expr) }
         end
       end
     end
@@ -462,7 +507,7 @@ module Noir
 
     # `a.b(...)` → `a`.
     private def receiver(call : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
-      TreeSitter.field(call, "function").try { |function| TreeSitter.field(function, "object") }
+      TreeSitter.field(call, "function").try { |function| TreeSitter.field(function, "object") }.try { |object| TreeSitter.unwrap_expression(object) }
     end
 
     private def first_arg(call : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
@@ -477,7 +522,7 @@ module Noir
       return unless TreeSitter.node_type(args) == "arguments"
       i = 0
       TreeSitter.each_named_arg(args) do |arg|
-        return arg if i == n
+        return TreeSitter.unwrap_expression(arg) if i == n
         i += 1
       end
       nil
@@ -486,7 +531,7 @@ module Noir
     private def each_arg(call : LibTreeSitter::TSNode, &)
       args = TreeSitter.field(call, "arguments")
       return unless args && TreeSitter.node_type(args) == "arguments"
-      TreeSitter.each_named_arg(args) { |arg| yield arg }
+      TreeSitter.each_named_arg(args) { |arg| yield TreeSitter.unwrap_expression(arg) }
     end
 
     private def descend(node : LibTreeSitter::TSNode, & : LibTreeSitter::TSNode -> Array(Route)) : Array(Route)
@@ -500,3 +545,5 @@ module Noir
     end
   end
 end
+
+require "./hono_openapi"

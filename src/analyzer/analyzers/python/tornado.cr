@@ -15,11 +15,30 @@ module Analyzer::Python
     APP_INSTANCE_RE = /(#{PYTHON_VAR_NAME_REGEX})(?::#{PYTHON_VAR_NAME_REGEX})?=(?:tornado\.web\.)?Application\(/
     HANDLER_LIST_RE = /^(#{PYTHON_VAR_NAME_REGEX})(?::#{DOT_NATION})?=\[/
 
+    # A route tuple's pattern: an `r` / `f` / `rf` literal, optionally
+    # formatted with `% NAME` or `% (A, B)` (Jupyter Server's
+    # `r"/api/kernels/%s" % _kernel_id_regex`).
+    ROUTE_TUPLE_RE         = /\(\s*([rRfF]{0,2})(["'])(.*?)\2\s*(?:%\s*([A-Za-z_][\w.]*|\([^()]*\)))?\s*,\s*([^),]+)/
+    ROUTE_TUPLE_PARTIAL_RE = /\(\s*([rRfF]{0,2})(["'])(.*?)\2\s*(?:%\s*([A-Za-z_][\w.]*|\([^()]*\)))?\s*,\s*$/
+    ROUTE_TUPLE_TEXT_RE    = /\(\s*([rRfF]{0,2})["']([^"']*)["']\s*(?:%\s*([A-Za-z_][\w.]*|\([^()]*\)))?\s*,\s*([a-zA-Z_][a-zA-Z0-9_.]*)/
+    URL_SPEC_TEXT_RE       = /(?:^|[^a-zA-Z0-9_.])(?:tornado\.web\.)?(?:url|URLSpec)\s*\(\s*([rRfF]{0,2})["']([^"']*)["']\s*(?:%\s*([A-Za-z_][\w.]*|\([^()]*\)))?\s*,\s*([a-zA-Z_][a-zA-Z0-9_.]*)/
+    # `_kernel_id_regex = r"(?P<kernel_id>...)"` at module level.
+    MODULE_PATTERN_CONST_RE = /^([A-Za-z_]\w*)\s*(?::\s*str\s*)?=\s*[rRuU]?(["'])(.*)\2\s*$/
+    # What a route keeps as a path param for the regex-route test: a named
+    # or unnamed capture group (Tornado hands either to the handler), an
+    # optional non-capturing group around one, and a trailing `/?`. A group
+    # of alternatives (`(robots\.txt|favicon\.ico)`) is left, so it alone
+    # marks the route as a regex.
+    PARAM_GROUP_RE          = /\((?:\?P<\w+>)?(?!\?)[^()|]*\)/
+    OPTIONAL_GROUP_RE       = /\(\?:[^()|]*\)\??/
+    TRAILING_OPTIONAL_SLASH = /\/\?\z/
+
     @file_content_cache = Hash(::String, ::String).new
     @file_lines_cache = Hash(::String, Array(::String)).new
     @class_line_cache = Hash(::String, Hash(::String, Int32)).new
     @routes = Hash(::String, Array(Tuple(Int32, ::String, ::String, ::String))).new
     @import_modules_cache = Hash(::String, Hash(::String, Tuple(::String, Int32))).new
+    @pattern_consts_cache = Hash(::String, Hash(::String, ::String)).new
 
     def analyze
       tornado_app_instances = Hash(::String, ::String).new
@@ -39,7 +58,11 @@ module Analyzer::Python
           # below), which delegates to the base `read_file_content` and so
           # prefers the detector-cached content over a fresh disk read.
           lines = memoized_file_content(path).lines
-          next unless lines.any?(&.includes?("tornado"))
+          # A `urls.py` holding only the route table imports handler
+          # classes, never `tornado`: read its handler lists alone and keep
+          # the tuples whose handler is defined in a Tornado module.
+          tornado_free = !lines.any?(&.includes?("tornado"))
+          next if tornado_free && !lines.any? { |l| tornado_handler_list_line?(l) }
           api_instances = Hash(::String, ::String).new
           path_api_instances[path] = api_instances
 
@@ -55,6 +78,11 @@ module Analyzer::Python
           lines.each_with_index do |line, line_index|
             next if docstring_line[line_index]
             line = line.gsub(" ", "") # remove spaces for easier regex matching
+
+            if tornado_free
+              extract_routes_from_lines(lines, line_index, path) if tornado_handler_list_line?(line)
+              next
+            end
 
             # Identify Tornado Application instance assignments
             app_match = line.includes?("Application(") ? line.match(APP_INSTANCE_RE) : nil
@@ -93,6 +121,9 @@ module Analyzer::Python
               extract_routes_from_lines(lines, line_index, path)
             end
           end
+          if tornado_free
+            @routes[path]?.try &.select! { |route| tornado_module_handler?(path, route[3]) }
+          end
         end
       end
 
@@ -103,10 +134,14 @@ module Analyzer::Python
         @routes[path]?.try &.each do |route_info|
           line_index, _, route_path, handler_class = route_info
           # Tornado routes are regexes; `^` / `$` are anchors, not path text.
-          endpoints = extract_endpoints_from_handler(path, Noir::URLPath.strip_regex_anchors(route_path), handler_class)
+          route = Noir::URLPath.strip_regex_anchors(route_path)
+          # `/(robots\.txt|favicon\.ico)` is a pattern, not a path anyone requests.
+          regex = Noir::URLPath.regex_route?(route.gsub(PARAM_GROUP_RE, "{x}").gsub(OPTIONAL_GROUP_RE, "{x}").sub(TRAILING_OPTIONAL_SLASH, "/"))
+          endpoints = extract_endpoints_from_handler(path, route, handler_class)
           endpoints.each do |endpoint|
             details = Details.new(PathInfo.new(path, line_index + 1))
             endpoint.details = details
+            endpoint.kind = "regex" if regex
             result << endpoint
           end
         end
@@ -311,17 +346,17 @@ module Analyzer::Python
         in_string = false
 
         # Match URL pattern: (r"/path", HandlerClass)
-        pattern_match = line.match /\(\s*r?(["'])(.*?)\1\s*,\s*([^),]+)/
+        pattern_match = line.match ROUTE_TUPLE_RE
         if pattern_match
-          route_path = pattern_match[2]
-          handler_class = pattern_match[3].strip
+          route_path = expand_route_pattern(file_path, pattern_match[1], pattern_match[3], pattern_match[4]?)
+          handler_class = pattern_match[5].strip
           # Gate on the 2nd element looking like a RequestHandler class.
           # Without this, `self.log.debug("Writing PID %i to %s", pid)`
           # and similar `("format string", lowercase_arg)` calls were
           # mistaken for route tuples and surfaced as phantom GET
           # endpoints (jupyterhub app.py log messages).
           @routes[file_path] << {i, "ALL", route_path, handler_class} if tornado_handler_ref?(handler_class)
-        elsif partial_match = line.match(/\(\s*r?(["'])(.*?)\1\s*,\s*$/)
+        elsif partial_match = line.match(ROUTE_TUPLE_PARTIAL_RE)
           # Route tuple split across lines — handler on next line
           j = i + 1
           while j < lines.size && lines[j].strip.empty?
@@ -330,7 +365,8 @@ module Analyzer::Python
           if j < lines.size
             handler_match = lines[j].strip.match(/^([a-zA-Z_][a-zA-Z0-9_.]*)/)
             if handler_match && tornado_handler_ref?(handler_match[1].strip)
-              @routes[file_path] << {i, "ALL", partial_match[2], handler_match[1].strip}
+              route_path = expand_route_pattern(file_path, partial_match[1], partial_match[3], partial_match[4]?)
+              @routes[file_path] << {i, "ALL", route_path, handler_match[1].strip}
             end
           end
         end
@@ -350,24 +386,64 @@ module Analyzer::Python
       existing_routes = (@routes[file_path]? || [] of Tuple(Int32, ::String, ::String, ::String))
         .map { |info| {info[2], info[3]} }
         .to_set
-      block_text.scan(/\(\s*r?["']([^"']*)["']\s*,\s*([a-zA-Z_][a-zA-Z0-9_.]*)/) do |match|
-        next unless match.size >= 3
-        route_path = match[1]
-        handler_class = match[2]
+      block_text.scan(ROUTE_TUPLE_TEXT_RE) do |match|
+        route_path = expand_route_pattern(file_path, match[1], match[2], match[3]?)
+        handler_class = match[4]
         next unless tornado_handler_ref?(handler_class)
         next if existing_routes.includes?({route_path, handler_class})
         @routes[file_path] << {start_index, "ALL", route_path, handler_class}
         existing_routes << {route_path, handler_class}
       end
 
-      block_text.scan(/(?:^|[^a-zA-Z0-9_.])(?:tornado\.web\.)?(?:url|URLSpec)\s*\(\s*r?["']([^"']*)["']\s*,\s*([a-zA-Z_][a-zA-Z0-9_.]*)/) do |match|
-        next unless match.size >= 3
-        route_path = match[1]
-        handler_class = match[2]
+      block_text.scan(URL_SPEC_TEXT_RE) do |match|
+        route_path = expand_route_pattern(file_path, match[1], match[2], match[3]?)
+        handler_class = match[4]
         next unless tornado_handler_ref?(handler_class)
         next if existing_routes.includes?({route_path, handler_class})
         @routes[file_path] << {start_index, "ALL", route_path, handler_class}
         existing_routes << {route_path, handler_class}
+      end
+    end
+
+    # The route a pattern literal builds: `{NAME}` fields of an f-string and
+    # `%s` slots of a `% NAME` / `% (A, B)` format take the module-level
+    # string constant they name (here or imported); one that does not
+    # resolve becomes a `{name}` path param.
+    private def expand_route_pattern(file_path : ::String, prefix : ::String, literal : ::String, format_arg : ::String?) : ::String
+      route = literal
+      if prefix.downcase.includes?('f')
+        route = route.gsub(/\{([A-Za-z_]\w*)\}/) { |field, m| pattern_const(file_path, m[1]) || field }
+      end
+      if format_arg
+        names = format_arg.strip.lchop('(').rchop(')').split(',').map(&.strip).reject(&.empty?)
+        slot = -1
+        route = route.gsub("%s") do |placeholder|
+          slot += 1
+          next placeholder unless name = names[slot]?
+          pattern_const(file_path, name) || "{#{name.split('.').last.lchop('_')}}"
+        end
+      end
+      route
+    end
+
+    private def pattern_const(file_path : ::String, name : ::String) : ::String?
+      if value = pattern_consts(file_path)[name]?
+        return value
+      end
+      imported = resolve_imports(file_path)[name]? || return
+      pattern_consts(imported[0])[name]?
+    end
+
+    private def pattern_consts(file_path : ::String) : Hash(::String, ::String)
+      @pattern_consts_cache[file_path] ||= begin
+        consts = Hash(::String, ::String).new
+        memoized_file_content(file_path).each_line do |line|
+          next unless line.includes?('=') && (m = line.match(MODULE_PATTERN_CONST_RE))
+          consts[m[1]] ||= m[3]
+        end
+        consts
+      rescue File::Error
+        Hash(::String, ::String).new
       end
     end
 
@@ -392,6 +468,23 @@ module Analyzer::Python
       n.ends_with?("handlers") || n.ends_with?("routes") ||
         n.ends_with?("urls") || n.ends_with?("url_patterns") ||
         n.ends_with?("urlpatterns") || n == "patterns"
+    end
+
+    private def tornado_handler_list_line?(line : ::String) : Bool
+      return false unless line.includes?("[")
+      list_match = line.gsub(" ", "").match(HANDLER_LIST_RE)
+      !list_match.nil? && tornado_handler_list_name?(list_match[1])
+    end
+
+    # Whether `handler_class`, as referenced in `file_path`, is imported
+    # from a module that mentions `tornado`.
+    private def tornado_module_handler?(file_path : ::String, handler_class : ::String) : Bool
+      import_map = resolve_imports(file_path)
+      parts = handler_class.split(".")
+      candidates = [handler_class, parts[0...-1].join("."), parts.first]
+      candidates.any? do |name|
+        (info = import_map[name]?) && !info[0].empty? && memoized_file_content(info[0]).includes?("tornado")
+      end
     end
 
     private def extract_endpoints_from_handler(file_path : ::String, route_path : ::String, handler_class : ::String) : Array(Endpoint)
@@ -477,6 +570,7 @@ module Analyzer::Python
           end
           endpoint = Endpoint.new(route_path, "GET", params)
           endpoint.protocol = "ws"
+          endpoint.handler = handler_at(lines, line_index, file_path)
 
           if codeblock = parse_code_block(lines[line_index..])
             push_callees_from(
@@ -508,6 +602,7 @@ module Analyzer::Python
               add_unique_param(params, param)
             end
             endpoint = Endpoint.new(route_path, http_method.upcase, params)
+            endpoint.handler = handler_at(lines, line_index, file_path)
 
             # Attach 1-hop callees from this method's body. Each
             # handler method (`def get` / `async def post` / ...) maps
@@ -622,22 +717,8 @@ module Analyzer::Python
       end
     end
 
-    # Per-analyzer memo over `Analyzer#read_file_content`.
-    #
-    # This used to be named `read_file_content`, which *shadowed* the base
-    # method of that name — a private override with a different signature,
-    # an added memo and an added `IO::Error` rescue. Nothing failed, because
-    # the base never calls it internally; the cost was a silent fork of the
-    # read semantics that only grep could find. It also hand-rolled the base
-    # method's body (`content_for(path) || TextFile.read(path)`), so a change
-    # to the cache-miss path would have missed this copy.
-    #
-    # The memo is still worth keeping: this analyzer resolves imported
-    # modules and re-reads the same handler files across several passes,
-    # and the locator's content cache can miss (budget exhausted), which
-    # would otherwise be a repeated disk read.
-    #
-    # Guarded by `spec/unit_test/analyzer/layering_boundary_spec.cr`.
+    # Cache repeated handler reads across analysis passes, including when the locator cache
+    # has exhausted its budget. Delegate file access to `Analyzer#read_file_content`.
     private def memoized_file_content(file_path : ::String) : ::String
       return @file_content_cache[file_path] if @file_content_cache.has_key?(file_path)
       content = begin

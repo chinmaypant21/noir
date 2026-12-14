@@ -32,7 +32,7 @@ module Analyzer::Python
       "do_trace"   => "TRACE",
     }
 
-    # `query_vars`/`form_vars`/`json_vars` below hold a discovered (but
+    # `parsed_vars`/`json_vars` below hold a discovered (but
     # low-cardinality — real code overwhelmingly reuses the same handful of
     # conventional names like `qs`/`data`/`params`) variable name, so the
     # bracket/`.get(...)` access matchers can't be hoisted to constants.
@@ -40,6 +40,9 @@ module Analyzer::Python
     # rebuilding it every time the name recurs (same handler-body shape
     # across query/form/json access, so one cache serves all three).
     @var_access_regex_cache = Hash(::String, Tuple(Regex, Regex)).new
+
+    FORM_SOURCE_RE             = /\A\s*(?:self\s*\.\s*rfile\b|((?:[A-Za-z_]\w*_)?body(?:_(?:bytes|text|data|raw))?)\b(?!\s*\.\s*query\b))/
+    QUERY_SOURCE_ASSIGNMENT_RE = /^\s*([A-Za-z_]\w*)\s*=\s*(?:urlparse\([^\r\n]*?\)|[A-Za-z_]\w*)\s*\.\s*query\b/m
 
     STDLIB_SERVER_MARKERS_RE = Regex.union(
       "http.server", "HTTPServer", "BaseHTTPRequestHandler",
@@ -116,14 +119,15 @@ module Analyzer::Python
             path_hits = extract_paths_from_body(body_lines, i)
 
             path_hits.each do |p, hit_line|
-              normalized = normalize_http_path(p)
+              normalized = Noir::URLPath.request_path(p)
               next if normalized.empty?
 
               endpoint = Endpoint.new(normalized, http_method)
               endpoint.details = Details.new(PathInfo.new(path, hit_line + 1))
 
-              # Parameters from the same do_* body (query, form, json, header, cookie)
-              extract_request_params(body_lines, http_method).each do |param|
+              # Parameters from the same do_* body (query, form, json, header, cookie),
+              # minus the branches that guard other paths.
+              extract_request_params(lines_without_other_branches(body_lines, path_hits, i, hit_line), http_method).each do |param|
                 endpoint.push_param(param)
               end
 
@@ -146,34 +150,35 @@ module Analyzer::Python
       end
     end
 
-    # Quote-aware single-line comment strip. Sufficient for path/parameter lines that
-    # contain literal strings for routes or keys (we control the fixture and real-world
-    # route guards rarely put the path literal inside a comment on the same line).
-    #
-    # Uses Char::Reader + byte positions to ensure UTF-8 safety (String slicing with
-    # char indices from each_char_with_index would be byte-unsafe on non-ASCII input).
-    private def strip_comment(line : ::String) : ::String
-      in_double = false
-      in_single = false
-      escaped = false
-      reader = Char::Reader.new(line)
-      while reader.has_next?
-        ch = reader.current_char
-        pos = reader.pos
-        if escaped
-          escaped = false
-        elsif ch == '\\' && (in_double || in_single)
-          escaped = true
-        elsif ch == '"' && !in_single
-          in_double = !in_double
-        elsif ch == '\'' && !in_double
-          in_single = !in_single
-        elsif ch == '#' && !in_double && !in_single
-          return line.byte_slice(0, pos)
+    # `body_lines` with the indented blocks that guard the *other* path hits
+    # removed, so a branch reads only the params of its own block plus the
+    # shared lines around the branches (`qs = parse_qs(...)` above an `if`).
+    # A block that holds this hit's line is kept: nested guards share it.
+    private def lines_without_other_branches(body_lines : Array(::String), path_hits : Array(Tuple(::String, Int32)), body_start : Int32, hit_line : Int32) : Array(::String)
+      return body_lines if path_hits.map(&.[1]).uniq!.size < 2
+
+      own = hit_line - body_start
+      skipped = Set(Int32).new
+      path_hits.each do |_, other_abs|
+        other = other_abs - body_start
+        next if other == own || other < 0 || other >= body_lines.size
+
+        branch_indent = indent_level(body_lines[other])
+        block_end = other
+        (other + 1...body_lines.size).each do |k|
+          raw = body_lines[k]
+          break if !raw.strip.empty? && indent_level(raw) <= branch_indent
+          block_end = k
         end
-        reader.next_char
+        next if own >= other && own <= block_end
+
+        (other..block_end).each { |k| skipped << k }
       end
-      line
+      return body_lines if skipped.empty?
+
+      kept = [] of ::String
+      body_lines.each_with_index { |line, k| kept << line unless skipped.includes?(k) }
+      kept
     end
 
     private def indent_level(line : ::String) : Int32
@@ -187,15 +192,6 @@ module Analyzer::Python
       p.starts_with?("/")
     end
 
-    private def normalize_http_path(p : ::String) : ::String
-      np = p.split("?", 2).first
-      np = np.split("#", 2).first
-      np = "/" + np unless np.starts_with?("/")
-      np = np.gsub(/\/+/, "/")
-      np = np[0...-1] if np.ends_with?("/") && np != "/"
-      np.empty? ? "/" : np
-    end
-
     # Return Array of {path_literal, absolute_line_index_0based} for paths discovered
     # inside a do_* method body. Only literals that appear on lines also referencing
     # self.path (or urlparse(self.path)) are accepted — prevents picking up unrelated
@@ -204,7 +200,7 @@ module Analyzer::Python
       hits = [] of Tuple(::String, Int32)
 
       body_lines.each_with_index do |raw, bidx|
-        line = strip_comment(raw)
+        line = strip_python_comment(raw)
         next if line.strip.empty?
 
         has_path_ref = line.includes?("self.path") || line.includes?("urlparse(self.path)")
@@ -287,7 +283,7 @@ module Analyzer::Python
       branch_indent = indent_level(body_lines[branch_line_idx])
 
       # Check if path param assignment is on the branch line itself
-      line = strip_comment(body_lines[branch_line_idx])
+      line = strip_python_comment(body_lines[branch_line_idx])
       if m = line.match(/\b([A-Za-z_]\w*)\s*=\s*(?:self|\w+)\.path\.(?:rsplit|split)\s*\(\s*[rf]?['"]\/['"]/)
         return m[1]
       elsif m = line.match(/\b([A-Za-z_]\w*)\s*=\s*(?:self|\w+)\.path\.removeprefix\s*\(/)
@@ -297,7 +293,7 @@ module Analyzer::Python
       # Scan following lines that belong to this branch (more indented than the branch line)
       (branch_line_idx + 1...body_lines.size).each do |k|
         raw = body_lines[k]
-        line = strip_comment(raw)
+        line = strip_python_comment(raw)
         stripped = line.strip
         next if stripped.empty?
 
@@ -322,27 +318,32 @@ module Analyzer::Python
         params << Param.new(name, "", ptype) if seen.add?(key)
       end
 
-      # Query: parse_qs( ... ).get / [ 'name' ] — covers both direct and urlparse(self.path).query cases.
-      # Also track `qs = parse_qs(...)` then `qs.get("name")` / `qs[...]`.
-      body.scan(/parse_qs\([^)]*\)\s*\[\s*[rf]?['"]([^'"]+)['"]\s*\]/) do |m|
-        record.call(m[1], "query")
-      end
-      body.scan(/parse_qs\([^)]*\)\s*\.get\s*\(\s*[rf]?['"]([^'"]+)['"]/) do |m|
-        record.call(m[1], "query")
+      body_method = http_method.in?("POST", "PUT", "PATCH")
+      query_sources = body.scan(QUERY_SOURCE_ASSIGNMENT_RE).map(&.[1]).to_set
+      parse_qs_type = ->(source : ::String) do
+        body_source = FORM_SOURCE_RE.match(source) if body_method
+        body_source && !query_sources.includes?(body_source[1]?) ? "form" : "query"
       end
 
-      query_vars = [] of ::String
-      body.scan(/([A-Za-z_][A-Za-z0-9_]*)\s*=\s*parse_qs\s*\(/) do |m|
-        qv = m[1]
-        query_vars << qv unless query_vars.includes?(qv)
+      # parse_qs reads both URI query strings and URL-encoded request bodies.
+      body.scan(/parse_qs\(([^)]*)\)\s*\[\s*[rf]?['"]([^'"]+)['"]\s*\]/) do |m|
+        record.call(m[2], parse_qs_type.call(m[1]))
       end
-      query_vars.each do |var|
+      body.scan(/parse_qs\(([^)]*)\)\s*\.get\s*\(\s*[rf]?['"]([^'"]+)['"]/) do |m|
+        record.call(m[2], parse_qs_type.call(m[1]))
+      end
+
+      parsed_vars = Set(Tuple(::String, ::String)).new
+      body.scan(/([A-Za-z_][A-Za-z0-9_]*)\s*=\s*parse_qs\s*\(([^)]*)/) do |m|
+        parsed_vars << {m[1], parse_qs_type.call(m[2])}
+      end
+      parsed_vars.each do |var, type|
         bracket_re, get_re = var_access_regexes(var)
         body.scan(bracket_re) do |mm|
-          record.call(mm[1], "query")
+          record.call(mm[1], type)
         end
         body.scan(get_re) do |mm|
-          record.call(mm[1], "query")
+          record.call(mm[1], type)
         end
       end
 
@@ -365,32 +366,7 @@ module Analyzer::Python
         end
       end
 
-      # Body-bearing methods
-      if ["POST", "PUT", "PATCH"].includes?(http_method)
-        # form via parse_qs on post body / rfile content
-        body.scan(/parse_qs\([^)]*(?:post_body|rfile|body)[^)]*\)\s*\[\s*[rf]?['"]([^'"]+)['"]\s*\]/) do |m|
-          record.call(m[1], "form")
-        end
-        body.scan(/parse_qs\([^)]*(?:post_body|rfile|body)[^)]*\)\s*\.get\s*\(\s*[rf]?['"]([^'"]+)['"]/) do |m|
-          record.call(m[1], "form")
-        end
-
-        # form via `form = parse_qs(post_body...)` ; form.get / form[...]
-        form_vars = [] of ::String
-        body.scan(/([A-Za-z_][A-Za-z0-9_]*)\s*=\s*parse_qs\s*\([^)]*(?:post_body|rfile|body)[^)]*\)/) do |m|
-          fv = m[1]
-          form_vars << fv unless form_vars.includes?(fv)
-        end
-        form_vars.each do |var|
-          bracket_re, get_re = var_access_regexes(var)
-          body.scan(bracket_re) do |mm|
-            record.call(mm[1], "form")
-          end
-          body.scan(get_re) do |mm|
-            record.call(mm[1], "form")
-          end
-        end
-
+      if body_method
         # json: var = json.loads(...) / orjson.loads(...) / ujson.loads(...) then var['k'] / var.get('k')
         json_vars = [] of ::String
         body.scan(/([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:json|orjson|ujson)\.loads?\s*\(/) do |m|

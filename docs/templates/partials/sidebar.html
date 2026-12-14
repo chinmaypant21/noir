@@ -10,13 +10,13 @@
         <li><a href="{{ base_url }}{{ lang_prefix }}{{ href }}"{% if page.url == lang_prefix ~ href %} aria-current="page"{% endif %}>{{ key | t }}</a></li>
 {% endmacro %}
 
-{# Only the branch holding the current page starts open. Sixty-one links
+{# Only the branch holding the current page starts open. Sixty-three links
    expanded at once is a list, not a navigation aid. This is computed here
    rather than in nav.js so the sidebar never renders fully open and then
    snaps shut on load.
 
    <details>/<summary> rather than a div plus a click handler: the disclosure
-   works with JavaScript disabled (otherwise a reader reaches 6 of 61 links),
+   works with JavaScript disabled (otherwise a reader reaches 6 of 63 links),
    the summary is focusable and toggles on Enter and Space for free, and the
    browser exposes the expanded state to assistive tech without an
    aria-expanded we would have to keep in sync.
@@ -30,9 +30,9 @@
 {% set g_started = (u | replace(p ~ "/get_started/", "")) != u %}
 {% set g_usage   = (u | replace(p ~ "/usage/", "")) != u %}
 {% set g_dev     = (u | replace(p ~ "/development/", "")) != u %}
-{% set in_res    = (u | replace(p ~ "/resources/", "")) != u %}
-{% set in_com    = (u | replace(p ~ "/community/", "")) != u %}
-{% set g_res     = in_res or in_com %}
+{% set g_res     = (u | replace(p ~ "/resources/", "")) != u %}
+{% set g_contrib = (u | replace(p ~ "/contributing/", "")) != u %}
+{% set g_com     = (u | replace(p ~ "/community/", "")) != u %}
 
 {% set s_supported = (u | replace(p ~ "/usage/supported/", "")) != u %}
 {% set s_formats   = (u | replace(p ~ "/usage/output_formats/", "")) != u %}
@@ -43,6 +43,11 @@
 
 <div class="drawer-scrim" id="drawerScrim"></div>
 <aside class="docs-sidebar" id="sidebar">
+  <a class="docs-release" href="https://github.com/owasp-noir/noir/releases" target="_blank" rel="noopener noreferrer">
+    <svg class="ic" aria-hidden="true"><use href="#i-box"/></svg>
+    <span>{{ "ui.release_notes" | t }}</span>
+    <svg class="ic" aria-hidden="true"><use href="#i-arrow-up-right"/></svg>
+  </a>
   <nav class="sidebar-nav" aria-label="{{ "ui.docs_nav_aria" | t }}">
 
     <details class="sidebar-group" data-group="get_started"{% if g_started %} open{% endif %}>
@@ -52,8 +57,9 @@
         <svg class="ic sidebar-chevron" aria-hidden="true"><use href="#i-chevron-down"/></svg>
       </summary>
       <ul class="sidebar-links">
-        {{ navlink("/get_started/", "sidebar.overview") }}
+        {{ navlink("/get_started/", "sidebar.start_index") }}
         {{ navlink("/get_started/overview/", "sidebar.what_is_noir") }}
+        {{ navlink("/playground/", "nav.playground") }}
         {{ navlink("/get_started/installation/", "sidebar.install") }}
         {{ navlink("/get_started/running/", "sidebar.first_scan") }}
         {{ navlink("/get_started/ai_power/", "sidebar.ai_power") }}
@@ -63,13 +69,14 @@
 
     <details class="sidebar-group" data-group="usage"{% if g_usage %} open{% endif %}>
       <summary class="sidebar-heading">
-        <svg class="ic" aria-hidden="true"><use href="#i-terminal-2"/></svg>
+        <svg class="ic" aria-hidden="true"><use href="#i-book-2"/></svg>
         <span>{{ "sidebar.usage" | t }}</span>
         <svg class="ic sidebar-chevron" aria-hidden="true"><use href="#i-chevron-down"/></svg>
       </summary>
       <ul class="sidebar-links">
         {{ navlink("/usage/", "sidebar.overview") }}
         {{ navlink("/usage/cli_commands/", "sidebar.cli_commands") }}
+        {{ navlink("/usage/accuracy/", "sidebar.accuracy") }}
 
         <li>
         <details class="sidebar-subgroup" data-group="supported"{% if s_supported %} open{% endif %}>
@@ -85,6 +92,7 @@
             {{ navlink("/usage/supported/ai_context_coverage/", "sidebar.ai_context_coverage") }}
             {{ navlink("/usage/supported/mobile/", "sidebar.mobile_apps") }}
             {{ navlink("/usage/supported/cli/", "sidebar.cli_apps") }}
+            {{ navlink("/usage/supported/mcp/", "sidebar.mcp") }}
             {{ navlink("/usage/supported/tech-commands/", "sidebar.tech_scopes") }}
           </ul>
           </details>
@@ -104,6 +112,7 @@
             {{ navlink("/usage/output_formats/openapi/", "sidebar.openapi") }}
             {{ navlink("/usage/output_formats/sarif/", "sidebar.sarif") }}
             {{ navlink("/usage/output_formats/html/", "sidebar.html_report") }}
+            {{ navlink("/usage/output_formats/access_matrix/", "sidebar.access_matrix") }}
             {{ navlink("/usage/output_formats/mermaid/", "sidebar.mermaid") }}
             {{ navlink("/usage/output_formats/more/", "sidebar.more_formats") }}
           </ul>
@@ -150,6 +159,8 @@
           <ul class="sidebar-sub">
             {{ navlink("/usage/ai_providers/", "sidebar.overview") }}
             {{ navlink("/usage/ai_providers/openai/", "sidebar.openai") }}
+            {{ navlink("/usage/ai_providers/anthropic/", "sidebar.anthropic") }}
+            {{ navlink("/usage/ai_providers/gemini/", "sidebar.gemini") }}
             {{ navlink("/usage/ai_providers/xai/", "sidebar.xai") }}
             {{ navlink("/usage/ai_providers/azure/", "sidebar.azure") }}
             {{ navlink("/usage/ai_providers/github_marketplace/", "sidebar.github_marketplace") }}
@@ -207,11 +218,34 @@
         {{ navlink("/resources/faq/", "sidebar.faq") }}
         {{ navlink("/resources/troubleshooting/", "sidebar.troubleshooting") }}
         {{ navlink("/resources/artwork/", "sidebar.artwork") }}
-        {{ navlink("/resources/contact/", "sidebar.contact") }}
-        {{ navlink("/community/", "sidebar.community") }}
-        {{ navlink("/community/media/", "sidebar.media") }}
       </ul>
     </details>
 
+    <details class="sidebar-group" data-group="contributing"{% if g_contrib %} open{% endif %}>
+      <summary class="sidebar-heading">
+        <svg class="ic" aria-hidden="true"><use href="#i-brand-github"/></svg>
+        <span>{{ "sidebar.contributing" | t }}</span>
+        <svg class="ic sidebar-chevron" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+      </summary>
+      <ul class="sidebar-links">
+        {{ navlink("/contributing/", "sidebar.contributing_guide") }}
+        {{ navlink("/contributing/contributors/", "sidebar.contributors") }}
+      </ul>
+    </details>
+
+    <details class="sidebar-group" data-group="community"{% if g_com %} open{% endif %}>
+      <summary class="sidebar-heading">
+        <svg class="ic" aria-hidden="true"><use href="#i-users"/></svg>
+        <span>{{ "sidebar.community" | t }}</span>
+        <svg class="ic sidebar-chevron" aria-hidden="true"><use href="#i-chevron-down"/></svg>
+      </summary>
+      <ul class="sidebar-links">
+        {{ navlink("/community/", "sidebar.overview") }}
+        {{ navlink("/community/media/", "sidebar.media") }}
+        {{ navlink("/community/projects/", "sidebar.related_projects") }}
+      </ul>
+    </details>
+
+    <a class="sidebar-heading mobile-blog" href="{{ base_url }}{{ lang_prefix }}/blog/">{{ "nav.blog" | t }}</a>
   </nav>
 </aside>

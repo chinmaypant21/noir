@@ -1,3 +1,5 @@
+require "../../../../models/code_locator"
+
 module Analyzer::Javascript
   # Resolves a JS/TS `require('./x')` / `import ... from './x'` specifier
   # to a file on disk.
@@ -20,9 +22,16 @@ module Analyzer::Javascript
     def self.resolve(from_file : String, require_path : String, root : String) : String?
       is_relative = require_path.starts_with?(".")
       is_root_alias = require_path.starts_with?("@/") || require_path.starts_with?("~/")
-      return unless is_relative || is_root_alias
+      # `@app/server/routes/v1` through tsconfig `paths`.
+      locator = CodeLocator.instance
+      if !is_relative && (!locator.scan_files_active? || !locator.files_by_basename("tsconfig.json").empty?)
+        alias_target = Noir::JSHandlerResolver.tsconfig_alias_target(from_file, require_path, root)
+      end
+      return unless is_relative || is_root_alias || alias_target
 
-      resolved = if is_root_alias
+      resolved = if alias_target
+                   alias_target
+                 elsif is_root_alias
                    alias_path = require_path.starts_with?("@/") ? require_path.lchop("@/") : require_path.lchop("~/")
                    File.expand_path(alias_path, root)
                  else
@@ -31,7 +40,7 @@ module Analyzer::Javascript
                  end
 
       # Case 1: The resolved path is a file that exists
-      return resolved if File.file?(resolved)
+      return resolved if locator.source_file?(resolved)
 
       # Case 2: Try adding common JS/TS extensions.
       # Using `File.extname(require_path).empty?` is wrong because files
@@ -45,7 +54,7 @@ module Analyzer::Javascript
       unless known_js_exts.any? { |ext| require_path.ends_with?(ext) }
         [".js", ".ts", ".jsx", ".tsx"].each do |ext|
           with_ext = "#{resolved}#{ext}"
-          return with_ext if File.file?(with_ext)
+          return with_ext if locator.source_file?(with_ext)
         end
       end
 
@@ -64,7 +73,7 @@ module Analyzer::Javascript
         base = resolved[0...(resolved.size - js_ext.size)]
         ts_exts.each do |ts_ext|
           candidate = "#{base}#{ts_ext}"
-          return candidate if File.file?(candidate)
+          return candidate if locator.source_file?(candidate)
         end
       end
 
@@ -72,7 +81,7 @@ module Analyzer::Javascript
       if File.directory?(resolved)
         ["index.js", "index.ts", "index.jsx", "index.tsx"].each do |index_file|
           index_path = File.join(resolved, index_file)
-          return index_path if File.file?(index_path)
+          return index_path if locator.source_file?(index_path)
         end
       end
 

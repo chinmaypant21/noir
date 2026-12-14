@@ -31,6 +31,45 @@ module Analyzer::Java
     # helpers isn't misclassified as a Dropwizard project.
     DROPWIZARD_BOOTSTRAP_MARKER_RE = /io\.dropwizard\.(?:core\.)?(?:Application\b|setup\.(?:Bootstrap|Environment)\b)|io\.dropwizard\.assets\.AssetsBundle\b/
 
+    TAGGER = "dropwizard_auth"
+
+    # dropwizard-auth's `AuthDynamicFeature` decides by the first `@Auth`
+    # parameter of a resource method: a `java.util.Optional<P>` one gets a
+    # filter that lets absent credentials through, any other gets the
+    # authenticator filter, which answers 401 when credentials are missing
+    # or rejected.
+    AUTH_PRINCIPAL_GUARD = "Protected by Dropwizard @Auth principal (AuthDynamicFeature answers 401 without valid credentials)"
+    DROPWIZARD_AUTH      = "io.dropwizard.auth.Auth"
+
+    # Whether `auth` is Dropwizard's `@Auth` on a non-Optional parameter,
+    # with both names resolved through the imports of the file declaring
+    # it. `scopes` memoises each file's `NameScope`.
+    private def required_dropwizard_principal?(auth : Noir::TreeSitterJaxRsExtractor::AuthParam, file : String,
+                                               content : String, scopes : Hash(String, JavaEngine::NameScope)) : Bool
+      scope = scopes[file] ||= JavaEngine.name_scope(content)
+      return false unless JavaEngine.type_resolves_to?(auth.annotation, DROPWIZARD_AUTH, file, scope)
+      # A bare `Optional` nothing imports is java.util's, unless Guava's
+      # package is imported on demand.
+      bare_is_jdk = scope.imports.none? { |imp| imp.wildcard? && imp.path == "com.google.common.base" }
+      !JavaEngine.type_resolves_to?(auth.type_name, "java.util.Optional", file, scope, unresolved: bare_is_jdk)
+    end
+
+    ROLE_ANNOTATION = /@(?:[\w.]*\.)?(?:RolesAllowed|DenyAll)\b/
+
+    # The authenticator filter admits any caller with valid credentials.
+    # `AuthDynamicFeature` stops at `@Auth`, so a `@RolesAllowed` or
+    # `@DenyAll` is enforced only by Jersey's `RolesAllowedDynamicFeature`,
+    # if the app registers it.
+    # An annotation anywhere in the resource or principal's file is enough to skip the endpoint.
+    private def principal_requires(auth : Noir::TreeSitterJaxRsExtractor::AuthParam, auth_file : String, auth_source : String, route_file : String) : Array(Access::Clause)
+      requires = [Access::Clause.new([Access::Atom.new(:authenticated)], "@Auth #{auth.type_name}", auth_file)]
+      {auth_file => auth_source, route_file => (route_file == auth_file ? auth_source : read_file_content(route_file))}.each do |file, source|
+        next unless JavaEngine.strip_comments(source).matches?(ROLE_ANNOTATION)
+        requires << Access::Clause.unresolved("@RolesAllowed/@DenyAll in #{File.basename(file)}", "RolesAllowedDynamicFeature", file)
+      end
+      requires
+    end
+
     private struct DropwizardPathConfig
       getter application_context_path : String
       getter root_path : String
@@ -49,6 +88,7 @@ module Analyzer::Java
       bean_cache = Hash(String, Hash(String, Array(Param))).new
       source_cache = Hash(String, String).new
       custom_verb_cache = Hash(String, Hash(String, String)).new
+      name_scopes = Hash(String, JavaEngine::NameScope).new
 
       file_list = all_files()
       dropwizard_roots = dropwizard_project_roots_for(file_list)
@@ -86,7 +126,7 @@ module Analyzer::Java
           bean_index = bean_index_for(path, content, package_name, bean_cache, imports,
             Noir::TreeSitterJaxRsExtractor.extract_bean_fields_from(root, content))
           subresource_sources = subresource_sources_for(path, content, package_name, source_cache, imports,
-            Noir::TreeSitterJaxRsExtractor.extract_class_names_from(root, content))
+            Noir::TreeSitterJaxRsExtractor.extract_class_names_from(root, content), dto_builder, bean_cache)
           custom_verb_annotations = custom_verb_index_for(path, content, package_name, custom_verb_cache, imports,
             Noir::TreeSitterJaxRsExtractor.extract_custom_verb_annotations_from(root, content))
           base_path = path_config.base_path
@@ -94,7 +134,16 @@ module Analyzer::Java
           Noir::TreeSitterJaxRsExtractor.extract_routes_from(root, content, dto_index, bean_index, subresource_sources,
             custom_verb_annotations: custom_verb_annotations, include_callees: include_callee,
             project_constants: java_project_constants(path)).each do |route|
-            @result << jvm_route_endpoint(route, Noir::URLPath.join_trimmed(base_path, route.path), route.file_path || path)
+            route_file = route.file_path || path
+            endpoint = jvm_route_endpoint(route, Noir::URLPath.join_trimmed(base_path, route.path), route_file)
+            if auth = route.auth_param
+              auth_file = auth.file || path
+              auth_source = auth_file == path ? content : read_file_content(auth_file)
+              if required_dropwizard_principal?(auth, auth_file, auth_source, name_scopes)
+                endpoint.add_tag(Tag.new("auth", AUTH_PRINCIPAL_GUARD, TAGGER, requires: principal_requires(auth, auth_file, auth_source, route_file)))
+              end
+            end
+            @result << endpoint
           end
         end
       end
@@ -183,7 +232,7 @@ module Analyzer::Java
       return DropwizardPathConfig.new unless server
 
       server_type = yaml_string(server, "type")
-      application_context_path = normalize_path(yaml_string(server, "applicationContextPath"))
+      application_context_path = normalize_optional_path(yaml_string(server, "applicationContextPath"))
       application_context_path = "/application" if application_context_path.empty? && server_type == "simple"
       root_path = normalize_root_path(yaml_string(server, "rootPath"))
 
@@ -196,18 +245,10 @@ module Analyzer::Java
       node[key]?.try(&.as_s?)
     end
 
-    private def normalize_path(path : String?) : String
-      return "" unless path
-
-      trimmed = path.strip
-      return "" if trimmed.empty? || trimmed == "/"
-      trimmed.starts_with?("/") ? trimmed : "/#{trimmed}"
-    end
-
     private def normalize_root_path(path : String?) : String
       return "" unless path
 
-      normalized = normalize_path(path)
+      normalized = normalize_optional_path(path)
       normalized = normalized.chomp('*').rstrip('/')
       return "" if normalized.empty? || normalized == "/"
       normalized
@@ -243,7 +284,7 @@ module Analyzer::Java
                  end
       return "" unless raw_path
 
-      normalize_path(raw_path)
+      normalize_optional_path(raw_path)
     end
 
     private def asset_bundle_endpoint_path(application_context_path : String, uri_path : String) : String

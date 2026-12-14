@@ -9,7 +9,7 @@ sort_by = "weight"
 Noir's default rules look for hard-coded secrets: API keys, tokens, private keys and connection strings. With `-P`, Noir downloads the rules on the first run, checks them for updates, and can update them for you.
 
 {% mascot(mood="hacker") %}
-Passive scan runs in the same pass as the endpoint scan. Secrets and dangerous calls in the code come back with a file and line.
+Passive scan runs in the same pass as the endpoint scan. Hard-coded secrets come back with a file and line.
 {% end %}
 
 ## Rule Locations
@@ -24,6 +24,12 @@ If `NOIR_HOME` is set, rules live in `$NOIR_HOME/passive_rules/` instead. `noir 
 
 The official Docker image ships a rules snapshot at `/opt/noir/passive_rules`. When the user directory is empty, Noir uses that snapshot and skips the clone and the update check, so `-P` works in the container without git or network.
 
+`NOIR_BUNDLED_RULES_PATH` points Noir at a different snapshot directory. It is for packagers and custom images that keep the rules somewhere other than `/opt/noir/passive_rules`. A user directory that has rules in it still wins.
+
+```bash
+NOIR_BUNDLED_RULES_PATH=/usr/share/noir/passive_rules noir scan /app -P
+```
+
 ## Automatic Initialization and Update Checks
 
 With `-P` enabled, Noir:
@@ -31,6 +37,18 @@ With `-P` enabled, Noir:
 2. Checks for updates by comparing local and remote repositories. The remote is fetched at most once a day; scans in between compare against the last fetch. `--passive-scan-auto-update` and `noir rules update` always fetch.
 3. Notifies you when rules are outdated
 4. Updates them, if auto-update is on
+
+Each git command (`clone`, `fetch`) may take up to 20 seconds. When one runs over, Noir stops it and warns:
+
+```
+git fetch timed out after 20s (NOIR_RULES_GIT_TIMEOUT raises the limit).
+```
+
+On a slow network or behind a corporate proxy, raise the limit with `NOIR_RULES_GIT_TIMEOUT`. The value is a whole number of seconds; `0` or a value Noir cannot read keeps the 20-second default.
+
+```bash
+NOIR_RULES_GIT_TIMEOUT=120 noir scan /app -P
+```
 
 Repository: https://github.com/owasp-noir/noir-passive-rules
 
@@ -41,7 +59,7 @@ Repository: https://github.com/owasp-noir/noir-passive-rules
 
 Both options are also configurable via `~/.config/noir/config.yaml` (`passive_scan_auto_update`, `passive_scan_no_update_check`).
 
-You can also manage the rules outside a scan: `noir rules update` pulls the latest rules, `noir rules list` shows the installed rule files, and `noir rules path` prints the rules directory.
+Outside a scan, `noir rules update` pulls the latest rules, `noir rules list` shows the installed rule files, and `noir rules path` prints the rules directory.
 
 ## Example Usage
 

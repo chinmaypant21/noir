@@ -6,8 +6,11 @@ require "../../../../utils/url_path"
 require "../express_constants"
 require "../../../../utils/text_file"
 require "../../../../miniparsers/js_route_extractor"
+require "../../../../miniparsers/js_mount_prefix"
 require "../../../../miniparsers/firebase_functions_extractor"
 require "./js_module_resolver"
+require "../../../../miniparsers/express_middleware"
+require "../../../../miniparsers/express_route_class_mounts"
 
 module Analyzer::Javascript
   # RouterMountScanner handles the two-pass scanning process for Express router mounts.
@@ -22,11 +25,25 @@ module Analyzer::Javascript
     # `.route('/p', app)`). Compiled once per verb — interpolated regex
     # literals would otherwise be rebuilt (full PCRE2 compile) on every
     # scan_literal_mount_calls invocation.
-    MOUNT_CALL_NAMES   = %w[use route]
-    MOUNT_STRING_RES   = MOUNT_CALL_NAMES.map { |c| {c, /(\w+)\.#{c}\s*\(\s*['"]([^'"]+)['"]\s*,\s*/} }.to_h
-    MOUNT_BACKTICK_RES = MOUNT_CALL_NAMES.map { |c| {c, /(\w+)\.#{c}\s*\(\s*`([^`$]+)`\s*,\s*/} }.to_h
-    MOUNT_IDENT_RES    = MOUNT_CALL_NAMES.map { |c| {c, /(\w+)\.#{c}\s*\(\s*(\w+)\s*,\s*/} }.to_h
-    MOUNT_ARRAY_RES    = MOUNT_CALL_NAMES.map { |c| {c, /(\w+)\.#{c}\s*\(\s*\[([^\]]+)\]\s*,\s*/m} }.to_h
+    MOUNT_CALL_NAMES = %w[use route]
+
+    # {string, backtick, identifier, array} prefix forms of `<caller>.<call>(…`.
+    alias MountCallRes = Tuple(Regex, Regex, Regex, Regex)
+
+    def self.mount_call_res(name : String) : MountCallRes
+      # A JS identifier may hold `$`, a regex anchor.
+      c = Regex.escape(name)
+      {/(\w+)\.#{c}\s*\(\s*['"]([^'"]+)['"]\s*,\s*/,
+       /(\w+)\.#{c}\s*\(\s*`([^`]+)`\s*,\s*/,
+       /(\w+)\.#{c}\s*\(\s*(\w+)\s*,\s*/,
+       /(\w+)\.#{c}\s*\(\s*\[([^\]]+)\]\s*,\s*/m}
+    end
+
+    MOUNT_RES = MOUNT_CALL_NAMES.map { |c| {c, mount_call_res(c)} }.to_h
+
+    # Project-local methods that forward their first parameter to `.use(…)`
+    # as the mount path (see `collect_mount_forwarders`), with their regexes.
+    @forwarder_res = {} of String => MountCallRes
 
     # Type alias for file context used in two-pass processing
     alias FileContext = NamedTuple(
@@ -34,6 +51,11 @@ module Analyzer::Javascript
       function_map: Hash(String, String),
       var_to_function: Hash(String, String),
       var_prefix: Hash(String, Array(String)))
+
+    # Resolve a target once. The same mount (and its argument boundary)
+    # survives every deferred placement attempt.
+    private record Mount, file : String, caller : String, prefix : String, target : PrefixTarget,
+      site : Noir::ExpressMiddleware::Use?, before_child : Array(String)
 
     # `framework` is the analyzer that owns this scan — the same Symbol its
     # route pass hands to `JSRouteExtractor.other_shared_extractor_framework?`.
@@ -49,6 +71,7 @@ module Analyzer::Javascript
       @base_path : String,
       @logger : NoirLogger,
       @framework : Symbol = :express,
+      @middleware : Noir::ExpressMiddleware? = nil,
     )
     end
 
@@ -83,27 +106,34 @@ module Analyzer::Javascript
       return ExpressConstants.function_key(file, name) unless content.includes?("export")
       content = Noir::JSRouteExtractor.strip_js_comments(content)
 
+      # A whole-module CommonJS forward preserves every named export.
+      if forward = content.match(MODULE_REEXPORT_RE)
+        if (specifier = forward[1]?) && (target = resolve_require_path(file, specifier))
+          return named_export_key(target, name, depth + 1)
+        end
+      end
+
       content.scan(REEXPORT_LIST_RE) do |m|
         m[1].split(',').each do |item|
           parts = item.strip.split(/\s+as\s+/)
           next unless (parts[1]? || parts[0]) == name
           target = resolve_require_path(file, m[2])
           next unless target
-          return parts[0] == "default" ? ExpressConstants.file_key(target) : named_export_key(target, parts[0], depth + 1)
+          return parts[0] == "default" ? module_key(target) : named_export_key(target, parts[0], depth + 1)
         end
       end
 
       content.scan(CJS_REEXPORT_RE) do |m|
         next unless (m[1]? || m[2]?) == name
         target = resolve_require_path(file, m[3])
-        return ExpressConstants.file_key(target) if target
+        return module_key(target) if target
       end
 
       Noir::JSRouteExtractor.export_bindings(content).each do |local, exported_names|
         next unless exported_names.includes?(name)
         imports = parse_imports(content, file)
         if target = imports[:require_map][local]?
-          return ExpressConstants.file_key(target)
+          return module_key(target)
         elsif target = imports[:function_map][local]?
           return named_export_key(target, exported_name(file, local), depth + 1)
         end
@@ -114,8 +144,34 @@ module Analyzer::Javascript
       ExpressConstants.function_key(file, name)
     end
 
+    # A module that is nothing but `module.exports = require('./app')` (or
+    # `export { default } from './app'`) exports what `./app` exports, so
+    # its prefix belongs on `./app`, where the routes and mounts are.
+    MODULE_REEXPORT_RE = /\A\s*(?:['"]use strict['"];?\s*)?(?:module\.exports\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)|export\s*\{\s*default\s*\}\s*from\s*['"]([^'"]+)['"])\s*;?\s*\z/
+
+    private def module_key(file : String) : Noir::LocatorKey(Array(String))
+      MAX_REEXPORT_DEPTH.times do
+        content = read_source(file)
+        break if content.bytesize > 512
+        m = Noir::JSRouteExtractor.strip_js_comments(content).match(MODULE_REEXPORT_RE) || break
+        file = resolve_require_path(file, m[1]? || m[2]) || break
+      end
+      ExpressConstants.file_key(file)
+    rescue File::Error | IO::Error
+      ExpressConstants.file_key(file)
+    end
+
     private def exported_name(main_file : String, local : String) : String
       @import_names[main_file]?.try(&.[local]?) || local
+    end
+
+    # The extractor returns relative local mounts; this subsystem owns their locator keys.
+    def self.store_local_mounts(file : String, mounts : Hash(String, Array(String)))
+      locator = CodeLocator.instance
+      mounts.each do |binding, prefixes|
+        key = ExpressConstants.binding_key(Noir::PathScope.expand(file), binding)
+        prefixes.each { |prefix| locator.push(key, prefix) unless locator.all(key).includes?(prefix) }
+      end
     end
 
     # Main entry point: scan all files for router mount patterns
@@ -125,23 +181,77 @@ module Analyzer::Javascript
       return scan_register_mounts(main_files, locator) if @framework.in?(:fastify, :restify, :hapi)
       seed_firebase_function_mounts(main_files, locator) if @framework == :express
 
+      collect_mount_forwarders(main_files)
+
       # Global collections for two-pass processing
       file_contexts = Hash(String, FileContext).new
-      global_deferred_mounts = [] of Tuple(String, String, String, String)
+      global_deferred_mounts = [] of Mount
 
       # PASS 1: Scan all files for top-level mounts and collect nested mounts for later
       main_files.each do |main_file|
         process_file_for_mounts(main_file, locator, file_contexts, global_deferred_mounts)
       end
+      scan_route_class_mounts(main_files, file_contexts, global_deferred_mounts, locator) if @framework == :express
+      # Before pass 2, so a hand-off target's own nested mounts defer onto
+      # the prefix it inherits; again after, for factories pass 2 placed.
+      carry_factory_prefixes(main_files, locator) if @framework == :express
 
       # PASS 2: Process all deferred nested mounts now that all top-level mounts are known
       process_deferred_mounts(global_deferred_mounts, file_contexts, locator)
+      carry_factory_prefixes(main_files, locator) if @framework == :express
+      @middleware.try(&.finish)
     end
 
-    REGISTER_CALL_RE    = /\.register\s*\(/
-    REGISTER_PREFIX_RE  = /\bprefix\s*:\s*(?:['"]([^'"]+)['"]|`([^`$]+)`)/
-    REGISTER_MODULE_RE  = /\A(?:await\s+)?(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)(?:\.default)?\z/
-    REGISTER_BINDING_RE = /\A([A-Za-z_$][\w$]*)(?:\.([A-Za-z_$][\w$]*))?\z/
+    # `app.lazyUse = function lazyUse(mountPath, requireFn) { app.use(mountPath, …) }`
+    # and the arrow form: a method whose definition hands its first parameter
+    # to `.use(…)` as the mount path. A call to it is a mount, read the same
+    # way `.use('/p', child)` is. Read off the definition, so no wrapper name
+    # is assumed.
+    FORWARDER_FUNCTION_RE = /\.([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?function\b[^(]*\(/
+    FORWARDER_ARROW_RE    = /\.([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?\(/
+    FIRST_PARAM_RE        = /\A\s*([A-Za-z_$][\w$]*)\s*(?:,|\z)/
+    USE_FIRST_ARG_RE      = /\.use\s*\(\s*([A-Za-z_$][\w$]*)\s*,/
+
+    private def collect_mount_forwarders(main_files : Array(String))
+      main_files.each do |file|
+        content = read_source(file)
+        next unless content.includes?(".use(") || content.includes?(".use (")
+        content = Noir::JSRouteExtractor.strip_js_comments(content)
+        {FORWARDER_FUNCTION_RE, FORWARDER_ARROW_RE}.each do |re|
+          content.scan(re) do |m|
+            name = m[1]
+            next if MOUNT_RES.has_key?(name) || @forwarder_res.has_key?(name)
+            open_paren = m.byte_end(0) - 1
+            close_paren = Noir::JSLiteralScanner.find_matching_paren_at_byte(content, open_paren) || next
+            param = content.byte_slice(open_paren + 1, close_paren - open_paren - 1).match(FIRST_PARAM_RE).try(&.[1]) || next
+            rest = Noir::TextFile.byte_window(content, close_paren + 1, 8)
+            body_start = re == FORWARDER_ARROW_RE ? rest.match(/\A\s*=>\s*\{/) : rest.match(/\A\s*\{/)
+            next unless body_start
+            open_brace = close_paren + body_start.byte_end(0)
+            close_brace = Noir::JSLiteralScanner.find_matching_brace_at_byte(content, open_brace) || next
+            body = content.byte_slice(open_brace, close_brace - open_brace + 1)
+            forwards = false
+            body.scan(USE_FIRST_ARG_RE) { |u| forwards = true if u[1] == param }
+            next unless forwards
+            @forwarder_res[name] = RouterMountScanner.mount_call_res(name)
+            @logger.debug "Mount forwarder: .#{name}(path, …) => .use(path, …) (#{file})"
+          end
+        end
+      rescue File::Error | IO::Error
+      end
+    end
+
+    REGISTER_CALL_RE   = /\.register\s*\(/
+    REGISTER_PREFIX_RE = /\bprefix\s*:\s*(?:['"]([^'"]*)['"]|`([^`$]*)`)/
+    # A `prefix` key (`prefix:`, `'prefix':`, shorthand `{ prefix }`), not
+    # the word as a string value (`{ namespace: 'prefix' }`).
+    REGISTER_PREFIX_KEY_RE = /\bprefix(?:['"]?\s*:|\s*[,}])/
+    REGISTER_MODULE_RE     = /\A(?:await\s+)?(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)(?:\.default)?\z/
+    REGISTER_BINDING_RE    = /\A([A-Za-z_$][\w$]*)(?:\.([A-Za-z_$][\w$]*))?\z/
+    # A statement that only calls a function on one bare argument.
+    DIRECT_PLUGIN_CALL_RE = /(?:^|[;{])[ \t]*(?:await\s+)?([A-Za-z_$][\w$]*)\s*\(\s*[A-Za-z_$][\w$]*\s*\)\s*(?:;|$)/m
+    # A plugin written inline: `async (v1) => {`, `function (f, o, done) {`, `f => {`.
+    INLINE_PLUGIN_RE = /\A\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]*)?=>|[A-Za-z_$][\w$]*\s*=>)/
     # restify-router: `usersRouter.applyRoutes(server, '/users')` and the
     # nested `router.add('/v1', v1Router)`.
     APPLY_ROUTES_RE = /((?:require\s*\(\s*['"][^'"]+['"]\s*\))|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*\.applyRoutes\s*\(\s*[\w$.]+\s*,\s*(?:['"]([^'"]+)['"]|`([^`$]+)`)/
@@ -150,6 +260,11 @@ module Analyzer::Javascript
     # Hapi nests the prefix under `routes`, on the options or per plugin item.
     HAPI_ROUTES_PREFIX_RE = /\broutes\s*:\s*\{[^}]*?\bprefix\s*:\s*(?:['"]([^'"]+)['"]|`([^`$]+)`)/
     HAPI_PLUGIN_FIELD_RE  = /\A\s*plugin\s*:\s*(.+)\z/m
+    # A Glue manifest lists its plugins as data, not `.register(` calls:
+    # `registrations: [{ plugin: { register: './api' }, options: { routes } }]`
+    # (Glue 4) or `register: { plugins: [{ plugin: '../lib', routes }] }`.
+    GLUE_PLUGIN_LIST_RE = /\bregistrations\s*:\s*\[|\bregister\s*:\s*\{\s*plugins\s*:\s*\[/
+    GLUE_PLUGIN_PATH_RE = /\A(?:\{\s*register\s*:\s*)?['"](\.{1,2}\/[^'"]*|\.{1,2})['"]/
 
     # Plugin/router mounts whose child lives in another file:
     #   Fastify  `<instance>.register(<plugin>, { prefix: '/p' })`
@@ -162,11 +277,10 @@ module Analyzer::Javascript
     # a tree whose roots are the files nothing mounts. Same-file children are
     # the route extractor's job.
     private def scan_register_mounts(main_files : Array(String), locator : CodeLocator)
-      # from_file => [{prefix, target key, target module file}]
-      edges = Hash(String, Array(Tuple(String, Noir::LocatorKey(Array(String)), String))).new
+      edges = Hash(String, Array(PluginEdge)).new
       main_files.each do |file|
         content = read_source(file)
-        next unless @framework.in?(:fastify, :hapi) ? content.includes?(".register") : content.includes?(".applyRoutes") || content.includes?(".add")
+        next unless @framework.in?(:fastify, :hapi) ? content.includes?(".register") || (@framework == :hapi && content.matches?(GLUE_PLUGIN_LIST_RE)) || (@framework == :fastify && direct_plugin_calls?(content)) : content.includes?(".applyRoutes") || content.includes?(".add")
         # A test app that mounts the router under a prefix of its own is not
         # a production mount.
         next if Noir::JSRouteExtractor.test_file?(file, content)
@@ -176,12 +290,33 @@ module Analyzer::Javascript
         content = Noir::JSRouteExtractor.strip_js_comments(content)
         imports = nil.as(NamedTuple(require_map: Hash(String, String), function_map: Hash(String, String), var_to_function: Hash(String, String))?)
 
-        each_plugin_mount(content) do |plugin, prefix|
-          next unless mount_prefix?(prefix)
+        each_plugin_mount(content, file) do |plugin, prefix, origin, direct|
+          # Fastify: a register without a prefix still serves the child under
+          # the parent's own prefix, so it is an edge of the tree too.
+          next unless mount_prefix?(prefix.lchop(Noir::JSMountPrefix::UNREAD)) || prefix == Noir::JSMountPrefix::UNREAD.to_s || (prefix.empty? && @framework == :fastify)
 
           plugin = plugin.strip
+          if direct
+            # `registerUsers(server)`: only a function that routes or
+            # registers on the parameter it is handed is a plugin, and only
+            # its own registrations are walked under this prefix.
+            imports ||= parse_imports(content, file)
+            target_file = imports[:function_map][plugin]? || next
+            name = exported_name(file, plugin)
+            plugin_function_spans(target_file, name) || next
+            (edges[Noir::PathScope.expand(file)] ||= [] of PluginEdge) << PluginEdge.new(prefix, ExpressConstants.function_key(target_file, name), target_file, origin, name)
+            next
+          end
           target = if module_match = plugin.match(REGISTER_MODULE_RE)
                      resolve_require_path(file, module_match[1]).try { |t| {ExpressConstants.file_key(t), t} }
+                   elsif spec = plugin.match(GLUE_PLUGIN_PATH_RE)
+                     # Glue resolves against `relativeTo`, conventionally the
+                     # composing file's `__dirname`; a standalone manifest kept
+                     # one level down (`config/manifest.js`) names paths from there.
+                     # Resolve from these two directories. The `relativeTo` option is ignored.
+                     (resolve_require_path(file, spec[1]) ||
+                       (content.includes?(".compose(") ? nil : resolve_require_path(File.join(File.dirname(File.dirname(file)), "index.js"), spec[1])))
+                       .try { |t| {ExpressConstants.file_key(t), t} }
                    elsif binding = plugin.match(REGISTER_BINDING_RE)
                      imports ||= parse_imports(content, file)
                      local, prop = binding[1], binding[2]?
@@ -192,30 +327,78 @@ module Analyzer::Javascript
                      end
                    end
           next unless target
-          (edges[Noir::PathScope.expand(file)] ||= [] of Tuple(String, Noir::LocatorKey(Array(String)), String)) << {prefix, target[0], target[1]}
+          (edges[Noir::PathScope.expand(file)] ||= [] of PluginEdge) << PluginEdge.new(prefix, target[0], target[1], origin, nil)
         end
       rescue e : File::Error | IO::Error
         @logger.debug "Error scanning #{file} for plugin mounts (#{e.class}): #{e.message}"
       end
 
-      registered = edges.values.flat_map(&.map(&.[2])).to_set
+      registered = edges.values.flat_map { |list| list.reject(&.scope).map(&.target) }.to_set
+      # A module entered only through direct calls still runs its other
+      # registrations as a root; the spans those calls walk are theirs.
+      called = Hash(String, Array(Tuple(Int32, Int32))).new
+      edges.each_value do |list|
+        list.each do |edge|
+          name = edge.scope || next
+          plugin_function_spans(edge.target, name).try { |spans| (called[edge.target] ||= [] of Tuple(Int32, Int32)).concat(spans.map(&.[1])) }
+        end
+      end
+      visited = Set(Tuple(String, String, String?)).new
       edges.each_key do |root|
         next if registered.includes?(root)
-        descend_register_mounts(root, "", edges, locator, Set{root})
+        descend_register_mounts(root, "", edges, locator, Set{root}, visited, nil, called[root]?)
       end
     end
 
+    # Only a file that names Fastify (`FastifyInstance`, a `fastify` param)
+    # hands its instance to a plugin by a plain call; any other module's
+    # `validate(input)` would cost an import resolution per file.
+    private def direct_plugin_calls?(content : String) : Bool
+      content.includes?("astify") && content.matches?(DIRECT_PLUGIN_CALL_RE)
+    end
+
     # Yields each cross-file mount site as {child expression, prefix}.
-    private def each_plugin_mount(content : String, &)
+    private def each_plugin_mount(content : String, file : String, &)
       if @framework == :fastify
+        # `register(async (v1) => { v1.register(users) }, { prefix: '/api/v1' })`:
+        # a register inside an inline plugin's body inherits that plugin's
+        # prefix. Byte ranges of the inline plugins' arguments, each with its
+        # full prefix (enclosing plugins included), in source order.
+        inline_plugins = [] of Tuple(Int32, Int32, String)
+        enclosing_prefix = ->(offset : Int32) do
+          inline_plugins.reverse_each { |open, close, prefix| return prefix if open <= offset <= close }
+          ""
+        end
         content.scan(REGISTER_CALL_RE) do |m|
-          args = extract_use_call_args(content, m.byte_end(0))
+          args_start = m.byte_end(0)
+          scanned = Noir::JSLiteralScanner.extract_paren_content_at_byte(content, args_start) || next
+          args = scanned.content
           plugin = first_top_level_argument(args)
-          prefix_match = args[plugin.size..].match(REGISTER_PREFIX_RE)
-          next unless prefix_match
+          options = args[plugin.size..]
+          prefix_match = options.match(REGISTER_PREFIX_RE)
+          prefix = prefix_match.try { |pm| pm[1]? || pm[2] } || ""
+          # `{ prefix: API_PREFIX }`, `{ prefix: `${API_PREFIX}/users` }`: read
+          # like an Express mount path; one still unread keeps the marker.
+          if !prefix_match && options.matches?(REGISTER_PREFIX_KEY_RE)
+            expression = register_prefix_expression(options) || next
+            prefix = Noir::JSMountPrefix.read(expression, Noir::JSRouteExtractor.file_string_constants(file, content), content)
+          end
           # Fastify adds the leading slash itself: `{ prefix: 'api/v1' }`.
-          prefix = prefix_match[1]? || prefix_match[2]
-          yield plugin, prefix.starts_with?('/') ? prefix : "/#{prefix}"
+          prefix = "/#{prefix}" unless prefix.empty? || prefix.lchop(Noir::JSMountPrefix::UNREAD).starts_with?('/') || prefix == Noir::JSMountPrefix::UNREAD.to_s
+          enclosing = enclosing_prefix.call(args_start)
+          prefix = Noir::JSMountPrefix.join(enclosing, prefix) unless enclosing.empty?
+          if plugin.matches?(INLINE_PLUGIN_RE)
+            inline_plugins << {args_start, scanned.end_pos, prefix} unless prefix.empty?
+            next
+          end
+          yield plugin, prefix, args_start, false
+        end
+        # `await registerUsersRouter(server)`: a plugin called directly on the
+        # instance adds its routes to that instance, under its prefix.
+        if direct_plugin_calls?(content)
+          content.scan(DIRECT_PLUGIN_CALL_RE) do |m|
+            yield m[1], enclosing_prefix.call(m.byte_begin(1)), m.byte_begin(1), true
+          end
         end
       elsif @framework == :hapi
         content.scan(REGISTER_CALL_RE) do |m|
@@ -224,20 +407,45 @@ module Analyzer::Javascript
           options_prefix = hapi_routes_prefix(args[first.size..])
           first = first.strip
           items = first.starts_with?('[') && first.ends_with?(']') ? split_at_top_level_commas(first[1...-1]) : [first]
-          items.each do |item|
-            item = item.strip
-            if item.starts_with?('{') && item.ends_with?('}')
-              plugin = split_at_top_level_commas(item[1...-1]).find_value { |field| field.match(HAPI_PLUGIN_FIELD_RE).try(&.[1]) }
-              prefix = hapi_routes_prefix(item) || options_prefix
-            else
-              plugin, prefix = item, options_prefix
-            end
-            yield plugin, prefix if plugin && prefix
-          end
+          each_hapi_plugin_item(items, options_prefix) { |plugin, prefix| yield plugin, prefix, m.byte_begin(0), false }
+        end
+        content.scan(GLUE_PLUGIN_LIST_RE) do |m|
+          open = m.end(0) - 1
+          close = Noir::JSLiteralScanner.find_matching_bracket(content, open) || next
+          items = split_at_top_level_commas(content[(open + 1)...close])
+          each_hapi_plugin_item(items, nil) { |plugin, prefix| yield plugin, prefix, m.byte_begin(0), false }
         end
       else
-        content.scan(APPLY_ROUTES_RE) { |m| yield m[1], m[2]? || m[3] }
-        content.scan(RESTIFY_ADD_RE) { |m| yield m[3], m[1]? || m[2] }
+        content.scan(APPLY_ROUTES_RE) { |m| yield m[1], m[2]? || m[3], m.byte_begin(0), false }
+        content.scan(RESTIFY_ADD_RE) { |m| yield m[3], m[1]? || m[2], m.byte_begin(0), false }
+      end
+    end
+
+    # The value expression of the `prefix` key of a register call's options
+    # (the text after its plugin argument).
+    private def register_prefix_expression(options : String) : String?
+      open = options.index('{') || return
+      close = Noir::JSLiteralScanner.find_matching_brace(options, open) || return
+      Noir::TopLevelSplit.split(options[(open + 1)...close], ',', Noir::TopLevelSplit::Rules::JS_POSITIONAL_ARGS).each do |entry|
+        if m = entry.match(/\A\s*['"]?prefix['"]?\s*:\s*(.+)\z/m)
+          return m[1].strip
+        end
+      end
+      nil
+    end
+
+    # `{ plugin: <x>, routes: { prefix } }` items (the prefix may also sit
+    # under `options`), or a bare plugin taking the call's own prefix.
+    private def each_hapi_plugin_item(items : Array(String), options_prefix : String?, &)
+      items.each do |item|
+        item = item.strip
+        if item.starts_with?('{') && item.ends_with?('}')
+          plugin = split_at_top_level_commas(item[1...-1]).find_value { |field| field.match(HAPI_PLUGIN_FIELD_RE).try(&.[1]) }
+          prefix = hapi_routes_prefix(item) || options_prefix
+        else
+          plugin, prefix = item, options_prefix
+        end
+        yield plugin, prefix if plugin && prefix
       end
     end
 
@@ -246,16 +454,179 @@ module Analyzer::Javascript
     end
 
     private def descend_register_mounts(file : String, parent : String,
-                                        edges : Hash(String, Array(Tuple(String, Noir::LocatorKey(Array(String)), String))),
-                                        locator : CodeLocator, on_path : Set(String))
-      edges[file]?.try &.each do |prefix, key, target|
+                                        edges : Hash(String, Array(PluginEdge)),
+                                        locator : CodeLocator, on_path : Set(String),
+                                        visited : Set(Tuple(String, String, String?)),
+                                        scope : Array(Tuple(Int32, Int32))? = nil,
+                                        excluded : Array(Tuple(Int32, Int32))? = nil)
+      edges[file]?.try &.each do |edge|
+        # Entered through a directly called function: that function's own
+        # registrations (and its same-file helpers'), not every plugin its
+        # module mounts.
+        next if scope && scope.none? { |from, to| from <= edge.origin <= to }
+        next if excluded && excluded.any? { |from, to| from <= edge.origin <= to }
+        target = edge.target
         next if on_path.includes?(target)
-        combined = Noir::URLPath.join(parent, prefix)
-        push_prefix_to_locator(locator, key, combined, "Mapped plugin mount prefix: #{target} => #{combined}")
+        combined = edge.prefix.empty? ? parent : Noir::JSMountPrefix.join(parent, edge.prefix)
+        # "" too: a plugin also registered unprefixed at the root keeps its
+        # root URL next to the prefixes it inherits elsewhere. Pushed before
+        # the memo: two named exports of one file are two keys.
+        push_prefix_to_locator(locator, edge.key, combined, "Mapped plugin mount prefix: #{target} => #{combined}")
+        # A file's own mounts walked once under a prefix are not walked
+        # again: plugins registered from several parents would otherwise fan
+        # out exponentially.
+        next unless visited.add?({target, combined, edge.scope})
         on_path << target
-        descend_register_mounts(target, combined, edges, locator, on_path)
+        inner = edge.scope.try { |name| plugin_function_spans(target, name) }
+        # A same-file helper the plugin hands its instance to registers on
+        # the same instance: its own routes take the prefix too.
+        inner.try &.each do |helper, _|
+          next if helper == edge.scope
+          push_prefix_to_locator(locator, ExpressConstants.function_key(target, helper), combined, "Mapped plugin helper prefix: #{target}:#{helper} => #{combined}")
+        end
+        descend_register_mounts(target, combined, edges, locator, on_path, visited, inner.try(&.map(&.[1])))
         on_path.delete(target)
       end
+    end
+
+    # A cross-file plugin mount: `prefix` from the register site at byte
+    # `origin` of the mounting file. `scope` names the function a direct
+    # call (`registerUsers(server)`) entered, nil for a `register(...)`.
+    record PluginEdge, prefix : String, key : Noir::LocatorKey(Array(String)), target : String, origin : Int32, scope : String?
+
+    # `const name = async (server) => { … }` / `function name(server) { … }`
+    # in `file`, as the byte range of its body, when the body routes on,
+    # registers on, or hands on its first parameter (`server.route(`,
+    # `server.register(`, `registerUsers(server)`). Offsets index the
+    # comment-stripped source, as edge origins do.
+    PLUGIN_USE_OF_PARAM = ->(param : String) { /(?<![\w$.])#{Regex.escape(param)}\s*\.\s*(?:register|route|get|post|put|patch|delete|del|head|options|all)\s*[<(]|(?<![\w$.])[A-Za-z_$][\w$]*\s*\(\s*#{Regex.escape(param)}\s*[,)]/ }
+    # `registerLocal(server)` inside a plugin's body: a same-file function
+    # handed the plugin's instance.
+    HANDED_PARAM_CALL = ->(param : String) { /(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(\s*#{Regex.escape(param)}\s*[,)]/ }
+    @plugin_function_spans = Hash(Tuple(String, String), Array(Tuple(String, Tuple(Int32, Int32)))?).new
+
+    # The body spans of plugin function `name` in `file` and of the same-file
+    # functions it hands its instance to, transitively, each with its name;
+    # nil when `name` is no plugin (see `find_function_body`).
+    private def plugin_function_spans(file : String, name : String) : Array(Tuple(String, Tuple(Int32, Int32)))?
+      key = {file, name}
+      return @plugin_function_spans[key] if @plugin_function_spans.has_key?(key)
+      @plugin_function_spans[key] = collect_plugin_function_spans(file, name)
+    end
+
+    private def collect_plugin_function_spans(file : String, name : String) : Array(Tuple(String, Tuple(Int32, Int32)))?
+      content = Noir::JSRouteExtractor.strip_js_comments(read_source(file))
+      first = find_function_body(content, name) || return
+      return unless content.byte_slice(first[0], first[1] - first[0] + 1).matches?(PLUGIN_USE_OF_PARAM.call(first[2]))
+      spans = [{name, {first[0], first[1]}}]
+      queue = [first]
+      seen = Set{name}
+      while body = queue.shift?
+        content.byte_slice(body[0], body[1] - body[0] + 1).scan(HANDED_PARAM_CALL.call(body[2])) do |m|
+          helper = m[1]
+          next unless seen.add?(helper)
+          found = find_function_body(content, helper) || next
+          spans << {helper, {found[0], found[1]}}
+          queue << found
+        end
+      end
+      spans
+    rescue File::Error | IO::Error
+      nil
+    end
+
+    # `const name = async (server) => { … }` / `function name(server) { … }`:
+    # its body's `{`, matching `}` and first parameter. A `{` counts only
+    # right after `=>` (or a function's `)`), past a return-type annotation;
+    # an expression body (`(s) => s.user`) has none.
+    private def find_function_body(content : String, name : String) : Tuple(Int32, Int32, String)?
+      escaped = Regex.escape(name)
+      arrow = true
+      head = content.match(/\b(?:const|let|var)\s+#{escaped}\s*(?::[^=]+)?=\s*(?:async\s+)?(\()\s*([A-Za-z_$][\w$]*)/)
+      unless head
+        arrow = false
+        head = content.match(/\b(?:const|let|var)\s+#{escaped}\s*(?::[^=]+)?=\s*(?:async\s+)?function\b[^(]*(\()\s*([A-Za-z_$][\w$]*)/) ||
+               content.match(/\bfunction\s+#{escaped}\s*(\()\s*([A-Za-z_$][\w$]*)/) || return
+      end
+      function_body_after(content, head, arrow)
+    end
+
+    # The body `{`, matching `}` and first parameter of the function whose
+    # parameter list opens at `head`'s first group.
+    private def function_body_after(content : String, head : Regex::MatchData, arrow : Bool) : Tuple(Int32, Int32, String)?
+      params_close = Noir::JSLiteralScanner.find_matching_paren_at_byte(content, head.byte_begin(1)) || return
+      rest = Noir::TextFile.byte_window(content, params_close + 1, 256)
+      lead = rest.match(arrow ? ARROW_BODY_START : FUNCTION_BODY_START) || return
+      open = params_close + 1 + lead.byte_end(0)
+      close = Noir::JSLiteralScanner.find_matching_brace_at_byte(content, open) || return
+      {open, close, head[2]}
+    end
+
+    ARROW_BODY_START    = /\A\s*(?::[^={};]*)?=>\s*(?=\{)/
+    FUNCTION_BODY_START = /\A\s*(?::[^={};]*)?(?=\{)/
+
+    # `app.use('/api', routes(router))` with `routes/index.js` being
+    # `module.exports = (router) => { users(router); require('./notes')(router) }`:
+    # the module's prefix is the router's, so a module whose exported
+    # function the factory hands that router to, and which routes on it,
+    # is served under the same prefixes. Followed transitively; a target
+    # is re-queued only when it gains a prefix, so a require cycle ends.
+    # Only default exports are resolved. Named factory exports are skipped.
+    DEFAULT_EXPORT_ARROW_RE    = /(?:\bmodule\s*\.\s*exports\s*=|\bexport\s+default)\s*(?:async\s+)?(\()\s*([A-Za-z_$][\w$]*)/
+    DEFAULT_EXPORT_FUNCTION_RE = /(?:\bmodule\s*\.\s*exports\s*=|\bexport\s+default)\s*(?:async\s+)?function\b[^(]*(\()\s*([A-Za-z_$][\w$]*)/
+    HANDED_REQUIRE_CALL        = ->(param : String) { /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)\s*\(\s*#{Regex.escape(param)}\s*[,)]/ }
+    @factory_targets = Hash(String, Array(String)).new
+
+    private def carry_factory_prefixes(main_files : Array(String), locator : CodeLocator)
+      queue = Deque(String).new(main_files.map { |file| Noir::PathScope.expand(file) })
+      while file = queue.shift?
+        prefixes = locator.all(ExpressConstants.file_key(file))
+        next if prefixes.empty?
+        factory_targets(file).each do |target|
+          key = ExpressConstants.file_key(target)
+          grew = false
+          prefixes.each do |prefix|
+            @middleware.try &.carry(ExpressConstants.file_key(file).name, key.name, prefix)
+            next if locator.all(key).includes?(prefix)
+            push_prefix_to_locator(locator, key, prefix, "Mapped factory hand-off prefix: #{file} -> #{target} => #{prefix}")
+            grew = true
+          end
+          queue << target if grew
+        end
+      end
+    end
+
+    # Modules whose default-exported function `file`'s default-exported
+    # function hands its first parameter to, when that function routes on
+    # (or hands on) the parameter it receives.
+    private def factory_targets(file : String) : Array(String)
+      @factory_targets[file] ||= begin
+        targets = [] of String
+        if body = default_export_body(file)
+          content, open, close, param = body
+          span = content.byte_slice(open, close - open + 1)
+          imports = parse_imports(content, file)
+          span.scan(HANDED_PARAM_CALL.call(param)) { |m| (target = imports[:require_map][m[1]]?) && targets << target }
+          span.scan(HANDED_REQUIRE_CALL.call(param)) { |m| resolve_require_path(file, m[1]).try { |target| targets << target } }
+          targets.select! do |target|
+            next false if target == file
+            inner = default_export_body(target) || next false
+            inner[0].byte_slice(inner[1], inner[2] - inner[1] + 1).matches?(PLUGIN_USE_OF_PARAM.call(inner[3]))
+          end
+        end
+        targets.uniq
+      end
+    end
+
+    private def default_export_body(file : String) : Tuple(String, Int32, Int32, String)?
+      content = read_source(file)
+      return unless content.includes?("exports") || content.includes?("export default")
+      content = Noir::JSRouteExtractor.strip_js_comments(content)
+      found = content.match(DEFAULT_EXPORT_ARROW_RE).try { |head| function_body_after(content, head, true) } ||
+              content.match(DEFAULT_EXPORT_FUNCTION_RE).try { |head| function_body_after(content, head, false) } || return
+      {content, found[0], found[1], found[2]}
+    rescue File::Error | IO::Error
+      nil
     end
 
     # The handler is the last argument: `onRequest(app)` / `onRequest({ region }, app)`.
@@ -271,8 +642,7 @@ module Analyzer::Javascript
           next unless trigger.kind == "onRequest"
           trigger.args.match(FIREBASE_APP_HANDLER).try { |m| {trigger.name, m[1]} }
         end
-        # ponytail: one app per file; a prefix is file-wide, so two apps in one
-        # file would each pick up the other's prefix. Needs per-variable scoping.
+        # A prefix applies to all apps in the file.
         next unless apps.size == 1
 
         name, app = apps.first
@@ -287,15 +657,28 @@ module Analyzer::Javascript
       end
     end
 
+    MIDDLEWARE_ALL_RE = /\b(?!Promise\s*\.)([\w$]+)\s*\.\s*all\s*\(/
+
     # Process a single file for router mounts
     private def process_file_for_mounts(
       main_file : String,
       locator : CodeLocator,
       file_contexts : Hash(String, FileContext),
-      global_deferred_mounts : Array(Tuple(String, String, String, String)),
+      global_deferred_mounts : Array(Mount),
     )
       content = read_source(main_file)
 
+      # Cheap pre-filter: every code path in this scanner is downstream
+      # of a `.use(...)` or `.route(...)` call (literal mount, no-prefix
+      # mount, the `defaultRoutes.forEach(... router.use(...))`
+      # config-array form, plus Hono-style `app.route('/api', child)`
+      # mounts). Substring-checking once skips the imports parse + three
+      # full-content regex scans on the vast majority of files in a large
+      # codebase (tests, helpers, UI components, fixtures), which contain
+      # no router mounts at all.
+      return unless (@middleware && content.matches?(/\.\s*(?:all|use)\s*\(/)) || content.includes?(".use(") || content.includes?(".use (") ||
+                    content.includes?(".route(") || content.includes?(".route (") ||
+                    @forwarder_res.each_key.any? { |name| content.includes?(".#{name}(") }
       # A file that imports a *different* shared-extractor framework is not
       # ours to mount. Its own analyzer resolves its prefixes (koa.cr's
       # `resolve_koa_mount_prefixes`, oak.cr's equivalent) and writes them to
@@ -307,16 +690,6 @@ module Analyzer::Javascript
       # second copy of the other framework's routes.
       return if Noir::JSRouteExtractor.other_shared_extractor_framework?(content, @framework)
 
-      # Cheap pre-filter: every code path in this scanner is downstream
-      # of a `.use(...)` or `.route(...)` call (literal mount, no-prefix
-      # mount, the `defaultRoutes.forEach(... router.use(...))`
-      # config-array form, plus Hono-style `app.route('/api', child)`
-      # mounts). Substring-checking once skips the imports parse + three
-      # full-content regex scans on the vast majority of files in a large
-      # codebase (tests, helpers, UI components, fixtures), which contain
-      # no router mounts at all.
-      return unless content.includes?(".use(") || content.includes?(".use (") ||
-                    content.includes?(".route(") || content.includes?(".route (")
       # A test app that mounts the router under a prefix of its own (or none)
       # adds a phantom prefixed copy of every production route.
       return if Noir::JSRouteExtractor.test_file?(main_file, content)
@@ -325,6 +698,14 @@ module Analyzer::Javascript
       # commented-out mount must not add one. Lines and columns are kept.
       content = Noir::JSRouteExtractor.strip_js_comments(content)
 
+      # Promise.all is common in UI code. It passes the raw call gate but
+      # never registers middleware. Check the same receiver the .all pass
+      # reads, after blanking comments that may separate a receiver and dot.
+      return unless content.matches?(/\.\s*(?:use|route)\s*\(/) ||
+                    content.matches?(MIDDLEWARE_ALL_RE) ||
+                    @forwarder_res.each_key.any? { |name| content.includes?(".#{name}(") }
+
+      deferred_start = global_deferred_mounts.size
       # Parse imports
       @export_bindings[main_file] = Noir::JSRouteExtractor.export_bindings(content)
       imports = parse_imports(content, main_file)
@@ -332,6 +713,24 @@ module Analyzer::Javascript
       function_map = imports[:function_map]
       var_to_function = imports[:var_to_function]
       prefix_constants = extract_string_constants(content)
+      prefix_constants.merge!(mount_constants(main_file, content)) if @framework.in?(:express, :hono)
+      # `const { API_PATH } = require('./paths')`: the module's own constant.
+      function_map.each do |name, file|
+        next if prefix_constants.has_key?(name)
+        value = module_string_constants(file)[name]?
+        prefix_constants[name] = value if value
+      end
+
+      if middleware = @middleware
+        content.scan(MIDDLEWARE_ALL_RE) do |match|
+          args = split_at_top_level_commas(extract_use_call_args(content, match.byte_end(0)))
+          next if args.size < 2
+          first = args.shift
+          express_mount_prefixes(first, prefix_constants, content, main_file).each do |prefix|
+            middleware.register(Noir::ExpressMiddleware::Use.new(Noir::PathScope.expand(main_file), match[1], match.byte_begin(0), prefix, args, "all", Noir::ExpressMiddleware.literal_scope(first, prefix)))
+          end
+        end
+      end
 
       # Store arrays of prefixes per router variable to support multi-mount scenarios
       var_prefix = Hash(String, Array(String)).new { |h, k| h[k] = [] of String }
@@ -343,11 +742,22 @@ module Analyzer::Javascript
         require_map, function_map, var_to_function, var_prefix, global_deferred_mounts, prefix_constants)
       scan_literal_mount_calls(content, "route", main_file, locator,
         require_map, function_map, var_to_function, var_prefix, global_deferred_mounts, prefix_constants)
+      @forwarder_res.each_key do |name|
+        next unless content.includes?(".#{name}(")
+        scan_literal_mount_calls(content, name, main_file, locator,
+          require_map, function_map, var_to_function, var_prefix, global_deferred_mounts, prefix_constants)
+      end
+
+      # Prefixed chain links first, like the literal scans above: a path-less
+      # `api.use(x)` resolves through the prefix they give `api`.
+      scan_chained_router_mounts(content, main_file, locator, require_map, function_map,
+        var_to_function, var_prefix, global_deferred_mounts, prefix_constants, with_prefix: true)
 
       # Scan for .use(router) patterns where prefix is omitted (defaults to '/')
       # The negative lookahead `(?!\s*['"])` prevents matching calls that have a
       # string literal as the first argument, avoiding double processing with the above scan.
-      content.scan(/(\w+)\.use\s*\(/) do |m|
+      use_call = @framework == :express ? /([\w$]+)\s*\.\s*use\s*\(/ : /(\w+)\.use\s*\(/
+      content.scan(use_call) do |m|
         next unless m.size >= 2
 
         caller = m[1]
@@ -355,11 +765,14 @@ module Analyzer::Javascript
         # Position scanner to start right after the opening parenthesis
         match_end = m.byte_end(0)
         args = extract_use_call_args(content, match_end)
-        next if explicit_mount_prefix_args?(args, prefix_constants)
+        next if explicit_mount_prefix_args?(args, prefix_constants) && !Noir::JSRouteExtractor.mount_middleware?(first_top_level_argument(args), content, main_file)
 
         process_use_call(content, match_end, caller, prefix, main_file, locator,
-          require_map, function_map, var_to_function, var_prefix, global_deferred_mounts)
+          require_map, function_map, var_to_function, var_prefix, global_deferred_mounts, path_scoped: false)
       end
+
+      scan_chained_router_mounts(content, main_file, locator, require_map, function_map,
+        var_to_function, var_prefix, global_deferred_mounts, prefix_constants, with_prefix: false)
 
       # Scan for route-config-array + forEach iteration:
       #   const defaultRoutes = [
@@ -385,7 +798,12 @@ module Analyzer::Javascript
       # handled by the parser's first-pass `.route(...)` scan instead.
       scan_hono_route_mounts(content, main_file, locator, require_map, function_map)
 
-      # Store file context for second pass
+      # Only deferred placements need this file's imports and local prefixes
+      # again. Immediate placements have already consumed them.
+      if global_deferred_mounts.size == deferred_start && !(@framework == :express && Noir::ExpressRouteClassMounts.candidate?(content))
+        @export_bindings.delete(main_file)
+        return
+      end
       file_contexts[main_file] = {
         require_map:     require_map,
         function_map:    function_map,
@@ -408,10 +826,20 @@ module Analyzer::Javascript
       function_map : Hash(String, String),
       var_to_function : Hash(String, String),
       var_prefix : Hash(String, Array(String)),
-      global_deferred_mounts : Array(Tuple(String, String, String, String)),
+      global_deferred_mounts : Array(Mount),
+      path_scoped : Bool = true,
+      written : String? = nil,
+      register_scope : Bool = true,
     )
       # Extract arguments with literal-aware scanning
       args = extract_use_call_args(content, match_end)
+
+      site = if middleware = @middleware
+               steps = split_at_top_level_commas(args).reject(&.blank?)
+               use = Noir::ExpressMiddleware::Use.new(Noir::PathScope.expand(main_file), caller, match_end, path_scoped ? prefix : nil, steps, written: written)
+               middleware.register(use) if register_scope
+               use
+             end
 
       # Extract router reference from args
       ref = extract_router_reference(args, require_map, function_map, var_to_function)
@@ -420,19 +848,79 @@ module Analyzer::Javascript
 
       return unless router_var || router_file_direct
 
-      if caller == "app"
-        # Top-level mount
-        store_top_level_mount(locator, router_var, router_file_direct, prefix, main_file,
-          require_map, function_map, var_to_function, var_prefix)
-      else
-        # Nested mount - try to resolve parent prefixes
-        processed = store_nested_mount(locator, router_var, router_file_direct, prefix, caller, main_file,
-          require_map, function_map, var_to_function, var_prefix)
+      # `app.use('/p', usersRouter, postsRouter)` / `app.use('/p', [a, b])`:
+      # every imported router of the call is mounted.
+      routers = [router_var]
+      routers.concat(other_imported_routers(args, router_var, require_map, function_map)) if router_var && !router_file_direct
+      routers.each do |mounted|
+        target = router_prefix_target(mounted, router_file_direct, main_file, require_map, function_map, var_to_function)
+        next unless target
+        steps = site.try(&.before_child(router_file_direct || mounted, router_file_direct)) || [] of String
+        mount = Mount.new(main_file, caller, prefix, target, site, steps)
+        context = {require_map: require_map, function_map: function_map, var_to_function: var_to_function, var_prefix: var_prefix}
+        global_deferred_mounts << mount unless place_if_known(mount, context, locator)
+      end
+    end
 
-        # Defer if parent prefix not yet known
-        unless processed
-          deferred_key = router_file_direct || router_var || ""
-          global_deferred_mounts << {main_file, caller, prefix, deferred_key} unless deferred_key.empty?
+    # The identifiers of a `.use(...)` call other than `chosen` that are
+    # imported from a file declaring routes.
+    private def other_imported_routers(args : String, chosen : String, require_map : Hash(String, String), function_map : Hash(String, String)) : Array(String)
+      routers = [] of String
+      args.gsub(/'[^']*'|"[^"]*"|`[^`]*`/, "").scan(/(?<![.\w$])([A-Za-z_$][\w$]*)(?![\w$]|\s*[(.\[])/) do |m|
+        name = m[1]
+        next if name == chosen || routers.includes?(name)
+        file = require_map[name]? || function_map[name]?
+        routers << name if file && file_has_routes?(file)
+      end
+      routers
+    end
+
+    # `const api = Router()\n  .use(items)` and `export default
+    # Router().use('/api', api)`: the `.use(` links of a chain on a fresh
+    # router have no `name.` in front of them for the scans above. The
+    # chain's head names the caller: the bound variable, or, for an
+    # `export default` chain, the module itself ("" falls back to the
+    # file's own prefix).
+    CHAINED_ROUTER_HEAD_RE = /(?:\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*|\bexport\s+default\s+)(?:new\s+)?(?:express\s*\.\s*)?Router\s*\((?:[^()]|\([^()]*\))*\)(?=\s*\.use\s*\()/
+    CHAINED_USE_RE         = /\G\s*\.use\s*\(/
+
+    private def scan_chained_router_mounts(
+      content : String,
+      main_file : String,
+      locator : CodeLocator,
+      require_map : Hash(String, String),
+      function_map : Hash(String, String),
+      var_to_function : Hash(String, String),
+      var_prefix : Hash(String, Array(String)),
+      global_deferred_mounts : Array(Mount),
+      prefix_constants : Hash(String, String),
+      with_prefix : Bool,
+    )
+      return unless content.includes?("Router(")
+      content.scan(CHAINED_ROUTER_HEAD_RE) do |m|
+        caller = m[1]? || ""
+        pos = m.byte_end(0)
+        while link = CHAINED_USE_RE.match_at_byte_index(content, pos)
+          args_start = link.byte_end(0)
+          args = extract_use_call_args(content, args_start)
+          first = first_top_level_argument(args)
+          has_prefix = explicit_mount_prefix_args?(args, prefix_constants) &&
+                       !(@framework == :express && Noir::JSRouteExtractor.mount_middleware?(first, content, main_file))
+          prefixes = if has_prefix
+                       (@framework == :express ? express_mount_prefixes(first, prefix_constants, content, main_file) : extract_mount_prefixes_from_array(first, prefix_constants))
+                     else
+                       [] of String
+                     end
+          if with_prefix
+            prefixes.each do |prefix|
+              process_use_call(content, args_start + first.bytesize + 1, caller, prefix, main_file, locator,
+                require_map, function_map, var_to_function, var_prefix, global_deferred_mounts)
+            end
+          elsif !has_prefix
+            process_use_call(content, args_start, caller, "/", main_file, locator,
+              require_map, function_map, var_to_function, var_prefix, global_deferred_mounts, path_scoped: false)
+          end
+          pos = args_start + args.bytesize + 1
         end
       end
     end
@@ -446,10 +934,27 @@ module Analyzer::Javascript
       function_map : Hash(String, String),
       var_to_function : Hash(String, String),
       var_prefix : Hash(String, Array(String)),
-      global_deferred_mounts : Array(Tuple(String, String, String, String)),
+      global_deferred_mounts : Array(Mount),
       prefix_constants : Hash(String, String),
     )
-      content.scan(MOUNT_STRING_RES[call_name]) do |m|
+      if (@framework == :express && call_name != "route") || (@framework == :hono && call_name == "route")
+        content.scan(/([\w$]+)\s*\.\s*#{Regex.escape(call_name)}\s*\(/) do |m|
+          args = extract_use_call_args(content, m.byte_end(0))
+          first = first_top_level_argument(args)
+          next unless @framework == :hono ? first.bytesize < args.bytesize : explicit_mount_prefix_args?(args, prefix_constants)
+          next if @framework == :express && Noir::JSRouteExtractor.mount_middleware?(first, content, main_file)
+          prefixes = express_mount_prefixes(first, prefix_constants, content, main_file)
+          prefixes.each do |prefix|
+            process_use_call(content, m.byte_end(0) + first.bytesize + 1, m[1], prefix, main_file, locator,
+              require_map, function_map, var_to_function, var_prefix, global_deferred_mounts,
+              written: Noir::ExpressMiddleware.literal_scope(first, prefix), register_scope: call_name == "use")
+          end
+        end
+        return
+      end
+
+      string_re, backtick_re, ident_re, array_re = MOUNT_RES[call_name]? || @forwarder_res[call_name]
+      content.scan(string_re) do |m|
         next unless m.size >= 3
 
         caller = m[1]
@@ -457,21 +962,24 @@ module Analyzer::Javascript
         match_end = m.byte_end(0)
 
         process_use_call(content, match_end, caller, prefix, main_file, locator,
-          require_map, function_map, var_to_function, var_prefix, global_deferred_mounts)
+          require_map, function_map, var_to_function, var_prefix, global_deferred_mounts, register_scope: call_name == "use")
       end
 
-      content.scan(MOUNT_BACKTICK_RES[call_name]) do |m|
+      content.scan(backtick_re) do |m|
         next unless m.size >= 3
 
         caller = m[1]
-        prefix = m[2]
+        # `/${rootPath}`: known constants are substituted; an unknown one
+        # stays a placeholder segment rather than dropping the mount.
+        prefix = Noir::JSRouteExtractor.resolve_mount_template(m[2], main_file, content)
+        next unless mount_prefix?(prefix)
         match_end = m.byte_end(0)
 
         process_use_call(content, match_end, caller, prefix, main_file, locator,
-          require_map, function_map, var_to_function, var_prefix, global_deferred_mounts)
+          require_map, function_map, var_to_function, var_prefix, global_deferred_mounts, register_scope: call_name == "use")
       end
 
-      content.scan(MOUNT_IDENT_RES[call_name]) do |m|
+      content.scan(ident_re) do |m|
         next unless m.size >= 3
 
         prefix = prefix_constants[m[2]]?
@@ -481,10 +989,10 @@ module Analyzer::Javascript
         match_end = m.byte_end(0)
 
         process_use_call(content, match_end, caller, prefix, main_file, locator,
-          require_map, function_map, var_to_function, var_prefix, global_deferred_mounts)
+          require_map, function_map, var_to_function, var_prefix, global_deferred_mounts, register_scope: call_name == "use")
       end
 
-      content.scan(MOUNT_ARRAY_RES[call_name]) do |m|
+      content.scan(array_re) do |m|
         next unless m.size >= 3
 
         caller = m[1]
@@ -494,9 +1002,22 @@ module Analyzer::Javascript
         match_end = m.byte_end(0)
         prefixes.each do |prefix|
           process_use_call(content, match_end, caller, prefix, main_file, locator,
-            require_map, function_map, var_to_function, var_prefix, global_deferred_mounts)
+            require_map, function_map, var_to_function, var_prefix, global_deferred_mounts, register_scope: call_name == "use")
         end
       end
+    end
+
+    @mount_constants = {} of String => Hash(String, String)
+
+    private def mount_constants(file, content)
+      @mount_constants[file] ||= Noir::JSRouteExtractor.file_string_constants(file, content, true)
+    end
+
+    private def express_mount_prefixes(first : String, constants : Hash(String, String), content : String, file : String) : Array(String)
+      expression = first.strip
+      return extract_mount_prefixes_from_array(first, constants) if expression.starts_with?('[')
+      previous = expression.starts_with?('`') && expression.ends_with?('`') ? Noir::JSRouteExtractor.resolve_mount_template(expression[1...-1], file, content) : nil
+      [Noir::JSMountPrefix.read(expression, mount_constants(file, content), content, previous, legacy_constants: constants)]
     end
 
     private def extract_string_constants(content : String) : Hash(String, String)
@@ -512,6 +1033,16 @@ module Analyzer::Javascript
         constants[m[1]] = value if mount_prefix?(value)
       end
       constants
+    end
+
+    @module_constants = Hash(String, Hash(String, String)).new
+
+    private def module_string_constants(file : String) : Hash(String, String)
+      @module_constants[file] ||= begin
+        extract_string_constants(Noir::JSRouteExtractor.strip_js_comments(read_source(file)))
+      rescue File::Error | IO::Error
+        Hash(String, String).new
+      end
     end
 
     private def extract_mount_prefixes_from_array(body : String, constants : Hash(String, String)) : Array(String)
@@ -539,10 +1070,12 @@ module Analyzer::Javascript
       return true if first_arg.starts_with?("[") && !extract_mount_prefixes_from_array(first_arg, constants).empty?
 
       if first_arg =~ /\A(\w+)\z/
-        return constants.has_key?($1)
+        return true if constants.has_key?($1)
+        return @framework == :express && args.bytesize > first_top_level_argument(args).bytesize
       end
 
-      false
+      @framework == :express && args.bytesize > first_top_level_argument(args).bytesize &&
+        !first_arg.matches?(/\A(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[\w$]+\s*=>)/)
     end
 
     private def first_top_level_argument(args : String) : String
@@ -585,7 +1118,7 @@ module Analyzer::Javascript
     #   defaultRoutes.forEach((r) => router.use(r.path, r.route));
     #
     # Resolves the array declaration locally (same file), then yields each
-    # entry into the same store_top_level_mount / store_nested_mount path
+    # entry into the same prefix placement path
     # the explicit scans use.
     private def scan_config_array_mounts(
       content : String,
@@ -595,7 +1128,7 @@ module Analyzer::Javascript
       function_map : Hash(String, String),
       var_to_function : Hash(String, String),
       var_prefix : Hash(String, Array(String)),
-      global_deferred_mounts : Array(Tuple(String, String, String, String)),
+      global_deferred_mounts : Array(Mount),
     )
       # ARRAY.forEach(...=> CALLER.use(<param>.path, <param>.route) ...)
       # Also matches `.map(...)` for the rare case someone uses it for side effects.
@@ -621,21 +1154,144 @@ module Analyzer::Javascript
              var_to_function.has_key?(router_identifier)
             router_var = router_identifier
           end
-          router_file_direct : String? = nil
-          next unless router_var || router_file_direct
+          next unless router_var
+          target = router_prefix_target(router_var, nil, main_file, require_map, function_map, var_to_function)
+          next unless target
+          site = Noir::ExpressMiddleware::Use.new(Noir::PathScope.expand(main_file), caller, m.byte_begin(0), prefix, [] of String) if @middleware
+          mount = Mount.new(main_file, caller, prefix, target, site, [] of String)
+          context = {require_map: require_map, function_map: function_map, var_to_function: var_to_function, var_prefix: var_prefix}
+          global_deferred_mounts << mount unless place_if_known(mount, context, locator)
+        end
+      end
+    end
 
-          if caller == "app"
-            store_top_level_mount(locator, router_var, router_file_direct, prefix, main_file,
-              require_map, function_map, var_to_function, var_prefix)
-          else
-            processed = store_nested_mount(locator, router_var, router_file_direct, prefix, caller, main_file,
-              require_map, function_map, var_to_function, var_prefix)
-            unless processed
-              deferred_key = router_file_direct || router_var || ""
-              global_deferred_mounts << {main_file, caller, prefix, deferred_key} unless deferred_key.empty?
+    private alias RouteClasses = Noir::ExpressRouteClassMounts
+
+    private def scan_route_class_mounts(files, contexts, deferred, locator)
+      loops = {} of String => Array(RouteClasses::Loop)
+      contexts.each_key do |file|
+        content = read_source(file)
+        next unless RouteClasses.candidate?(content)
+        entries = RouteClasses.loops(content, file)
+        loops[file] = entries unless entries.empty?
+      end
+      return if loops.empty?
+
+      owner_files = loops.keys.to_h { |file| {Noir::PathScope.expand(file), file} }
+      owners = loops.transform_values do |entries|
+        entries.select(&.constructor).compact_map(&.owner).to_set
+      end
+      calls = Hash(Tuple(String, String, Bool), Array(Tuple(String, RouteClasses::Invocation))).new do |hash, key|
+        hash[key] = [] of Tuple(String, RouteClasses::Invocation)
+      end
+      imports = {} of String => FileContext
+      defaults = {} of String => String?
+      files.each do |file|
+        functions = loops[file]?.try { |entries| entries.reject(&.constructor).compact_map(&.owner).to_set } || Set(String).new
+        content = read_source(file)
+        next if functions.empty? && !content.matches?(/\bnew\s/)
+        next if Noir::JSRouteExtractor.test_file?(file, content) || Noir::JSRouteExtractor.other_shared_extractor_framework?(content, @framework)
+        context = imports[file] ||= contexts[file]? || route_class_imports(file, content)
+        constructors = {} of String => Tuple(String, String)
+        owners[file]?.try &.each { |name| constructors[name] = {file, name} }
+        context[:function_map].each do |local, target|
+          owner_file = owner_files[Noir::PathScope.expand(target)]? || next
+          name = exported_name(file, local)
+          constructors[local] = {owner_file, name} if owners[owner_file].includes?(name)
+        end
+        context[:require_map].each do |local, target|
+          owner_file = owner_files[Noir::PathScope.expand(target)]? || next
+          names = owners[owner_file]
+          next if names.empty?
+          unless defaults.has_key?(target)
+            target_content = read_source(target)
+            exports = Noir::JSRouteExtractor.export_bindings(target_content)
+            defaults[target] = RouteClasses.default_class_name(target_content, target) ||
+                               names.find { |candidate| exports[candidate]?.try(&.includes?("default")) }
+          end
+          name = defaults[target] || next
+          constructors[local] = {owner_file, name} if names.includes?(name)
+        end
+        next if constructors.empty? && functions.empty?
+        RouteClasses.invocations(content, file, constructors.keys.to_set, functions).each do |call|
+          owner_file, name = call.constructor ? constructors[call.name] : {file, call.name}
+          calls[{owner_file, name, call.constructor}] << {file, call}
+        end
+      end
+
+      classes = {} of String => Array(RouteClasses::RouteClass)
+      loops.each do |file, entries|
+        context = contexts[file]
+        entries.each do |loop_mount|
+          invocations = loop_mount.owner.try { |owner| calls[{file, owner, loop_mount.constructor}] }
+          if invocations && !invocations.empty?
+            invocations.each do |call_file, call|
+              members = loop_mount.classes || loop_mount.parameter.try { |index| call.lists[index]? } || next
+              members_file = loop_mount.classes ? file : call_file
+              place_route_class_loop(loop_mount, members, members_file, file, context, imports,
+                classes, deferred, locator, call_file, call)
             end
+          elsif members = loop_mount.classes
+            place_route_class_loop(loop_mount, members, file, file, context, imports, classes, deferred, locator)
           end
         end
+      end
+    end
+
+    private def route_class_imports(file : String, content : String) : FileContext
+      imports = parse_imports(Noir::JSRouteExtractor.strip_js_comments(content), file)
+      imports.merge({var_prefix: {} of String => Array(String)})
+    end
+
+    private def place_route_class_loop(loop_mount, members, members_file, file, context, imports, classes, deferred, locator,
+                                       call_file : String? = nil, call : RouteClasses::Invocation? = nil)
+      return if members.empty?
+      content = read_source(file)
+      constants = mount_constants(file, content).dup
+      loop_mount.bindings.each do |binding|
+        argument = call.try(&.arguments[binding.index]?)
+        value = if argument && argument != "undefined" && call_file
+                  call_content = read_source(call_file)
+                  Noir::JSMountPrefix.read(argument, mount_constants(call_file, call_content), call_content)
+                elsif default = binding.default
+                  Noir::JSMountPrefix.read(default, constants, content) + Noir::JSMountPrefix::DEFAULT
+                else
+                  Noir::JSMountPrefix::UNREAD.to_s
+                end
+        constants[binding.name] = value
+      end
+
+      member_imports = imports[members_file] ||= route_class_imports(members_file, read_source(members_file))
+      args = loop_mount.arguments
+      expression = args.first
+      has_prefix = args.size > 1 && !Noir::JSRouteExtractor.mount_middleware?(expression, content, file)
+      steps = args.skip(has_prefix ? 1 : 0)
+      members.each do |member|
+        named = member_imports[:function_map][member]?
+        default = member_imports[:require_map][member]?
+        target_file = named || default || members_file
+        target_content = read_source(target_file)
+        next if Noir::JSRouteExtractor.test_file?(target_file, target_content) ||
+                Noir::JSRouteExtractor.other_shared_extractor_framework?(target_content, @framework)
+        candidates = classes[target_file] ||= RouteClasses.classes(target_content, target_file)
+        name = named ? exported_name(members_file, member) : member
+        target_class = candidates.find { |candidate| default ? candidate.default_export : candidate.name == name } || next
+        target_path = Noir::PathScope.expand(target_file)
+        key = ExpressConstants.class_key(target_path, target_class.name)
+        prefix = "/"
+        if has_prefix
+          loop_mount.path_members.each { |part| constants[part] = target_class.path || Noir::JSMountPrefix::UNREAD.to_s }
+          prefix = Noir::JSMountPrefix.read(expression, constants, content)
+        end
+        names = ExpressConstants.class_names_key(target_path)
+        locator.push(names, target_class.name) unless locator.all(names).includes?(target_class.name)
+        site = if @middleware
+                 Noir::ExpressMiddleware::Use.new(Noir::PathScope.expand(file), loop_mount.caller, loop_mount.offset,
+                   has_prefix ? prefix : nil, steps, written: has_prefix ? Noir::ExpressMiddleware.literal_scope(expression, prefix) : nil)
+               end
+        target = {key: key, note: " (route class): #{target_file}:#{target_class.name}", var: nil}
+        mount = Mount.new(file, loop_mount.caller, prefix, target, site, steps[0...-1])
+        deferred << mount unless place_if_known(mount, context, locator)
       end
     end
 
@@ -742,7 +1398,7 @@ module Analyzer::Javascript
       end
 
       # Pattern: const { funcA, funcB: aliasB } = require('./path/to/file')
-      content.scan(/(?:const|let|var)\s*\{\s*([\s\S]*?)\s*\}\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |m|
+      content.scan(/(?:const|let|var)\s*\{\s*((?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*?)\s*\}\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |m|
         if m.size >= 3
           names = m[1]
           require_path = m[2]
@@ -782,18 +1438,29 @@ module Analyzer::Javascript
         end
       end
 
-      # Pattern: const varName = functionName()
-      content.scan(/(?:const|let|var)\s+(\w+)\s*=\s*(\w+)\s*\(\s*\)/) do |m|
+      # Pattern: const varName = functionName(...)
+      content.scan(/(?:const|let|var)\s+(\w+)\s*=\s*(\w+)\s*\(/) do |m|
         if m.size >= 3
           var_name = m[1]
           func_name = m[2]
-          if function_map.has_key?(func_name)
+          next unless function_map.has_key?(func_name) || require_map.has_key?(func_name)
+          call_args = Noir::JSLiteralScanner.extract_paren_content_at_byte(content, m.byte_end(0)).try(&.content) || ""
+          unless wraps_import?(call_args, require_map, function_map)
             var_to_function[var_name] = func_name
           end
         end
       end
 
       {require_map: require_map, function_map: function_map, var_to_function: var_to_function}
+    end
+
+    # `withAuth(apiRouter)`, `wrap(ctrl)`: a call handed an imported binding
+    # wraps it; only a call on literals/locals (`itemsController('/b')`) is
+    # taken for a router factory.
+    private def wraps_import?(call_args : String, require_map : Hash(String, String), function_map : Hash(String, String)) : Bool
+      call_args.gsub(/'[^']*'|"[^"]*"|`[^`]*`/, "").scan(/(?<![.\w$])([A-Za-z_$][\w$]*)/).any? do |m|
+        require_map.has_key?(m[1]) || function_map.has_key?(m[1])
+      end
     end
 
     # Extract router reference from .use() arguments
@@ -809,10 +1476,11 @@ module Analyzer::Javascript
 
       # If no inline require, check for factory function call or identifiers
       unless router_file_direct
-        # Check for factory function call: createRouter() etc.
-        if args =~ /(\w+)\s*\(\s*\)\s*$/
+        # Check for factory function call: createRouter(), itemsController('/b')
+        if args =~ /(\w+)\s*\(((?:[^()]|\([^()]*\))*)\)\s*$/
           factory_name = $1
-          if function_map[factory_name]? || require_map[factory_name]? || var_to_function[factory_name]?
+          if (function_map[factory_name]? || require_map[factory_name]? || var_to_function[factory_name]?) &&
+             !wraps_import?($2, require_map, function_map)
             router_var = factory_name
           end
         end
@@ -826,7 +1494,10 @@ module Analyzer::Javascript
             candidates = [] of String
             args.scan(/(?<![.=])\b(\w+)\b(?!\s*[(\[=>])/) do |id_match|
               candidate = id_match[1]
-              next if ExpressConstants::SKIP_IDENTIFIERS.includes?(candidate)
+              # `err`/`error` name handler arguments, unless the file
+              # imports a router under that name (`import error from './error'`).
+              next if ExpressConstants::SKIP_IDENTIFIERS.includes?(candidate) &&
+                      !require_map.has_key?(candidate) && !function_map.has_key?(candidate)
               candidates << candidate
             end
 
@@ -900,7 +1571,7 @@ module Analyzer::Javascript
       return false unless File.file?(file_path)
 
       begin
-        content = CodeLocator.instance.content_for(file_path) || Noir::TextFile.read(file_path)
+        content = CodeLocator.instance.read_source(file_path) || ""
         # Look for common route definition patterns
         # Matches: router.get(, router.post(, .get(, .post(, etc.
         # A commented-out `// router.get(...)` in a middleware module must not
@@ -916,47 +1587,47 @@ module Analyzer::Javascript
     private def push_prefix_to_locator(locator : CodeLocator, key : Noir::LocatorKey(Array(String)), prefix : String, debug_msg : String)
       unless locator.all(key).includes?(prefix)
         locator.push(key, prefix)
-        @logger.debug debug_msg
+        @logger.debug debug_msg.delete(Noir::JSMountPrefix::UNREAD)
       end
     end
 
-    # Get parent prefixes for nested mounts
-    private def get_parent_prefixes(caller : String, var_prefix : Hash(String, Array(String)), require_map : Hash(String, String), function_map : Hash(String, String), var_to_function : Hash(String, String), main_file : String, locator : CodeLocator) : Array(String)
-      parent_prefixes = var_prefix[caller]?.try(&.dup) || [] of String
+    # Return the key along with each prefix so the child inherits the
+    # middleware of the exact placement that supplied its served path.
+    private record Parent, key : String, prefix : String
 
-      if parent_prefixes.empty?
-        if caller_file = require_map[caller]?
-          parent_prefixes = locator.all(ExpressConstants.file_key(caller_file)).dup
-        elsif caller_func = var_to_function[caller]?
-          if caller_file = function_map[caller_func]?
-            parent_prefixes = locator.all(named_export_key(caller_file, exported_name(main_file, caller_func))).dup
-          end
-        elsif caller_file = function_map[caller]?
-          parent_prefixes = locator.all(named_export_key(caller_file, exported_name(main_file, caller))).dup
-        end
+    private def parent_prefixes(mount : Mount, ctx : FileContext, locator : CodeLocator) : Array(Parent)
+      caller = mount.caller
+      file = mount.file
+      absolute_file = Noir::PathScope.expand(file)
+      if (prefixes = ctx[:var_prefix][caller]?) && !prefixes.empty?
+        key = ExpressConstants.binding_key(absolute_file, caller).name
+        return prefixes.map { |prefix| Parent.new(key, prefix) }
       end
 
-      # A router this file exports by name carries the prefix its importer
-      # recorded under that name.
-      if parent_prefixes.empty?
-        @export_bindings[main_file]?.try(&.[caller]?).try &.each do |exported|
-          key = ExpressConstants.function_key(Noir::PathScope.expand(main_file), exported)
-          locator.all(key).each { |p| parent_prefixes << p unless parent_prefixes.includes?(p) }
-        end
+      imported = if target = ctx[:require_map][caller]?
+                   module_key(target)
+                 elsif factory = ctx[:var_to_function][caller]?
+                   if target = ctx[:function_map][factory]?
+                     named_export_key(target, exported_name(file, factory))
+                   end
+                 elsif target = ctx[:function_map][caller]?
+                   named_export_key(target, exported_name(file, caller))
+                 end
+      if imported
+        parents = locator.all(imported).map { |prefix| Parent.new(imported.name, prefix) }
+        return parents unless parents.empty?
       end
 
-      # Final fallback: use current file's prefix
-      # Try both the raw path and the absolute path since resolve_require_path
-      # returns absolute paths while main_file may be relative.
-      if parent_prefixes.empty?
-        parent_prefixes = locator.all(ExpressConstants.file_key(main_file)).dup
+      parents = [] of Parent
+      @export_bindings[file]?.try(&.[caller]?).try &.each do |exported|
+        key = ExpressConstants.function_key(absolute_file, exported)
+        locator.all(key).each { |prefix| parents << Parent.new(key.name, prefix) }
       end
-      if parent_prefixes.empty?
-        absolute_main = Noir::PathScope.expand(main_file)
-        parent_prefixes = locator.all(ExpressConstants.file_key(absolute_main)).dup
-      end
+      return parents unless parents.empty?
 
-      parent_prefixes
+      key = ExpressConstants.file_key(file)
+      key = ExpressConstants.file_key(absolute_file) if locator.all(key).empty?
+      locator.all(key).map { |prefix| Parent.new(key.name, prefix) }
     end
 
     # Extract arguments from .use() call using literal-aware scanning
@@ -968,8 +1639,7 @@ module Analyzer::Javascript
     # Where a mount's prefix lands in `CodeLocator`, and which local
     # variable (if any) should remember it.
     #
-    # Split out of `resolve_and_store_router_prefix` so the unplaced-mount
-    # pass can ask "would this mount land on a key that is still empty?"
+    # The unplaced-mount pass asks "would this mount land on a key that is still empty?"
     # *before* any mount is written. Asking after the first write would
     # make the pass order-dependent: two unplaced mounts onto the same
     # child would let whichever ran first veto the other.
@@ -990,7 +1660,7 @@ module Analyzer::Javascript
       if router_file_direct
         router_file = resolve_require_path(main_file, router_file_direct)
         return unless router_file
-        return {key: ExpressConstants.file_key(router_file), note: " (inline require): #{router_file}", var: nil}
+        return {key: module_key(router_file), note: " (inline require): #{router_file}", var: nil}
       end
 
       # Handle path-like router_var as inline require (for deferred mounts)
@@ -998,18 +1668,22 @@ module Analyzer::Javascript
          router_var.starts_with?("@/") || router_var.starts_with?("~/"))
         router_file = resolve_require_path(main_file, router_var)
         return unless router_file
-        return {key: ExpressConstants.file_key(router_file), note: " (inline require): #{router_file}", var: nil}
+        return {key: module_key(router_file), note: " (inline require): #{router_file}", var: nil}
       end
 
       return unless router_var
 
       # Check require_map (default imports)
       if router_file = require_map[router_var]?
-        return {key: ExpressConstants.file_key(router_file), note: ": #{router_file}", var: router_var}
+        return {key: module_key(router_file), note: ": #{router_file}", var: router_var}
       end
 
       # Check var_to_function (factory variable assignments)
       if func_name = var_to_function[router_var]?
+        # `const c = itemsController('/c')`: a default-exported factory.
+        if router_file = require_map[func_name]?
+          return {key: module_key(router_file), note: " (factory var): #{router_file}", var: router_var}
+        end
         router_file = function_map[func_name]?
         return unless router_file
         return {key:  named_export_key(router_file, exported_name(main_file, func_name)),
@@ -1053,83 +1727,32 @@ module Analyzer::Javascript
 
     LOCAL_ROUTER_VAR_RE = /\A[A-Za-z_$][\w$]*\z/
 
-    # Unified helper: Resolve router variable and store prefix to CodeLocator
-    private def resolve_and_store_router_prefix(
-      locator : CodeLocator,
-      router_var : String?,
-      router_file_direct : String?,
-      prefix : String,
-      main_file : String,
-      require_map : Hash(String, String),
-      function_map : Hash(String, String),
-      var_to_function : Hash(String, String),
-      var_prefix : Hash(String, Array(String)),
-      log_prefix : String = "Mapped router prefix",
-      include_file_level : Bool = false,
-    )
-      target = router_prefix_target(router_var, router_file_direct, main_file,
-        require_map, function_map, var_to_function)
-      return unless target
+    private def place_if_known(mount : Mount, ctx : FileContext, locator : CodeLocator) : Bool
+      if mount.caller == "app"
+        place(mount, nil, ctx, locator)
+        return true
+      end
+      parents = parent_prefixes(mount, ctx, locator)
+      parents.each { |parent| place(mount, parent, ctx, locator) }
+      !parents.empty?
+    end
 
+    private def place(mount : Mount, parent : Parent?, ctx : FileContext, locator : CodeLocator)
+      prefix = parent ? Noir::JSMountPrefix.join(parent.prefix, mount.prefix) : mount.prefix
+      target = mount.target
       if key = target[:key]
-        push_prefix_to_locator(locator, key, prefix, "#{log_prefix}#{target[:note]} => #{prefix}")
+        push_prefix_to_locator(locator, key, prefix, "Mapped router prefix#{target[:note]} => #{prefix}")
       end
-
       if var = target[:var]
-        var_prefix[var] << prefix unless var_prefix[var].includes?(prefix)
-      end
-    end
-
-    # Store a top-level mount (caller == "app") to CodeLocator
-    private def store_top_level_mount(
-      locator : CodeLocator,
-      router_var : String?,
-      router_file_direct : String?,
-      prefix : String,
-      main_file : String,
-      require_map : Hash(String, String),
-      function_map : Hash(String, String),
-      var_to_function : Hash(String, String),
-      var_prefix : Hash(String, Array(String)),
-    )
-      resolve_and_store_router_prefix(
-        locator, router_var, router_file_direct, prefix, main_file,
-        require_map, function_map, var_to_function, var_prefix,
-        log_prefix: "Mapped router prefix",
-        include_file_level: true
-      )
-    end
-
-    # Store a nested mount (caller != "app") with proper parent prefix resolution
-    # Returns true if processed, false if should be deferred
-    private def store_nested_mount(
-      locator : CodeLocator,
-      router_var : String?,
-      router_file_direct : String?,
-      prefix : String,
-      caller : String,
-      main_file : String,
-      require_map : Hash(String, String),
-      function_map : Hash(String, String),
-      var_to_function : Hash(String, String),
-      var_prefix : Hash(String, Array(String)),
-    ) : Bool
-      parent_prefixes = get_parent_prefixes(caller, var_prefix, require_map, function_map, var_to_function, main_file, locator)
-
-      # If no parent prefixes found, defer for later processing
-      return false if parent_prefixes.empty?
-
-      parent_prefixes.each do |parent_prefix|
-        combined = Noir::URLPath.join(parent_prefix, prefix)
-        resolve_and_store_router_prefix(
-          locator, router_var, router_file_direct, combined, main_file,
-          require_map, function_map, var_to_function, var_prefix,
-          log_prefix: "Mapped nested router prefix",
-          include_file_level: true
-        )
+        prefixes = ctx[:var_prefix][var]
+        prefixes << prefix unless prefixes.includes?(prefix)
       end
 
-      true
+      return unless (middleware = @middleware) && (site = mount.site)
+      file = site.file
+      keys = [key.try(&.name), var.try { |name| ExpressConstants.binding_key(file, name).name }].compact
+      frame = Noir::ExpressMiddleware::Frame.new(site, parent.try(&.prefix) || "", mount.before_child)
+      middleware.place(keys, prefix, parent.try(&.key), frame)
     end
 
     # Process deferred mounts in pass 2
@@ -1137,7 +1760,7 @@ module Analyzer::Javascript
     # Each iteration resolves mounts whose parents became known in a prior iteration.
     # The loop terminates when no further progress is made or after a safety limit.
     private def process_deferred_mounts(
-      global_deferred_mounts : Array(Tuple(String, String, String, String)),
+      global_deferred_mounts : Array(Mount),
       file_contexts : Hash(String, FileContext),
       locator : CodeLocator,
     )
@@ -1155,85 +1778,45 @@ module Analyzer::Javascript
       # A same-file router mounted on an app that is not named `app`
       # (`server.use('/api', apiRouter)`) is placed at the root first, so
       # the routers it mounts in turn resolve under it rather than at `/`.
-      if place_unplaced_local_mounts(remaining, file_contexts)
+      if place_unplaced_local_mounts(remaining, file_contexts, locator)
         remaining = resolve_deferred_fix_point(remaining, file_contexts, locator)
       end
-      place_unplaced_mounts(remaining, file_contexts, locator)
+      # Root mounts first: a file that a still-unplaced mount reaches gets
+      # its prefix from that mount, so its own mounts wait for it instead of
+      # landing at their bare prefix (`setupApi() { api.use('/admin', …) }`
+      # behind `backend.use('/api', require('./api'))`).
+      MAX_DEFERRED_ITERATIONS.times do
+        break unless place_unplaced_mounts(remaining, file_contexts, locator)
+        remaining = resolve_deferred_fix_point(remaining, file_contexts, locator)
+      end
     end
+
+    MAX_DEFERRED_ITERATIONS = 10
 
     # Mounts of same-file routers whose parent was never located: their
     # variable takes the mount prefix, as `place_unplaced_mounts` does for
     # imported children. Returns whether any variable was placed.
-    private def place_unplaced_local_mounts(
-      remaining : Array(Tuple(String, String, String, String)),
-      file_contexts : Hash(String, FileContext),
-    ) : Bool
-      eligible = remaining.compact_map do |main_file, _caller, prefix, router_var|
-        ctx = file_contexts[main_file]? || next
-        target = router_prefix_target(router_var, nil, main_file,
-          ctx[:require_map], ctx[:function_map], ctx[:var_to_function])
-        next unless target && target[:key].nil?
-        var = target[:var] || next
-        {ctx[:var_prefix], var, prefix} if ctx[:var_prefix][var].empty?
+    private def place_unplaced_local_mounts(remaining : Array(Mount), file_contexts : Hash(String, FileContext), locator : CodeLocator) : Bool
+      eligible = remaining.select do |mount|
+        var = mount.target[:var]
+        var && mount.target[:key].nil? && file_contexts[mount.file][:var_prefix][var].empty?
       end
-
-      eligible.each do |var_prefix, var, prefix|
-        var_prefix[var] << prefix unless var_prefix[var].includes?(prefix)
-      end
+      eligible.each { |mount| place(mount, nil, file_contexts[mount.file], locator) }
       !eligible.empty?
     end
 
-    private def resolve_deferred_fix_point(
-      remaining : Array(Tuple(String, String, String, String)),
-      file_contexts : Hash(String, FileContext),
-      locator : CodeLocator,
-    ) : Array(Tuple(String, String, String, String))
-      max_iterations = 10
-      iteration = 0
-
-      loop do
-        iteration += 1
-        break if iteration > max_iterations
-        break if remaining.empty?
-
-        resolved_any = false
-        still_deferred = [] of Tuple(String, String, String, String)
-
-        remaining.each do |main_file, caller, prefix, router_var|
-          ctx = file_contexts[main_file]?
-          unless ctx
-            still_deferred << {main_file, caller, prefix, router_var}
-            next
-          end
-
-          require_map = ctx[:require_map]
-          function_map = ctx[:function_map]
-          var_to_function = ctx[:var_to_function]
-          var_prefix = ctx[:var_prefix]
-
-          parent_prefixes = get_parent_prefixes(caller, var_prefix, require_map, function_map, var_to_function, main_file, locator)
-          if parent_prefixes.empty?
-            still_deferred << {main_file, caller, prefix, router_var}
-            next
-          end
-
-          resolved_any = true
-          parent_prefixes.each do |parent_prefix|
-            combined = Noir::URLPath.join(parent_prefix, prefix)
-            store_deferred_mount(locator, router_var, combined, main_file, require_map, function_map, var_to_function, var_prefix)
-          end
-        end
-
-        remaining = still_deferred
-        break unless resolved_any
+    private def resolve_deferred_fix_point(remaining : Array(Mount), file_contexts : Hash(String, FileContext), locator : CodeLocator) : Array(Mount)
+      MAX_DEFERRED_ITERATIONS.times do
+        pending = remaining.reject { |mount| place_if_known(mount, file_contexts[mount.file], locator) }
+        break if pending.size == remaining.size
+        remaining = pending
       end
-
       remaining
     end
 
     # PASS 3: mounts whose parent router was never located.
     #
-    # `store_nested_mount` refuses to guess: a mount written as
+    # A mount written as
     # `router.use('/api/v3/users', require('./users')())` only produces a
     # prefix once we know where `router` itself is mounted. When the router
     # arrives as a function parameter — NodeBB's
@@ -1252,53 +1835,25 @@ module Analyzer::Javascript
     # Eligibility is decided for every remaining mount before the first
     # write so the outcome does not depend on iteration order.
     private def place_unplaced_mounts(
-      remaining : Array(Tuple(String, String, String, String)),
+      remaining : Array(Mount),
       file_contexts : Hash(String, FileContext),
       locator : CodeLocator,
-    )
-      return if remaining.empty?
+    ) : Bool
+      return false if remaining.empty?
 
-      eligible = [] of Tuple(String, String, String)
-      remaining.each do |main_file, _caller, prefix, router_var|
-        ctx = file_contexts[main_file]?
-        next unless ctx
-        target = router_prefix_target(router_var, nil, main_file,
-          ctx[:require_map], ctx[:function_map], ctx[:var_to_function])
-        next unless target
-        key = target[:key]
-        next unless key
-        next unless locator.all(key).empty?
-        eligible << {main_file, router_var, prefix}
+      targets = Set(String).new
+      eligible = remaining.select do |mount|
+        key = mount.target[:key] || next false
+        targets << key.name
+        locator.all(key).empty?
       end
-
-      eligible.each do |main_file, router_var, prefix|
-        ctx = file_contexts[main_file]?
-        next unless ctx
-        resolve_and_store_router_prefix(
-          locator, router_var, nil, prefix, main_file,
-          ctx[:require_map], ctx[:function_map], ctx[:var_to_function], ctx[:var_prefix],
-          log_prefix: "Mapped unplaced router prefix"
-        )
+      roots = eligible.reject do |mount|
+        own = module_key(Noir::PathScope.expand(mount.file)).name
+        targets.any? { |t| t == own || t.starts_with?("#{own}:") }
       end
-    end
-
-    # Store a single deferred mount
-    private def store_deferred_mount(
-      locator : CodeLocator,
-      router_var : String,
-      combined : String,
-      main_file : String,
-      require_map : Hash(String, String),
-      function_map : Hash(String, String),
-      var_to_function : Hash(String, String),
-      var_prefix : Hash(String, Array(String)),
-    )
-      resolve_and_store_router_prefix(
-        locator, router_var, nil, combined, main_file,
-        require_map, function_map, var_to_function, var_prefix,
-        log_prefix: "Mapped deferred nested router prefix",
-        include_file_level: true
-      )
+      eligible = roots unless roots.empty?
+      eligible.each { |mount| place(mount, nil, file_contexts[mount.file], locator) }
+      !eligible.empty?
     end
 
     # Parse destructured import/require names from JavaScript/TypeScript syntax.
@@ -1471,7 +2026,7 @@ module Analyzer::Javascript
     # Every specifier matcher below reads quoted literals; computed
     # `__dirname` specifiers are rewritten to them first.
     private def read_source(file : String) : String
-      JsModuleResolver.normalize_computed_specifiers(CodeLocator.instance.content_for(file) || Noir::TextFile.read(file))
+      JsModuleResolver.normalize_computed_specifiers(CodeLocator.instance.read_source(file) || "")
     end
 
     private def resolve_require_path(from_file : String, require_path : String) : String?

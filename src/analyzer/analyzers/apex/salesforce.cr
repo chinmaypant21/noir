@@ -1,6 +1,5 @@
 require "../../../models/analyzer"
 require "../../../miniparsers/apex_extractor"
-require "../../../detector/detectors/apex/salesforce"
 
 module Analyzer::Apex
   # Salesforce Apex entry points declared in `.cls` files:
@@ -18,10 +17,11 @@ module Analyzer::Apex
   # - `webservice static` methods are SOAP operations on
   #   `/services/Soap/class/<Class>`, disambiguated by `#<method>`.
   #
-  # ponytail: a managed package's namespace prefix (`/services/apexrest/ns/...`,
-  # `apex://ns.Class/...`) is not read from sfdx-project.json.
+  # Managed package namespace prefixes from `sfdx-project.json` are omitted.
   class Salesforce < Analyzer
     analyzer_for "apex_salesforce"
+
+    ENTRY_RE = /@(?:RestResource|AuraEnabled)\b|\bwebservice\s+static\b|\bstatic\s+webservice\b/i
 
     TAGGER     = "apex_analyzer"
     REST_VERBS = {"httpget" => "GET", "httppost" => "POST", "httpput" => "PUT", "httppatch" => "PATCH", "httpdelete" => "DELETE"}
@@ -41,7 +41,7 @@ module Analyzer::Apex
 
     private def analyze_file(path : String) : Array(Endpoint)?
       source = read_file_content(path)
-      return unless source.matches?(Detector::Apex::Salesforce::ENTRY_RE)
+      return unless source.matches?(ENTRY_RE)
       klass = Noir::ApexExtractor.parse(source) || return
       return if klass.annotations.includes?("istest")
 

@@ -1,5 +1,6 @@
 require "../../../models/framework_tagger"
 require "../../../models/endpoint"
+require "../../../miniparsers/rails_callback_chain"
 
 # Rails-specific security tagger.
 #
@@ -18,10 +19,10 @@ require "../../../models/endpoint"
 #     writer like `Model.new(params[:user])`).
 #   * rate-limit — Rails 8 native `rate_limit` throttle on the action.
 #
-# Like `ruby_auth`, detection is single-file and line-based: it walks the
-# controller the action lives in. Cross-file concerns (a `null_session`
-# base controller inherited by children, a Rack::Attack initializer) are
-# out of scope by design — those live outside the action's own file.
+# CSRF macros are read along the controller's ancestry (a `null_session`
+# base controller or concern its children inherit); rate limits and mass
+# assignment are read in the action's own file. A Rack::Attack initializer
+# is out of scope.
 @[Noir::TaggerFor(key: "rails_security", name: "Rails Security Tagger", desc: "Identifies Rails controller security signals (CSRF protection, mass assignment, rate limiting)", order: 130)]
 class RailsSecurityTagger < FrameworkTagger
   # Class-level macros that turn CSRF verification OFF for (some) actions.
@@ -84,19 +85,33 @@ class RailsSecurityTagger < FrameworkTagger
   private def class_macro_flags(path : String, lines : Array(String)) : Array(UInt8)
     @class_macro_flags[path] ||= lines.map do |line|
       current = line.strip
+      next 0_u8 if current.starts_with?('#')
+      code = current.sub(/\s+#.*/, "")
       flags = 0_u8
-      flags |= CSRF_LINE if current.matches?(CSRF_ANY)
-      flags |= RATE_LIMIT_LINE if current.matches?(RATE_LIMIT_PATTERN)
-      flags |= CLASS_LINE if current.starts_with?("class ")
+      flags |= CSRF_LINE if code.matches?(CSRF_ANY)
+      flags |= RATE_LIMIT_LINE if code.matches?(RATE_LIMIT_PATTERN)
+      flags |= CLASS_LINE if code.starts_with?("class ")
       flags
     end
   end
 
+  # The action's `def` from the resolved handler first, then the code
+  # paths: a route drawn in routes.rb (`post "x", to: "c#a"`, member and
+  # collection routes) has the routes file as its code path.
+  private def locations(endpoint : Endpoint) : Array({String, Int32?})
+    locations = endpoint.details.code_paths.map { |info| {info.path, info.line} }
+    if (handler = endpoint.handler) && (path = handler.path)
+      locations.unshift({path, handler.line})
+    end
+    locations.uniq
+  end
+
   private def check_endpoint(endpoint : Endpoint)
-    endpoint.details.code_paths.each do |path_info|
-      lines = read_file_lines(path_info.path)
+    # Rails never CSRF-verifies GET or HEAD.
+    csrf_checked = !endpoint.method.in?("GET", "HEAD")
+    locations(endpoint).each do |path, line_num|
+      lines = read_file_lines(path)
       next if lines.nil?
-      line_num = path_info.line
       next if line_num.nil?
       # Skip stale/out-of-range line refs: a line beyond the content we read
       # would crash the lines[idx] walks below with IndexError.
@@ -104,13 +119,17 @@ class RailsSecurityTagger < FrameworkTagger
       line_idx = line_num - 1
 
       action_name = extract_action_name(lines, line_idx)
-      flags = class_macro_flags(path_info.path, lines)
+      flags = class_macro_flags(path, lines)
 
       # Each concern is independent — an action can be CSRF-disabled AND
       # rate-limited AND mass-assigning — so collect all that apply rather
       # than returning on the first hit.
-      if desc = check_csrf(lines, line_idx, action_name, flags)
-        endpoint.add_tag(Tag.new("csrf-protection", desc, "rails_security"))
+      if csrf_checked
+        handler = endpoint.handler
+        dispatch = handler.try(&.dispatch_path) if handler.try(&.path) == path
+        leaf = dispatch ? rails_chain.controller_in(dispatch) : enclosing_controller(path, line_idx)
+        desc = leaf ? chain_csrf(leaf, action_name) : check_csrf(lines, line_idx, action_name, flags)
+        endpoint.add_tag(Tag.new("csrf-protection", desc, "rails_security")) if desc
       end
 
       if desc = check_rate_limit(lines, line_idx, action_name, flags)
@@ -129,7 +148,7 @@ class RailsSecurityTagger < FrameworkTagger
     idx = action_line
     while idx >= 0
       if flags[idx] & CSRF_LINE != 0
-        current = lines[idx].strip
+        current = Noir::RailsCallbackChain.statement(lines, idx)
 
         CSRF_DISABLE_PATTERNS.each do |pattern, label|
           if current.matches?(pattern) && macro_applies?(current, action_name)
@@ -149,13 +168,65 @@ class RailsSecurityTagger < FrameworkTagger
     nil
   end
 
+  @rails_chain : Noir::RailsCallbackChain? = nil
+
+  private def rails_chain : Noir::RailsCallbackChain
+    @rails_chain ||= begin
+      controllers, others = collect_files_by_extension(".rb").partition { |path| base_relative_path(path).includes?("controllers") }
+      Noir::RailsCallbackChain.build(controllers, others) { |path| read_file(path) }
+    end
+  end
+
+  # The controller class whose body holds `row` of `path`; nil when the row
+  # sits in a module (a concern's action) or outside any class.
+  private def enclosing_controller(path : String, row : Int32) : Noir::RailsCallbackChain::Klass?
+    return unless source = read_file(path)
+    return unless home = rails_chain.facts_for(path, source).try(&.home(row))
+    rails_chain.classes[{path, home}]?.try { |klass| klass if klass.name.ends_with?("Controller") }
+  end
+
+  # The CSRF state `leaf`'s ancestry leaves `action` in: its parents' class
+  # bodies run first, so the last macro that applies wins, and a plain
+  # `protect_from_forgery` re-registers the verification a parent skipped.
+  private def chain_csrf(leaf : Noir::RailsCallbackChain::Klass, action : String?) : String?
+    desc = nil
+    csrf_statements(leaf, [] of String, 0).each do |line|
+      next unless macro_applies?(line, action)
+      if label = CSRF_DISABLE_PATTERNS.find { |pattern, _| line.matches?(pattern) }.try(&.[1])
+        desc = "CSRF protection disabled (#{label}) — state-changing requests to this action are not CSRF-validated."
+      elsif line.matches?(CSRF_NULL_SESSION_PATTERN)
+        desc = "CSRF protection downgraded to null_session — forged requests proceed with an empty session instead of being rejected (typical for token/API controllers)."
+      elsif line.starts_with?("protect_from_forgery")
+        desc = nil
+      end
+    end
+    desc
+  end
+
+  # `klass`'s class-body statements in the order Ruby runs them: its
+  # parent's first, each `include`d module's where it is included.
+  private def csrf_statements(klass : Noir::RailsCallbackChain::Klass, acc : Array(String), depth : Int32) : Array(String)
+    return acc if depth > 16
+    if (parent = klass.parent) && (found = rails_chain.lookup(parent, klass.namespace, klass))
+      csrf_statements(found, acc, depth + 1)
+    end
+    klass.callbacks.each do |line|
+      if line.starts_with?("include")
+        line.scan(/[A-Z][\w:]*/) { |m| rails_chain.lookup(m[0], klass.namespace).try { |mod| csrf_statements(mod, acc, depth + 1) } }
+      else
+        acc << line
+      end
+    end
+    acc
+  end
+
   # Rails 8 `rate_limit` is a class-level macro like before_action; walk
   # back to the class and honour only:/except:.
   private def check_rate_limit(lines : Array(String), action_line : Int32, action_name : String?, flags : Array(UInt8)) : String?
     idx = action_line
     while idx >= 0
       if flags[idx] & RATE_LIMIT_LINE != 0
-        current = lines[idx].strip
+        current = Noir::RailsCallbackChain.statement(lines, idx)
         if macro_applies?(current, action_name)
           return "Rate limited by Rails rate_limit — request volume to this action is throttled per client."
         end
@@ -174,7 +245,12 @@ class RailsSecurityTagger < FrameworkTagger
     end_idx = [action_line + 25, lines.size - 1].min
 
     while idx <= end_idx
-      current = lines[idx].strip
+      raw = lines[idx].strip
+      if raw.starts_with?('#')
+        idx += 1
+        next
+      end
+      current = raw.sub(/\s+#.*/, "")
       # Stop at the next method definition (left the action body).
       break if current.starts_with?("def ") && idx > action_line
 
@@ -205,10 +281,10 @@ class RailsSecurityTagger < FrameworkTagger
   # With no filter it applies to every action. An unknown action name is
   # treated conservatively: skip for only:, keep for except:.
   private def macro_applies?(line : String, action_name : String?) : Bool
-    if line.includes?("only:")
-      action_in_filter?(line, action_name)
-    elsif line.includes?("except:")
-      !action_in_filter?(line, action_name)
+    if idx = line.index(/\bonly\s*:/)
+      action_in_filter?(line[idx..], action_name)
+    elsif idx = line.index(/\bexcept\s*:/)
+      !action_in_filter?(line[idx..], action_name)
     else
       true
     end

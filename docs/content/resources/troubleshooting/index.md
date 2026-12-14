@@ -16,8 +16,10 @@ Something on fire? Start with the symptom below that matches. Most of these have
 
 - Check that you are pointing to the correct directory: `noir scan ./your-app`
 - Verify that your framework is supported: `noir list techs`
-- Check the detection step in the log. It lists each detected technology; if it says `No technologies detected`, name the framework yourself with `-t`: `noir scan . -t rails`
+- Check the detection step in the log. It lists each detected technology. If it says `No technologies detected`, name the framework yourself with `-t`: `noir scan . -t rails`
 - If your framework is not supported, use [AI-Powered Analysis](@/get_started/ai_power/index.md) to detect endpoints
+- Look for `Skipped N media/large files out of M total files` in the log. Source files over 10MB and specification documents (OpenAPI and the like) over 64MB are skipped. Raise the limits with `NOIR_MAX_FILE_SIZE` and `NOIR_MAX_SPEC_FILE_SIZE`: `NOIR_MAX_SPEC_FILE_SIZE=128MB noir scan .`
+  (the value is a byte count such as `5242880` or uses a unit such as `500K`, `5MB`, `1G`; a value Noir cannot read keeps the default, and the specification limit never drops below `NOIR_MAX_FILE_SIZE`)
 
 ## Scan Takes Too Long
 
@@ -28,6 +30,10 @@ Something on fire? Start with the symptom below that matches. Most of these have
 - Use `--exclude-techs` to skip the analyzers of detected frameworks you don't need (the log marks them `(skip)`)
 - Use `--exclude-path` to skip vendored or generated trees: `--exclude-path "vendor/*,**/node_modules/**"`
 - AI responses are cached, so repeat runs on the same code are faster
+- `NOIR_PARSE_TIMEOUT_MS` limits how long tree-sitter may spend parsing one file (default `10000`, 10 seconds). A file that runs over is left out and the scan continues. A lower value gives up on slow files sooner, but endpoints in those files are missed
+- `NOIR_PARSER_MAX_DEPTH` limits how far Noir follows imports. By default there is no depth limit. A lower value can speed up scans, but Noir may miss endpoints behind deeper imports.
+  - In Flask and Quart, `0` reads only the starting file and `1` also reads its direct imports.
+  - For a Symfony route chain `routes.yaml` → `a.yaml` → `b.yaml`, `0` leaves the imports in `routes.yaml` unexpanded and `1` expands only the import of `a.yaml`. Noir reads the nested YAML files first and applies the limit when expanding imports. This setting does not limit file discovery or PHP controller scans.
 
 ## AI Provider Connection Errors
 
@@ -45,6 +51,14 @@ Something on fire? Start with the symptom below that matches. Most of these have
 - Raise `NOIR_AI_TIMEOUT` when a slow local model legitimately needs longer to generate; lower `--ai-max-token` to send smaller bundles instead
 - Rate limits (HTTP 429) and transient gateway errors (502, 503, ...) are retried with backoff, up to three attempts in total. If warnings persist, reduce `--concurrency` or cap the run with `--ai-max-requests`
 - If a proxy or gateway drops connections that sit idle while the model generates, add `--ai-stream` (OpenAI-compatible providers)
+
+## Scan Uses Too Much Memory
+
+**Symptom:** Noir uses a lot of memory on a large repository.
+
+- Analyzers share a cache of file contents, limited to 512MB by default. Lower the limit with `NOIR_CONTENT_CACHE_MAX_MB` (in megabytes): `NOIR_CONTENT_CACHE_MAX_MB=128 noir scan .`
+- Set `NOIR_CONTENT_CACHE_MAX_MB=0` or `NOIR_CONTENT_CACHE_DISABLE=true` to turn the cache off. Every read then goes to disk
+- A smaller cache uses less memory, but the scan can get slower
 
 ## Docker Permission Issues
 
@@ -64,4 +78,4 @@ Something on fire? Start with the symptom below that matches. Most of these have
 ## Still Need Help?
 
 - Open a [GitHub Issue](https://github.com/owasp-noir/noir/issues)
-- See the [Contact](@/resources/contact/index.md) page for more ways to reach the team
+- See [other ways to reach the team](@/contributing/contributors/index.md#get-in-touch)

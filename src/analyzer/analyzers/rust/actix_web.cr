@@ -1,6 +1,7 @@
 require "../../engines/rust_engine"
 require "../../../ext/tree_sitter/tree_sitter"
 require "../../../miniparsers/rust_callee_extractor_ts"
+require "../../../miniparsers/rust_routes_macro_extractor"
 
 module Analyzer::Rust
   # actix-web analyzer (tree-sitter port). actix-web wires routes via
@@ -12,6 +13,10 @@ module Analyzer::Rust
   # it, skipping intermediate attribute_items and doc comments.
   class ActixWeb < RustEngine
     analyzer_for "rust_actix_web"
+
+    def extract_path_params(route : String, endpoint : Endpoint)
+      Noir::URLPath.add_params(endpoint, route, Noir::URLPath::BRACE_FLAT_CONSTRAINT)
+    end
 
     # Only files inside a crate that depends on `actix-web`. See
     # `RustEngine#crate_dependencies` — without this every Rust analyzer
@@ -39,6 +44,12 @@ module Analyzer::Rust
     # refs stay file-local so identically named handlers across the standalone
     # sub-apps of an example monorepo don't cross-contaminate.
     @cross_file_scope_regs : Array(NamedTuple(base: String, ref: String, prefix: String))? = nil
+    # Registrations whose ref resolved (`RustEngine#resolve_rust_fn`) to a fn:
+    # `target_key(file, fn)` => prefixes. Matched exactly, so a bare name
+    # brought in by `use` keeps its scope and no other file borrows it.
+    @cross_file_scope_targets = {} of String => Array(String)
+
+    alias ConfigureEntry = NamedTuple(base: String, ref: String, target: String?, prefix: String, source_path: String, encl: String?)
 
     # Cross-file `.configure()` prefixes. A scope delegates its body to a
     # function in another file: `web::scope("/auth").configure(|cfg|
@@ -48,13 +59,21 @@ module Analyzer::Rust
     # that function's file, with no visible scope, so they lose the `/auth` /
     # `/api` prefix. `analyze` records each configured fn's scope prefix(es)
     # up front; the builder pass prepends them to routes emitted inside the fn.
-    @configure_fn_prefix : Array(NamedTuple(base: String, ref: String, prefix: String, source_path: String))? = nil
+    # Unresolved refs live in the array, resolved ones in the target index.
+    @configure_fn_prefix : Array(ConfigureEntry)? = nil
+    @configure_targets = {} of String => Array(ConfigureEntry)
     @global_function_index : Array(GlobalFunctionEntry)? = nil
     @project_import_aliases : Hash(String, String)? = nil
 
+    # `#[routes::routes(...)]` tables (Meilisearch): table owner => the full
+    # prefixes it is mounted at, composed through `sub(Owner)` entries.
+    @routes_macro_prefixes : Hash(String, Array(String))? = nil
+
     def analyze
-      @cross_file_scope_regs = build_cross_file_scope_registrations
+      @routes_macro_prefixes = build_routes_macro_prefixes
+      # Configure prefixes first: the scope-registration pass threads them.
       @configure_fn_prefix = build_configure_fn_prefix
+      @cross_file_scope_regs = build_cross_file_scope_registrations
       @global_function_index = nil
       @project_import_aliases = nil
       super
@@ -118,8 +137,8 @@ module Analyzer::Rust
         # machinery costs nothing where it can't apply. `resource(` is needed
         # for the verb-less `web::resource("/p").to(handler)` form.
         if source.matches?(BUILDER_PASS_EVIDENCE_RE)
-          scope_prefixes = collect_scope_prefixes(root, source, test_regions)
-          function_index = build_function_index(root, source)
+          scope_prefixes = collect_scope_prefixes(root, source, path, test_regions)
+          function_index = free_function_index(root, source, test_regions)
           # Map each builder route back to the `.configure`d fn that encloses
           # it (only when there is at least one cross-file configure prefix).
           configure_ranges = configure_active? ? build_fn_ranges(root, source) : nil
@@ -127,17 +146,17 @@ module Analyzer::Rust
           walk_calls(root) do |call|
             next if RustEngine.inside_test_region?(call, test_regions)
 
-            if builder_route = extract_builder_route(call, source, scope_prefixes)
-              route_path, methods, handler_name = builder_route
+            if builder_route = extract_builder_route(call, source, path, scope_prefixes)
+              route_paths, methods, handler_name = builder_route
               details = Details.new(PathInfo.new(path, call_line(call)))
-              configure_route_paths(route_path, call, configure_ranges, path).each do |rp|
+              route_paths.flat_map { |route_path| configure_route_paths(route_path, call, configure_ranges, path) }.each do |rp|
                 canonical = canonicalize_actix_path(rp)
                 methods.each do |raw_verb|
                   RustEngine.fan_out_verbs(raw_verb).each do |verb|
                     endpoint = Endpoint.new(canonical, verb, details)
                     extract_path_params(rp, endpoint)
                     if handler_name
-                      attach_builder_handler_context(endpoint, handler_name, function_index, source, path, include_callee)
+                      endpoint.handler = attach_builder_handler_context(endpoint, handler_name, function_index, source, path, include_callee)
                     end
                     endpoints << endpoint
                   end
@@ -150,14 +169,15 @@ module Analyzer::Rust
             # in between) registers `handler` for any method — actix's
             # verb-less resource form. Emit a single GET so the route
             # surfaces without fanning out seven near-duplicate endpoints.
-            if resource_to = extract_resource_to(call, source, scope_prefixes)
-              route_path, handler_name = resource_to
+            # `web::resource("/p").get(h).post(h2)` binds one verb each.
+            if resource_to = extract_resource_to(call, source, path, scope_prefixes)
+              route_paths, verb, handler_name = resource_to
               details = Details.new(PathInfo.new(path, call_line(call)))
-              configure_route_paths(route_path, call, configure_ranges, path).each do |rp|
-                endpoint = Endpoint.new(canonicalize_actix_path(rp), "GET", details)
+              route_paths.flat_map { |route_path| configure_route_paths(route_path, call, configure_ranges, path) }.each do |rp|
+                endpoint = Endpoint.new(canonicalize_actix_path(rp), verb, details)
                 extract_path_params(rp, endpoint)
                 if handler_name
-                  attach_builder_handler_context(endpoint, handler_name, function_index, source, path, include_callee)
+                  endpoint.handler = attach_builder_handler_context(endpoint, handler_name, function_index, source, path, include_callee)
                 end
                 endpoints << endpoint
               end
@@ -166,7 +186,102 @@ module Analyzer::Rust
         end
       end
 
+      endpoints.concat(routes_macro_endpoints(path, source, include_callee))
       endpoints
+    end
+
+    # Every `#[routes::routes]` table in the project, keyed "file\0Owner", mapped
+    # to the prefixes it is mounted at. A `sub(mod::Owner)` ref picks the table
+    # named `Owner` (narrowed by `mod` when several files declare that name); a
+    # table nobody mounts is a root.
+    private def build_routes_macro_prefixes : Hash(String, Array(String))
+      tables = [] of Tuple(String, Noir::RustRoutesMacro::Table)
+      by_owner = Hash(String, Array(Tuple(String, Noir::RustRoutesMacro::Table))).new { |h, k| h[k] = [] of Tuple(String, Noir::RustRoutesMacro::Table) }
+      scan_target_files.each do |file|
+        next unless scan_accepts?(file)
+        src = read_file_content(file)
+        next unless src.matches?(Noir::RustRoutesMacro::ATTR_RE)
+        Noir::RustRoutesMacro.extract(src).each do |t|
+          tables << {file, t}
+          by_owner[t.owner] << {file, t}
+        end
+      end
+      prefixes = Hash(String, Array(String)).new { |h, k| h[k] = [] of String }
+      return prefixes if tables.empty?
+
+      resolve = ->(ref : String) do
+        found = by_owner[ref.split("::").last]? || ([] of Tuple(String, Noir::RustRoutesMacro::Table))
+        if found.size > 1
+          narrowed = found.select { |(f, _)| ref_matches_file?(ref, f) }
+          found = narrowed unless narrowed.empty?
+        end
+        found
+      end
+
+      mounted = Set(String).new
+      tables.each do |(_, t)|
+        t.entries.each { |e| e.sub.try { |ref| resolve.call(ref).each { |(f, c)| mounted << "#{f}\0#{c.owner}" } } }
+      end
+      # The depth cap also bounds cyclic mounts.
+      mount = uninitialized Proc(String, Noir::RustRoutesMacro::Table, String, Int32, Nil)
+      mount = ->(file : String, table : Noir::RustRoutesMacro::Table, prefix : String, depth : Int32) do
+        key = "#{file}\0#{table.owner}"
+        return if depth > 8 || prefixes[key].size >= 16 || prefixes[key].includes?(prefix)
+        prefixes[key] << prefix
+        table.entries.each do |e|
+          e.sub.try { |ref| resolve.call(ref).each { |(f, c)| mount.call(f, c, prefix + e.path, depth + 1) } }
+        end
+        nil
+      end
+      tables.each { |(f, t)| mount.call(f, t, "", 0) unless mounted.includes?("#{f}\0#{t.owner}") }
+      prefixes
+    end
+
+    private def routes_macro_endpoints(path : String, source : String, include_callee : Bool) : Array(Endpoint)
+      result = [] of Endpoint
+      prefixes = @routes_macro_prefixes
+      return result if prefixes.nil? || prefixes.empty? || !source.matches?(Noir::RustRoutesMacro::ATTR_RE)
+      Noir::RustRoutesMacro.extract(source).each do |table|
+        owner_prefixes = prefixes["#{path}\0#{table.owner}"]?
+        next unless owner_prefixes
+        table.entries.each do |entry|
+          verb = entry.verb || next
+          handler = entry.handler || next
+          owner_prefixes.each do |prefix|
+            route = prefix + entry.path
+            route = "/" if route.empty?
+            endpoint = Endpoint.new(canonicalize_actix_path(route), verb, Details.new(PathInfo.new(path, entry.line)))
+            extract_path_params(route, endpoint)
+            if context = resolved_handler_context(handler, path, include_callee)
+              context[:params].each { |param| endpoint.push_param(param) }
+              attach_rust_callees(endpoint, context[:callees]) if include_callee
+              endpoint.handler = context[:handler]
+            else
+              endpoint.handler = macro_generated_handler(handler, path, source) if entry.generated
+            end
+            result << endpoint
+          end
+        end
+      end
+      result
+    end
+
+    # `attr::get` where `pub mod $attr { pub async fn get(..) }` lives in a
+    # `macro_rules!` transcriber of this file: the handler is that fn.
+    private def macro_generated_handler(ref : String, path : String, source : String) : Handler?
+      parts = ref.split("::")
+      return unless parts.size == 2 && source.includes?("macro_rules!")
+      fn_re = Regex.new("\\bfn\\s+#{Regex.escape(parts[1])}\\b")
+      source.scan(/macro_rules!\s+\w+/) do |m|
+        rest = source.byte_slice(m.byte_begin)
+        stop = rest.index("macro_rules!", 1) || rest.size
+        body = rest[0, stop]
+        if (fm = fn_re.match(body)) && body.includes?("mod $")
+          line = source.byte_slice(0, m.byte_begin).count('\n') + body[0, fm.begin].count('\n') + 1
+          return Handler.new(parts[1], path, line)
+        end
+      end
+      nil
     end
 
     private def build_attribute_endpoint(route_path : String,
@@ -180,7 +295,8 @@ module Analyzer::Rust
       endpoint = Endpoint.new(canonicalize_actix_path(route_path), method, details)
 
       extract_path_params(route_path, endpoint)
-      extract_function_params(function, source, endpoint)
+      endpoint.handler = rust_handler(function, source, file_path)
+      extract_function_params(function, source, endpoint, file_path)
       attach_handler_callees(function, source, file_path, endpoint) if include_callee
 
       endpoint
@@ -240,7 +356,7 @@ module Analyzer::Rust
           function = Noir::TreeSitter.field(node, "function")
           return unless function
           receiver = Noir::TreeSitter.field(function, "value")
-          receiver_prefix = receiver ? (extract_scope_prefix(receiver, source) || "") : ""
+          receiver_prefix = receiver ? (extract_scope_prefix(receiver, source, file_path) || "") : ""
           service_prefix = scoped_route_path(active_prefix, receiver_prefix)
 
           service_items(named[0]).each do |item|
@@ -293,17 +409,16 @@ module Analyzer::Rust
     # (router-setup files) so handler-only files cost nothing here.
     private def build_cross_file_scope_registrations : Array(NamedTuple(base: String, ref: String, prefix: String))
       regs = [] of NamedTuple(base: String, ref: String, prefix: String)
-      all_files.each do |path|
-        next unless File.exists?(path) && File.extname(path) == ".rs"
-        next if RustEngine.test_path?(base_relative_path(path))
+      @cross_file_scope_targets = {} of String => Array(String)
+      accepted_rust_files.each do |path|
         base = crate_scope_for(path)
         src = read_file_content(path)
-        next unless src.includes?("scope(") && src.includes?(".service(")
+        next unless src.includes?(".service(") && (src.includes?("scope(") || configure_active?)
         begin
           glob_contexts = import_glob_contexts(src)
           test_regions = RustEngine.collect_cfg_test_regions(src)
           Noir::TreeSitter.parse_rust(src) do |root|
-            collect_qualified_registrations(root, src, test_regions, "", base, glob_contexts, regs)
+            collect_qualified_registrations(root, src, test_regions, "", base, glob_contexts, regs, path)
           end
         rescue e
           logger.debug "actix cross-file scope scan error #{path}: #{e}"
@@ -312,9 +427,10 @@ module Analyzer::Rust
       regs
     end
 
-    # Mirror of `collect_service_registrations`' prefix threading, but records
-    # only **scoped** (`mod::handler`) `.service(...)` args — the cross-file
-    # case. Bare-identifier args are left to the per-file pass.
+    # Mirror of `collect_service_registrations`' prefix threading (scopes and
+    # the prefixes of an enclosing `.configure`d fn), recording the args a
+    # handler in another file can be reached by: a `mod::handler` path, or a
+    # bare name that resolves through this file's imports.
     private def collect_qualified_registrations(node : LibTreeSitter::TSNode,
                                                 source : String,
                                                 test_regions : Array(Tuple(Int32, Int32)),
@@ -322,8 +438,20 @@ module Analyzer::Rust
                                                 base : String,
                                                 glob_contexts : Array(String),
                                                 regs : Array(NamedTuple(base: String, ref: String, prefix: String)),
+                                                path : String,
                                                 depth : Int32 = 0)
       return if depth > Noir::TreeSitter::MAX_AST_DEPTH
+
+      if Noir::TreeSitter.node_type(node) == "function_item" && (name = function_name(node, source))
+        if prefixes = lookup_configure_prefixes(name, path)
+          Noir::TreeSitter.each_named_child(node) do |child|
+            prefixes.each do |prefix|
+              collect_qualified_registrations(child, source, test_regions, scoped_route_path(active_prefix, prefix), base, glob_contexts, regs, path, depth + 1)
+            end
+          end
+          return
+        end
+      end
 
       if Noir::TreeSitter.node_type(node) == "call_expression"
         return if RustEngine.inside_test_region?(node, test_regions)
@@ -337,33 +465,45 @@ module Analyzer::Rust
           function = Noir::TreeSitter.field(node, "function")
           return unless function
           receiver = Noir::TreeSitter.field(function, "value")
-          receiver_prefix = receiver ? (extract_scope_prefix(receiver, source) || "") : ""
+          receiver_prefix = receiver ? (extract_scope_prefix(receiver, source, path) || "") : ""
           service_prefix = scoped_route_path(active_prefix, receiver_prefix)
 
           service_items(named[0]).each do |arg|
             case Noir::TreeSitter.node_type(arg)
-            when "scoped_identifier"
-              regs << {base: base, ref: Noir::TreeSitter.node_text(arg, source), prefix: service_prefix}
-            when "identifier"
-              unless service_prefix.empty? || glob_contexts.empty?
-                name = Noir::TreeSitter.node_text(arg, source)
+            when "scoped_identifier", "identifier"
+              ref = Noir::TreeSitter.node_text(arg, source)
+              if target = resolved_fn_target(ref, path)
+                prefixes = @cross_file_scope_targets[target] ||= [] of String
+                prefixes << service_prefix unless prefixes.includes?(service_prefix)
+              elsif ref.includes?("::")
+                regs << {base: base, ref: ref, prefix: service_prefix}
+              elsif !service_prefix.empty?
                 glob_contexts.each do |context|
-                  regs << {base: base, ref: "#{context}::#{name}", prefix: service_prefix}
+                  regs << {base: base, ref: "#{context}::#{ref}", prefix: service_prefix}
                 end
               end
             else
-              collect_qualified_registrations(arg, source, test_regions, service_prefix, base, glob_contexts, regs, depth + 1)
+              collect_qualified_registrations(arg, source, test_regions, service_prefix, base, glob_contexts, regs, path, depth + 1)
             end
           end
 
-          collect_qualified_registrations(receiver, source, test_regions, active_prefix, base, glob_contexts, regs, depth + 1) if receiver
+          collect_qualified_registrations(receiver, source, test_regions, active_prefix, base, glob_contexts, regs, path, depth + 1) if receiver
           return
         end
       end
 
       Noir::TreeSitter.each_named_child(node) do |child|
-        collect_qualified_registrations(child, source, test_regions, active_prefix, base, glob_contexts, regs, depth + 1)
+        collect_qualified_registrations(child, source, test_regions, active_prefix, base, glob_contexts, regs, path, depth + 1)
       end
+    end
+
+    # `"<expanded file>\0<fn>"` of the fn `ref` names from `from_path`.
+    private def resolved_fn_target(ref : String, from_path : String) : String?
+      resolve_rust_fn(ref, from_path).try { |(file, name, _)| target_key(file, name) }
+    end
+
+    private def target_key(file : String, name : String) : String
+      "#{Noir::PathScope.expand(file)}\0#{name}"
     end
 
     # Resolve a handler function's cross-file scope prefix(es). Matches the
@@ -377,7 +517,7 @@ module Analyzer::Rust
       regs = @cross_file_scope_regs
       return unless regs
       base = crate_scope_for(file_path)
-      matched = [] of String
+      matched = @cross_file_scope_targets[target_key(file_path, name)]?.try(&.dup) || [] of String
       regs.each do |r|
         next unless r[:base] == base
         next unless ref_leaf(r[:ref]) == name
@@ -413,25 +553,27 @@ module Analyzer::Rust
 
     private def configure_active? : Bool
       m = @configure_fn_prefix
-      !!(m && !m.empty?)
+      !!(m && !m.empty?) || !@configure_targets.empty?
     end
 
     # Scan the project for `web::scope("/p").configure(fn)` /
     # `.configure(|cfg| mod::fn(cfg, ...))` and record each configured fn's
-    # composed scope prefix(es).
-    private def build_configure_fn_prefix : Array(NamedTuple(base: String, ref: String, prefix: String, source_path: String))
-      result = [] of NamedTuple(base: String, ref: String, prefix: String, source_path: String)
-      all_files.each do |fpath|
-        next unless File.exists?(fpath) && File.extname(fpath) == ".rs"
-        next if RustEngine.test_path?(base_relative_path(fpath))
+    # composed scope prefix(es). A `.configure` inside a fn that is itself
+    # configured (`main` mounts `routes::config` under `/api`, which mounts
+    # `users::config` under `/users`) is composed under that fn's prefixes.
+    private def build_configure_fn_prefix : Array(ConfigureEntry)
+      raw = [] of ConfigureEntry
+      seen = Set(ConfigureEntry).new
+      accepted_rust_files.each do |fpath|
         base = crate_scope_for(fpath)
         src = read_file_content(fpath)
-        next unless src.includes?(".configure(") && src.includes?("scope(")
+        next unless src.includes?(".configure(")
         begin
           aliases = project_import_aliases.merge(import_aliases(src))
           test_regions = RustEngine.collect_cfg_test_regions(src)
           Noir::TreeSitter.parse_rust(src) do |root|
-            scope_prefixes = collect_scope_prefixes(root, src, test_regions)
+            scope_prefixes = collect_scope_prefixes(root, src, fpath, test_regions)
+            fn_ranges = build_fn_ranges(root, src)
             walk_calls(root) do |call|
               next if RustEngine.inside_test_region?(call, test_regions)
               fn = Noir::TreeSitter.field(call, "function")
@@ -440,10 +582,9 @@ module Analyzer::Rust
               next unless fld && Noir::TreeSitter.node_text(fld, src) == "configure"
               receiver = Noir::TreeSitter.field(fn, "value")
               next unless receiver
-              enc = enclosing_route_prefix(receiver, src, scope_prefixes)
-              next unless enc
-              prefix = enc[1]
-              next if prefix.empty? || prefix == "/"
+              # No enclosing scope (`cfg.configure(..)`) still passes on the
+              # prefixes of the fn this call sits in.
+              prefix = enclosing_route_prefix(receiver, src, fpath, scope_prefixes).try(&.[1]) || ""
               args = Noir::TreeSitter.field(call, "arguments")
               next unless args
               first = nil.as(LibTreeSitter::TSNode?)
@@ -451,15 +592,69 @@ module Analyzer::Rust
               next unless first
               ref = configure_target_ref(first, src, aliases)
               next unless ref
-              entry = {base: base, ref: ref, prefix: prefix, source_path: fpath}
-              result << entry unless result.includes?(entry)
+              raw_ref = configure_target_ref(first, src, {} of String => String) || ref
+              target = resolved_fn_target(raw_ref, fpath) || resolved_fn_target(ref, fpath)
+              entry = {base: base, ref: ref, target: target, prefix: prefix, source_path: fpath, encl: enclosing_fn_name(call, fn_ranges)}
+              raw << entry if seen.add?(entry)
             end
           end
         rescue e
           logger.debug "actix configure scan error #{fpath}: #{e}"
         end
       end
+
+      by_target = {} of String => Array(ConfigureEntry)
+      unresolved = [] of ConfigureEntry
+      raw.each do |e|
+        if t = e[:target]
+          (by_target[t] ||= [] of ConfigureEntry) << e
+        else
+          unresolved << e
+        end
+      end
+
+      result = [] of ConfigureEntry
+      targets = {} of String => Array(ConfigureEntry)
+      raw.each do |e|
+        configure_full_prefixes(e, by_target, unresolved, 0).each do |prefix|
+          next if prefix.empty? || prefix == "/"
+          entry = e.merge(prefix: prefix)
+          list = (t = e[:target]) ? (targets[t] ||= [] of ConfigureEntry) : result
+          list << entry unless list.includes?(entry)
+        end
+      end
+      @configure_targets = targets
       result
+    end
+
+    # `entry`'s prefix under every prefix its enclosing fn is configured at.
+    # The depth cap also bounds cyclic configure calls.
+    private def configure_full_prefixes(entry : ConfigureEntry,
+                                        by_target : Hash(String, Array(ConfigureEntry)),
+                                        unresolved : Array(ConfigureEntry),
+                                        depth : Int32) : Array(String)
+      encl = entry[:encl]
+      return [entry[:prefix]] if encl.nil? || depth >= 8
+      parents = configure_matches(encl, entry[:source_path], by_target, unresolved)
+      return [entry[:prefix]] if parents.empty?
+      parents.flat_map do |parent|
+        configure_full_prefixes(parent, by_target, unresolved, depth + 1).map { |p| scoped_route_path(p, entry[:prefix]) }
+      end.uniq!
+    end
+
+    # Entries that configure fn `name` of `file_path`: exactly by resolved
+    # target, else (unresolved ref) by module hints.
+    private def configure_matches(name : String, file_path : String,
+                                  by_target : Hash(String, Array(ConfigureEntry)),
+                                  unresolved : Array(ConfigureEntry)) : Array(ConfigureEntry)
+      found = by_target[target_key(file_path, name)]?.try(&.dup) || [] of ConfigureEntry
+      return found if unresolved.empty?
+      base = crate_scope_for(file_path)
+      unresolved.each do |r|
+        next unless r[:base] == base && ref_leaf(r[:ref]) == name
+        found << r if ref_matches_file?(r[:ref], file_path, r[:source_path])
+      end
+      found
     end
 
     # The configured fn ref from a `.configure(arg)` argument: a
@@ -557,26 +752,24 @@ module Analyzer::Rust
                                        fn_ranges : Array(Tuple(Int32, Int32, String))?,
                                        file_path : String) : Array(String)?
       return unless fn_ranges
+      enclosing_fn_name(call, fn_ranges).try { |name| lookup_configure_prefixes(name, file_path) }
+    end
+
+    # Name of the innermost fn whose byte range holds `call`.
+    private def enclosing_fn_name(call : LibTreeSitter::TSNode, fn_ranges : Array(Tuple(Int32, Int32, String))) : String?
       start = LibTreeSitter.ts_node_start_byte(call).to_i
       best : Tuple(Int32, Int32, String)? = nil
       fn_ranges.each do |r|
         next unless start >= r[0] && start < r[1]
         best = r if best.nil? || (r[1] - r[0]) < (best[1] - best[0])
       end
-      best ? lookup_configure_prefixes(best[2], file_path) : nil
+      best.try(&.[2])
     end
 
     private def lookup_configure_prefixes(name : String, file_path : String) : Array(String)?
       regs = @configure_fn_prefix
       return unless regs
-      base = crate_scope_for(file_path)
-      matched = [] of String
-      regs.each do |r|
-        next unless r[:base] == base
-        next unless ref_leaf(r[:ref]) == name
-        next unless ref_matches_file?(r[:ref], file_path, r[:source_path])
-        matched << r[:prefix] unless matched.includes?(r[:prefix])
-      end
+      matched = configure_matches(name, file_path, @configure_targets, regs).map(&.[:prefix]).uniq!
       matched.empty? ? nil : matched
     end
 
@@ -616,8 +809,8 @@ module Analyzer::Rust
     # (so nested `scope("/a").service(scope("/b").route(...))` lands at
     # `/a/b/...`).
     private def extract_builder_route(call : LibTreeSitter::TSNode,
-                                      source : String,
-                                      scope_prefixes : Hash(Int32, String)) : Tuple(String, Array(String), String?)?
+                                      source : String, path : String,
+                                      scope_prefixes : Hash(Int32, String)) : Tuple(Array(String), Array(String), String?)?
       function = Noir::TreeSitter.field(call, "function")
       return unless function
       return unless Noir::TreeSitter.node_type(function) == "field_expression"
@@ -642,18 +835,19 @@ module Analyzer::Rust
       #      receiver of this field_expression.
       if named.size == 1
         return unless receiver
-        enc = enclosing_route_prefix(receiver, source, scope_prefixes)
+        enc = enclosing_route_prefix(receiver, source, path, scope_prefixes)
         return unless enc
         path_lit = enc[1]
         methods = extract_web_verbs(named[0], source)
         return if methods.empty?
-        return {path_lit, methods, verb_handler_name(named[0], source)}
+        paths = find_resource_in_chain(receiver, source, path).try { |(res_node, _)| resource_paths(res_node, path_lit, source) } || [path_lit]
+        return {paths, methods, verb_handler_name(named[0], source)}
       end
 
       # actix uses `.route("", ...)` to register at the scope root; an
       # empty string literal has no `string_content` child, so resolve
       # it to "" explicitly rather than dropping the route.
-      path_lit = path_arg_text(named[0], source)
+      path_lit = path_arg_text(named[0], source, path)
       return unless path_lit
 
       methods = extract_web_verbs(named[1], source)
@@ -661,11 +855,11 @@ module Analyzer::Rust
 
       # If the receiver chain contains a `scope("/x")` call, prepend
       # its fully composed prefix to the route path.
-      if receiver && (enc = enclosing_route_prefix(receiver, source, scope_prefixes))
+      if receiver && (enc = enclosing_route_prefix(receiver, source, path, scope_prefixes))
         path_lit = scoped_route_path(enc[1], path_lit)
       end
 
-      {path_lit, methods, verb_handler_name(named[1], source)}
+      {[path_lit], methods, verb_handler_name(named[1], source)}
     end
 
     # `web::resource("/p").to(handler)` / `resource("/p").wrap(m).to(handler)`
@@ -673,26 +867,46 @@ module Analyzer::Rust
     # `resource(...)` chain (not a `web::get().to(...)` verb expression); the
     # resource path is composed with any enclosing scope prefix.
     private def extract_resource_to(call : LibTreeSitter::TSNode,
-                                    source : String,
-                                    scope_prefixes : Hash(Int32, String)) : Tuple(String, String?)?
+                                    source : String, path : String,
+                                    scope_prefixes : Hash(Int32, String)) : Tuple(Array(String), String, String?)?
       function = Noir::TreeSitter.field(call, "function")
       return unless function && Noir::TreeSitter.node_type(function) == "field_expression"
       field = Noir::TreeSitter.field(function, "field")
-      return unless field && handler_binder?(Noir::TreeSitter.node_text(field, source))
+      return unless field
+      name = Noir::TreeSitter.node_text(field, source)
+      verb = if handler_binder?(name)
+               "GET"
+             elsif HTTP_VERBS.includes?(name) || name == "trace"
+               name.upcase
+             end
+      return unless verb
       receiver = Noir::TreeSitter.field(function, "value")
       return unless receiver
-      res = find_resource_in_chain(receiver, source)
+      res = find_resource_in_chain(receiver, source, path)
       return unless res
       res_node, res_path = res
       full = scope_prefixes[node_byte(res_node)]? || res_path
-      {full, resource_to_handler(call, source)}
+      {resource_paths(res_node, full, source), verb, resource_to_handler(call, source)}
+    end
+
+    # `web::resource(["/a", "/b"])` answers every listed pattern; `full` is
+    # the first one under its composed scope prefix.
+    private def resource_paths(res_node : LibTreeSitter::TSNode, full : String, source : String) : Array(String)
+      args = Noir::TreeSitter.field(res_node, "arguments")
+      array = args.try { |a| named_children(a).first? }
+      return [full] unless array && Noir::TreeSitter.node_type(array) == "array_expression"
+      patterns = named_children(array).compact_map { |lit| string_literal_content(lit, source) }
+      first = patterns.first?.try(&.lstrip('/'))
+      return [full] unless first && patterns.size > 1 && full.ends_with?(first)
+      prefix = full.rchop(first).rstrip('/')
+      patterns.map { |pattern| scoped_route_path(prefix, pattern) }
     end
 
     # Walk a `.to` receiver chain to its base `resource("/p")` call, skipping
     # intermediate `.wrap(...)`/`.guard(...)` decorators. Returns the resource
     # call node + its path string, or nil when the chain bottoms out at a verb
     # constructor (`web::get()`) or anything that isn't a resource.
-    private def find_resource_in_chain(node : LibTreeSitter::TSNode, source : String) : Tuple(LibTreeSitter::TSNode, String)?
+    private def find_resource_in_chain(node : LibTreeSitter::TSNode, source : String, path : String) : Tuple(LibTreeSitter::TSNode, String)?
       cursor = node
       256.times do
         return unless Noir::TreeSitter.node_type(cursor) == "call_expression"
@@ -701,7 +915,7 @@ module Analyzer::Rust
         case Noir::TreeSitter.node_type(fn)
         when "identifier", "scoped_identifier"
           if Noir::TreeSitter.node_text(fn, source).split("::").last == "resource"
-            seg = first_string_literal_text(Noir::TreeSitter.field(cursor, "arguments"), source) || ""
+            seg = scope_call_segment(cursor, source, path) || ""
             return {cursor, seg}
           end
           return
@@ -739,13 +953,13 @@ module Analyzer::Rust
     # standalone chain root (bare segment); `register_scope_chain` keeps
     # whichever produced the longer prefix, so the composed one wins.
     private def collect_scope_prefixes(root : LibTreeSitter::TSNode,
-                                       source : String,
+                                       source : String, path : String,
                                        test_regions : Array(Tuple(Int32, Int32))) : Hash(Int32, String)
       map = {} of Int32 => String
       walk_calls(root) do |call|
         next if RustEngine.inside_test_region?(call, test_regions)
         next unless router_chain_root?(call, source)
-        register_scope_chain(call, "", map, source)
+        register_scope_chain(call, "", map, source, path)
       end
       map
     end
@@ -768,8 +982,8 @@ module Analyzer::Rust
     private def register_scope_chain(expr : LibTreeSitter::TSNode,
                                      inherited : String,
                                      map : Hash(Int32, String),
-                                     source : String)
-      kind, seg, base_node = resolve_chain_base(expr, source)
+                                     source : String, path : String)
+      kind, seg, base_node = resolve_chain_base(expr, source, path)
       prefix =
         if (kind == :scope || kind == :resource) && seg
           scoped_route_path(inherited, seg)
@@ -796,7 +1010,7 @@ module Analyzer::Rust
           if sargs = Noir::TreeSitter.field(cursor, "arguments")
             Noir::TreeSitter.each_named_arg(sargs) do |sarg|
               service_items(sarg).each do |arg|
-                register_scope_chain(arg, prefix, map, source) if Noir::TreeSitter.node_type(arg) == "call_expression"
+                register_scope_chain(arg, prefix, map, source, path) if Noir::TreeSitter.node_type(arg) == "call_expression"
               end
             end
           end
@@ -809,7 +1023,7 @@ module Analyzer::Rust
 
     # Walk a builder chain down its receiver spine to the base call and
     # classify it: `{:scope|:resource|:other, path_segment?, base_node}`.
-    private def resolve_chain_base(expr : LibTreeSitter::TSNode, source : String) : Tuple(Symbol, String?, LibTreeSitter::TSNode?)
+    private def resolve_chain_base(expr : LibTreeSitter::TSNode, source : String, path : String) : Tuple(Symbol, String?, LibTreeSitter::TSNode?)
       cursor = expr
       256.times do
         return {:other, nil, nil} unless Noir::TreeSitter.node_type(cursor) == "call_expression"
@@ -824,9 +1038,9 @@ module Analyzer::Rust
           name = Noir::TreeSitter.node_text(fn, source).split("::").last
           case name
           when "scope"
-            return {:scope, first_string_literal_text(Noir::TreeSitter.field(cursor, "arguments"), source), cursor}
+            return {:scope, scope_call_segment(cursor, source, path), cursor}
           when "resource"
-            return {:resource, first_string_literal_text(Noir::TreeSitter.field(cursor, "arguments"), source), cursor}
+            return {:resource, scope_call_segment(cursor, source, path), cursor}
           else
             return {:other, nil, cursor}
           end
@@ -843,7 +1057,7 @@ module Analyzer::Rust
     # back to the call's own path segment for standalone chains not
     # reached via `.service`).
     private def enclosing_route_prefix(receiver : LibTreeSitter::TSNode,
-                                       source : String,
+                                       source : String, path : String,
                                        scope_prefixes : Hash(Int32, String)) : Tuple(Symbol, String)?
       cursor = receiver
       256.times do
@@ -858,7 +1072,7 @@ module Analyzer::Rust
         when "identifier", "scoped_identifier"
           name = Noir::TreeSitter.node_text(fn, source).split("::").last
           if name == "scope" || name == "resource"
-            seg = first_string_literal_text(Noir::TreeSitter.field(cursor, "arguments"), source)
+            seg = scope_call_segment(cursor, source, path)
             full = scope_prefixes[node_byte(cursor)]? || seg
             return unless full
             return {name == "scope" ? :scope : :resource, full}
@@ -879,9 +1093,15 @@ module Analyzer::Rust
         next if found
         next unless Noir::TreeSitter.node_type(call) == "call_expression"
         fn = Noir::TreeSitter.field(call, "function")
-        next unless fn && Noir::TreeSitter.node_type(fn) == "field_expression"
-        field = Noir::TreeSitter.field(fn, "field")
-        next unless field && handler_binder?(Noir::TreeSitter.node_text(field, source))
+        next unless fn
+        binder = case Noir::TreeSitter.node_type(fn)
+                 when "field_expression"
+                   Noir::TreeSitter.field(fn, "field").try { |field| handler_binder?(Noir::TreeSitter.node_text(field, source)) }
+                 when "identifier", "scoped_identifier"
+                   # `web::to(handler)`
+                   Noir::TreeSitter.node_text(fn, source).split("::").last == "to"
+                 end
+        next unless binder
         cargs = Noir::TreeSitter.field(call, "arguments")
         next unless cargs
         Noir::TreeSitter.each_named_arg(cargs) do |arg|
@@ -913,18 +1133,82 @@ module Analyzer::Rust
                                                function_index : Hash(String, LibTreeSitter::TSNode),
                                                source : String,
                                                path : String,
-                                               include_callee : Bool)
-      leaf = handler_name.split("::").last
-      if fn = function_index[leaf]?
-        extract_function_params(fn, source, endpoint)
-        attach_handler_callees(fn, source, path, endpoint) if include_callee
-        return
+                                               include_callee : Bool) : Handler?
+      # Follow the name to its definition: a top-level fn of this file, or
+      # through this file's imports into another module or crate.
+      if context = resolved_handler_context(handler_name, path, include_callee)
+        context[:params].each { |param| endpoint.push_param(param) }
+        attach_rust_callees(endpoint, context[:callees]) if include_callee
+        return context[:handler]
       end
 
-      entry = lookup_global_function(handler_name)
-      return unless entry
-      extract_function_params_from_text(entry[:params_text], endpoint)
-      attach_rust_callees(endpoint, entry[:callees]) if include_callee
+      # A bare name nothing imports: a free fn of this file in a nested
+      # (inline `mod`) scope. Never an impl method or a test fn.
+      if !handler_name.includes?("::") && !rust_imported?(handler_name, path) && (fn = function_index[handler_name]?)
+        extract_function_params(fn, source, endpoint, path)
+        attach_handler_callees(fn, source, path, endpoint) if include_callee
+        return rust_handler(fn, source, path)
+      end
+
+      # Unresolved: no handler, so no params read off a fn that may not be it.
+      if include_callee && (entry = lookup_global_function(handler_name))
+        attach_rust_callees(endpoint, entry[:callees])
+      end
+      nil
+    end
+
+    # `name => function_item` of every free fn (not an impl / trait method,
+    # not nested in another fn, not under `#[cfg(test)]`), first one winning.
+    private def free_function_index(root : LibTreeSitter::TSNode, source : String,
+                                    test_regions : Array(Tuple(Int32, Int32))) : Hash(String, LibTreeSitter::TSNode)
+      index = {} of String => LibTreeSitter::TSNode
+      collect_free_functions(root, source, test_regions, index, 0)
+      index
+    end
+
+    private def collect_free_functions(node : LibTreeSitter::TSNode, source : String,
+                                       test_regions : Array(Tuple(Int32, Int32)),
+                                       index : Hash(String, LibTreeSitter::TSNode), depth : Int32)
+      return if depth > Noir::TreeSitter::MAX_AST_DEPTH
+      Noir::TreeSitter.each_named_child(node) do |child|
+        case Noir::TreeSitter.node_type(child)
+        when "function_item"
+          next if RustEngine.inside_test_region?(child, test_regions)
+          if name = Noir::TreeSitter.field(child, "name")
+            index[Noir::TreeSitter.node_text(name, source).lchop("r#")] ||= child
+          end
+        when "mod_item"
+          Noir::TreeSitter.field(child, "body").try { |body| collect_free_functions(body, source, test_regions, index, depth + 1) }
+        end
+      end
+    end
+
+    alias ResolvedHandlerContext = NamedTuple(handler: Handler, params: Array(Param), callees: Array(Noir::RustCalleeExtractor::Entry))
+
+    @resolved_handler_contexts = {} of String => ResolvedHandlerContext?
+    @resolved_handler_mutex = Mutex.new
+
+    private def resolved_handler_context(handler_name : String, from_path : String, include_callee : Bool) : ResolvedHandlerContext?
+      target = resolve_rust_fn(handler_name, from_path) || return
+      file, name, line = target
+      key = "#{file}\0#{name}\0#{include_callee}"
+      cached = @resolved_handler_mutex.synchronize do
+        @resolved_handler_contexts.has_key?(key) ? {@resolved_handler_contexts[key]} : nil
+      end
+      return cached[0] if cached
+
+      context = nil.as(ResolvedHandlerContext?)
+      source = read_file_content(file)
+      Noir::TreeSitter.parse_rust(source) do |root|
+        if item = top_level_fn_at(root, line)
+          scratch = Endpoint.new("", "GET")
+          extract_function_params(item, source, scratch, file)
+          callees = include_callee ? (Noir::TreeSitter.field(item, "body").try { |b| Noir::RustCalleeExtractorTS.callees_in_body(b, source, file) } || [] of Noir::RustCalleeExtractor::Entry) : [] of Noir::RustCalleeExtractor::Entry
+          context = {handler: Handler.new(name, file, line), params: scratch.params, callees: callees}
+        end
+      end
+      @resolved_handler_mutex.synchronize { @resolved_handler_contexts[key] = context }
+      context
     end
 
     private def lookup_global_function(ref : String)
@@ -947,9 +1231,7 @@ module Analyzer::Rust
       end
 
       entries = [] of GlobalFunctionEntry
-      all_files.each do |fpath|
-        next unless File.exists?(fpath) && File.extname(fpath) == ".rs"
-        next if RustEngine.test_path?(base_relative_path(fpath))
+      accepted_rust_files.each do |fpath|
         src = read_file_content(fpath)
         begin
           Noir::TreeSitter.parse_rust(src) do |root|
@@ -991,7 +1273,7 @@ module Analyzer::Rust
 
     # Walks the receiver chain looking for the nearest enclosing
     # `web::scope("/x")` call and returns its path argument.
-    private def extract_scope_prefix(node : LibTreeSitter::TSNode, source : String) : String?
+    private def extract_scope_prefix(node : LibTreeSitter::TSNode, source : String, path : String) : String?
       cursor = node
       while Noir::TreeSitter.node_type(cursor) == "call_expression"
         fn = Noir::TreeSitter.field(cursor, "function")
@@ -1002,14 +1284,7 @@ module Analyzer::Rust
           # glob / selective import (`use actix_web::web::*` or
           # `use actix_web::web::scope`).
           name = Noir::TreeSitter.node_text(fn, source).split("::").last
-          if name == "scope"
-            args = Noir::TreeSitter.field(cursor, "arguments")
-            return unless args
-            named = [] of LibTreeSitter::TSNode
-            Noir::TreeSitter.each_named_arg(args) { |c| named << c }
-            return if named.empty?
-            return first_string_literal_text(named[0], source)
-          end
+          return scope_call_segment(cursor, source, path) if name == "scope"
           return
         when "field_expression"
           inner = Noir::TreeSitter.field(fn, "value")
@@ -1071,8 +1346,9 @@ module Analyzer::Rust
         last = text.split("::").last
         if HTTP_VERBS.includes?(last)
           verbs << last.upcase
-        elsif last == "route"
-          # `web::route()` answers every method unless a guard narrows it.
+        elsif last == "route" || last == "to"
+          # `web::route()` / `web::to(h)` answer every method unless a guard
+          # narrows it.
           any = true
         elsif last == "method" || (last == "Method" && text.includes?("guard::"))
           # `web::method(Method::PATCH)` / `guard::Method(Method::PATCH)`.
@@ -1120,8 +1396,15 @@ module Analyzer::Rust
       return unless name
 
       arguments = Noir::TreeSitter.field(attr, "arguments")
-      route_path = first_string_literal_text(arguments, source)
-      return unless route_path
+      # The path is the first literal even when empty (`#[get("")]` is the
+      # scope root); a later literal is a guard, name or method value.
+      return unless arguments
+      found = nil.as(String?)
+      walk(arguments) do |child|
+        next if found || Noir::TreeSitter.node_type(child) != "string_literal"
+        found = string_content(child, source) || "/"
+      end
+      return unless route_path = found
       row = Noir::TreeSitter.node_start_row(attr_item) + 1
 
       if HTTP_VERBS.includes?(name)
@@ -1163,9 +1446,31 @@ module Analyzer::Rust
     # string literal yields its content, an empty literal `""` yields
     # "" (actix's "register at the scope root" form), and anything that
     # isn't a string literal yields nil so the route is skipped.
-    private def path_arg_text(node : LibTreeSitter::TSNode, source : String) : String?
-      return unless Noir::TreeSitter.node_type(node) == "string_literal"
-      string_content(node, source) || ""
+    private def path_arg_text(node : LibTreeSitter::TSNode, source : String, path : String) : String?
+      case Noir::TreeSitter.node_type(node)
+      when "string_literal"
+        string_content(node, source) || ""
+      when "identifier", "scoped_identifier"
+        resolve_rust_str(node, source, path)
+      end
+    end
+
+    # The path a `scope(..)` / `resource(..)` call mounts at: the first
+    # string literal among its arguments, or the `&str` constant its first
+    # argument names (`web::scope(API_PREFIX)`, `scope(consts::V1)`),
+    # resolved through the shared Rust import resolver. A constant that
+    # cannot be pinned to one literal stays nil, as before.
+    private def scope_call_segment(call : LibTreeSitter::TSNode, source : String, path : String) : String?
+      args = Noir::TreeSitter.field(call, "arguments") || return
+      first = nil.as(LibTreeSitter::TSNode?)
+      Noir::TreeSitter.each_named_arg(args) { |arg| first ||= arg }
+      if first
+        case Noir::TreeSitter.node_type(first)
+        when "identifier", "scoped_identifier"
+          return resolve_rust_str(first, source, path)
+        end
+      end
+      first_string_literal_text(args, source)
     end
 
     # Walk every node (named children, any depth) and yield each.
@@ -1176,16 +1481,6 @@ module Analyzer::Rust
       end
     end
 
-    # Path params like `/users/{id}`, the typed/regex `/users/{id:\d+}`
-    # form, and the tail-match `/files/{path:.*}` form — all normalise
-    # to the bare param name.
-    def extract_path_params(route : String, endpoint : Endpoint)
-      route.scan(/\{([A-Za-z_]\w*)(?::[^{}]*)?\}/) do |match|
-        name = match[1]
-        endpoint.push_param(Param.new(name, "", "path")) unless endpoint.params.any? { |p| p.name == name && p.param_type == "path" }
-      end
-    end
-
     # Walk the function's `parameters` once and tag the endpoint with
     # whichever extractor types appear. Each parameter's *text* is
     # examined as a single slice — equivalent to the per-line scan in
@@ -1193,11 +1488,13 @@ module Analyzer::Rust
     # comment / string-literal false positives.
     def extract_function_params(function : LibTreeSitter::TSNode,
                                 source : String,
-                                endpoint : Endpoint)
+                                endpoint : Endpoint,
+                                path : String? = nil)
       params_node = Noir::TreeSitter.field(function, "parameters")
       if params_node
+        generics = fn_type_param_names(function, source)
         Noir::TreeSitter.each_named_child(params_node) do |param|
-          extract_function_param_text(Noir::TreeSitter.node_text(param, source), endpoint)
+          extract_function_param_text(Noir::TreeSitter.node_text(param, source), endpoint, path, generics)
         end
       end
 
@@ -1206,30 +1503,65 @@ module Analyzer::Rust
       collect_header_and_cookie_params(body_node, source, endpoint)
     end
 
-    private def extract_function_params_from_text(params_text : String?, endpoint : Endpoint)
-      return unless params_text
-      params_text.split(',').each do |param_text|
-        extract_function_param_text(param_text, endpoint)
+    # An extractor's fields are the request params: `Json<CreatePost>` reads
+    # `CreatePost`'s wire field names from the body (`RustEngine#push_extractor_params`).
+    private def extract_function_param_text(text : String, endpoint : Endpoint, path : String? = nil,
+                                            generics : Array(String) = [] of String)
+      EXTRACTOR_KINDS.each_key do |kind|
+        push_extractor_params(text, kind, endpoint, path, generics) if extractor_param?(text, kind, path)
       end
     end
 
-    private def extract_function_param_text(text : String, endpoint : Endpoint)
-      if extractor_param?(text, "Query")
-        endpoint.push_param(Param.new("query", "", "query"))
-      end
-      if extractor_param?(text, "Json")
-        endpoint.push_param(Param.new("body", "", "json"))
-      end
-      if extractor_param?(text, "Form")
-        endpoint.push_param(Param.new("form", "", "form"))
-      end
+    ACTIX_EXTRACTOR_RES = EXTRACTOR_KINDS.keys.to_h do |kind|
+      {kind, /(?<![\w:])(?:(?:actix_web::)?web::)?(?:Aweb)?#{kind}(?:Parameter)?\s*</}
     end
+    ACTIX_ALIAS_EXTRACTOR_HINT_RE = /(?<![\w:])(?:[A-Za-z_]\w*::)*(?:Json|Query|Form|MultipartForm)\s*</
+    ACTIX_IMPORTED_EXTRACTOR_RES  = {"Json", "Query", "Form"}.to_h do |kind|
+      {kind, /(?<![\w:])((?:[A-Za-z_]\w*::)*)#{kind}\s*</}
+    end
+    ACTIX_MULTIPART_FORM_ALIAS_RE = /(?<![\w:])((?:[A-Za-z_]\w*::)*)MultipartForm\s*</
+    ACTIX_MULTIPART_FORM_RE       = /(?<![\w:])actix_multipart::form::MultipartForm\s*</
 
     # Whether a handler parameter's text uses the `kind` extractor
-    # (`Query` / `Json` / `Form`). actix-web exposes them as `web::Query`;
-    # forks that keep them elsewhere (ntex's `web::types::Query`) override.
-    protected def extractor_param?(text : String, kind : String) : Bool
-      text.includes?("web::#{kind}<") || text.includes?(": web::#{kind}")
+    # (`Query` / `Json` / `Form`): `web::Json<T>`, or `Json<T>` imported
+    # bare. Forks that keep them elsewhere (ntex's `web::types::Query`)
+    # override.
+    protected def extractor_param?(text : String, kind : String, path : String? = nil) : Bool
+      return true if text.matches?(ACTIX_EXTRACTOR_RES[kind])
+      return false unless path && text.matches?(ACTIX_ALIAS_EXTRACTOR_HINT_RE)
+      return true if imported_actix_extractor?(text, kind, path)
+      kind == "Form" && imported_actix_multipart_form?(text, path)
+    end
+
+    # Resolve module and type aliases from the handler's imports, so
+    # `use actix_web_validator as valid; valid::Json<T>` is recognized without
+    # treating every qualified `other_crate::Json<T>` as an Actix extractor.
+    private def imported_actix_extractor?(text : String, kind : String, path : String) : Bool
+      regex = ACTIX_IMPORTED_EXTRACTOR_RES[kind]? || return false
+      match = text.match(regex) || return false
+
+      full_type = imported_full_type_path(match[1], kind, path) || return false
+      full_type == "actix_web::web::#{kind}" || full_type == "actix_web_validator::#{kind}"
+    end
+
+    # actix-multipart's `MultipartForm<T>` exposes the named fields of `T` as
+    # form inputs. Require the Actix type import before treating it as Form.
+    private def imported_actix_multipart_form?(text : String, path : String) : Bool
+      return true if text.matches?(ACTIX_MULTIPART_FORM_RE)
+
+      match = text.match(ACTIX_MULTIPART_FORM_ALIAS_RE) || return false
+
+      imported_full_type_path(match[1], "MultipartForm", path) == "actix_multipart::form::MultipartForm"
+    end
+
+    private def imported_full_type_path(prefix : String, type_name : String, path : String) : String?
+      imports = rust_imports(path).names
+      return imports[type_name]? if prefix.empty?
+
+      segments = prefix.rchop("::").split("::")
+      local = segments.shift? || return
+      imported = imports[local]? || return
+      (imported.split("::") + segments + [type_name]).join("::")
     end
 
     # Scan the body for `req.headers().get("X")` / `req.cookie("X")`
@@ -1245,7 +1577,8 @@ module Analyzer::Rust
         next if fn_text.nil?
 
         if fn_text.ends_with?(".headers().get")
-          first_string_literal_text(Noir::TreeSitter.field(call, "arguments"), source).try do |name|
+          args = Noir::TreeSitter.field(call, "arguments")
+          (first_string_literal_text(args, source) || header_constant_name(args, source)).try do |name|
             endpoint.push_param(Param.new(name, "", "header"))
           end
         elsif fn_text.ends_with?(".cookie")
@@ -1254,6 +1587,17 @@ module Analyzer::Rust
           end
         end
       end
+    end
+
+    # `header::USER_AGENT` / `http::header::AUTHORIZATION` → `user-agent` /
+    # `authorization`: the `http` crate names each standard header constant
+    # after the header itself.
+    private def header_constant_name(args : LibTreeSitter::TSNode?, source : String) : String?
+      arg = args.try { |a| named_children(a).first? }
+      return unless arg && Noir::TreeSitter.node_type(arg) == "scoped_identifier"
+      parts = Noir::TreeSitter.node_text(arg, source).split("::")
+      return unless parts.size >= 2 && parts[-2] == "header" && parts[-1].matches?(/\A[A-Z][A-Z0-9_]*\z/)
+      parts[-1].downcase.tr("_", "-")
     end
 
     private def find_paired_function(named : Array(LibTreeSitter::TSNode), start : Int32) : LibTreeSitter::TSNode?

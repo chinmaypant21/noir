@@ -38,6 +38,26 @@ class Analyzer::AI::Unified
   def __test_compact_tool_result(result : String) : String
     compact_tool_result(result)
   end
+
+  def __test_agent_endpoints(adapter : LLM::Adapter) : Array(String)
+    raise "Agent did not finalize" unless analyze_with_agentic_workflow(adapter)
+    @result.map(&.url)
+  end
+end
+
+private class AgentReplySequence
+  include LLM::Adapter
+
+  def initialize(@replies : Array(String))
+  end
+
+  def request_messages(messages : Messages, format : String = "json") : String
+    @replies.shift
+  end
+
+  def request(prompt : String, format : String = "json") : String
+    @replies.shift
+  end
 end
 
 private def build_ai_options(base_dir : String, ai_agent : Bool = true) : Hash(String, YAML::Any)
@@ -52,6 +72,51 @@ end
 
 describe Analyzer::AI::Unified do
   describe "agentic helpers" do
+    it "asks once to read the code when nothing finalized appears in the tool results" do
+      temp_dir = File.tempname
+      Dir.mkdir(temp_dir)
+      begin
+        File.write(File.join(temp_dir, "app.js"), "app.get('/users', h)")
+        finalize = {action: "finalize", args: {endpoints: [{url: "/users"}]}}.to_json
+        adapter = AgentReplySequence.new([finalize, %({"action":"read_file","args":{"path":"app.js"}}), finalize])
+        analyzer = Analyzer::AI::Unified.new(build_ai_options(temp_dir))
+        analyzer.__test_agent_endpoints(adapter).should eq(["/users"])
+      ensure
+        FileUtils.rm_rf(temp_dir)
+      end
+    end
+
+    it "accepts an empty result after that one retry instead of looping" do
+      temp_dir = File.tempname
+      Dir.mkdir(temp_dir)
+      begin
+        finalize = {action: "finalize", args: {endpoints: [{url: "/ghost"}]}}.to_json
+        adapter = AgentReplySequence.new([finalize, finalize])
+        analyzer = Analyzer::AI::Unified.new(build_ai_options(temp_dir))
+        analyzer.__test_agent_endpoints(adapter).should be_empty
+      ensure
+        FileUtils.rm_rf(temp_dir)
+      end
+    end
+
+    it "grounds finalize against the text returned by tools" do
+      temp_dir = File.tempname
+      Dir.mkdir(temp_dir)
+      begin
+        File.write(File.join(temp_dir, "read.js"), "app.get('/User-Profile', h)")
+        File.write(File.join(temp_dir, "search.js"), "app.get('/order_history', h)")
+        adapter = AgentReplySequence.new([
+          %({"action":"read_file","args":{"path":"read.js"}}),
+          %({"action":"grep","args":{"pattern":"order_history","file_pattern":"*.js"}}),
+          {action: "finalize", args: {endpoints: ["/user-profile", "/order-history", "/missing-route"].map { |url| {url: url} }}}.to_json,
+        ])
+        analyzer = Analyzer::AI::Unified.new(build_ai_options(temp_dir))
+        analyzer.__test_agent_endpoints(adapter).should eq(["/user-profile", "/order-history"])
+      ensure
+        FileUtils.rm_rf(temp_dir)
+      end
+    end
+
     it "enables agentic mode from option" do
       options = build_ai_options(".", true)
       analyzer = Analyzer::AI::Unified.new(options)
@@ -108,6 +173,132 @@ describe Analyzer::AI::Unified do
         FileUtils.rm_rf(temp_dir)
       end
     end
+
+    # A directory symlink is not a second copy of the tree: glob never
+    # followed one, and a link back to the parent must not make grep walk
+    # until the match cap. The nested file is the `root/**/pattern` case.
+    it "greps nested files and does not follow a directory symlink" do
+      temp_dir = File.tempname("noir-agent-grep-symlink")
+      outside = File.tempname("noir-agent-grep-symlink-outside")
+      Dir.mkdir_p(temp_dir)
+      Dir.mkdir_p(outside)
+      begin
+        File.write(File.join(temp_dir, "routes.cr"), "get \"/health\" do\nend\n")
+        Dir.mkdir_p(File.join(temp_dir, "api"))
+        File.write(File.join(temp_dir, "api", "users.cr"), "get \"/users\" do\nend\n")
+        File.write(File.join(outside, "secret.cr"), "get \"/secret-leak\" do\nend\n")
+        File.symlink(temp_dir, File.join(temp_dir, "cycle"))
+        File.symlink(outside, File.join(temp_dir, "vendor"))
+
+        analyzer = Analyzer::AI::Unified.new(build_ai_options(temp_dir))
+        started = Time.instant
+        result = analyzer.__test_run_agent_tool("grep", %({"pattern":"get","path":".","file_pattern":"*.cr"}))
+        (Time.instant - started).should be < 5.seconds
+        result.should contain("routes.cr:1:")
+        result.should contain("api/users.cr:1:")
+        result.should_not contain("cycle/")
+        result.should_not contain("vendor/")
+        result.should_not contain("secret-leak")
+
+        # A file root used to be a literal glob, so `file_pattern` did not apply.
+        one = analyzer.__test_run_agent_tool("grep", %({"pattern":"health","path":"routes.cr","file_pattern":"*.py"}))
+        one.should contain("routes.cr:1:")
+        one.should_not contain("users.cr")
+      ensure
+        FileUtils.rm_rf(temp_dir)
+        FileUtils.rm_rf(outside)
+      end
+    end
+
+    # `File.symlink?` is false for an NTFS junction, and a directory listing
+    # follows it. List and grep both have to reject the resolved path, and
+    # grep has to stop when the same real directory comes back through
+    # another spelling. A directory symlink on other platforms is skipped
+    # before that check.
+    {% if flag?(:windows) %}
+      it "does not list or grep a directory junction outside the scan base" do
+        root = File.tempname("noir-agent-list-junction")
+        outside = File.tempname("noir-agent-list-outside")
+        begin
+          Dir.mkdir_p(root)
+          Dir.mkdir_p(outside)
+          File.write(File.join(root, "app.py"), "TOKEN = 'inside'\n")
+          File.write(File.join(outside, "secret.py"), "TOKEN = 'OUTSIDE_LEAK'\n")
+          link = File.join(root, "vendor")
+          Process.run("cmd.exe", ["/d", "/c", "mklink", "/J", link.gsub('/', '\\'), outside.gsub('/', '\\')]).success?.should be_true
+
+          analyzer = Analyzer::AI::Unified.new(build_ai_options(root))
+          listing = analyzer.__test_run_agent_tool("list_directory", %({"path":"."}))
+          listing.should contain("app.py")
+          listing.should_not contain("vendor")
+          listing.should_not contain("secret.py")
+          listing.should_not contain("OUTSIDE_LEAK")
+
+          grep = analyzer.__test_run_agent_tool("grep", %({"pattern":"TOKEN","path":".","file_pattern":"*.py"}))
+          grep.should contain("app.py")
+          grep.should_not contain("secret.py")
+          grep.should_not contain("OUTSIDE_LEAK")
+        ensure
+          Process.run("cmd.exe", ["/d", "/c", "rmdir", File.join(root, "vendor").gsub('/', '\\')])
+          FileUtils.rm_rf(root)
+          FileUtils.rm_rf(outside)
+        end
+      end
+
+      # No matching file is yielded, so a glob that recurses into the junction
+      # never hits the match cap. The walk has to notice the real directory
+      # was already listed.
+      it "returns from grep when a junction points back at the scan base" do
+        project = File.tempname("noir-agent-grep-junction-cycle")
+        Dir.mkdir_p(project)
+        linked = File.join(project, "cycle")
+        begin
+          File.write(File.join(project, "readme.txt"), "hello\n")
+          Process.run("cmd.exe", ["/d", "/c", "mklink", "/J", linked.gsub('/', '\\'), project.gsub('/', '\\')]).success?.should be_true
+
+          analyzer = Analyzer::AI::Unified.new(build_ai_options(project))
+          started = Time.instant
+          result = analyzer.__test_run_agent_tool("grep", %({"pattern":"TOKEN","path":".","file_pattern":"*.py"}))
+          (Time.instant - started).should be < 5.seconds
+          result.should eq("NO_MATCH")
+        ensure
+          Process.run("cmd.exe", ["/d", "/c", "rmdir", linked.gsub('/', '\\')])
+          FileUtils.rm_rf(project)
+        end
+      end
+
+      # Two junctions per level. An ancestor check does not stop this: every
+      # path is acyclic, and walking each spelling lists the leaf 2^(n-1) times.
+      it "greps a directory reached through many junction paths once" do
+        project = File.tempname("noir-agent-grep-junction-fanout")
+        depth = 18
+        links = [] of String
+        Dir.mkdir_p(project)
+        begin
+          (1..depth).each do |level|
+            Dir.mkdir_p(File.join(project, "L#{level}"))
+            File.write(File.join(project, "L#{level}", "mod.py"), "TOKEN #{level}\n")
+          end
+          (1...depth).each do |level|
+            %w[a b].each do |name|
+              link = File.join(project, "L#{level}", name)
+              target = File.join(project, "L#{level + 1}")
+              Process.run("cmd.exe", ["/d", "/c", "mklink", "/J", link.gsub('/', '\\'), target.gsub('/', '\\')]).success?.should be_true
+              links << link
+            end
+          end
+
+          analyzer = Analyzer::AI::Unified.new(build_ai_options(project))
+          started = Time.instant
+          result = analyzer.__test_run_agent_tool("grep", %({"pattern":"TOKEN","path":".","file_pattern":"*.py"}))
+          (Time.instant - started).should be < 30.seconds
+          result.scan(/mod\.py:\d+:/).size.should eq(depth)
+        ensure
+          links.reverse_each { |link| Process.run("cmd.exe", ["/d", "/c", "rmdir", link.gsub('/', '\\')]) }
+          FileUtils.rm_rf(project)
+        end
+      end
+    {% end %}
 
     it "withholds credentials files from every path that reaches the provider" do
       temp_dir = File.tempname

@@ -18,6 +18,10 @@ module Analyzer::Go
   class GoRestful < GoEngine
     analyzer_for "go_restful"
 
+    def normalize_restful_path(path : String) : String
+      Noir::URLPath.normalize(path, Noir::URLPath::BRACE_CONSTRAINT, rooted: false)
+    end
+
     IMPORT_MARKER = "github.com/emicklei/go-restful"
 
     # One precompiled matcher instead of a `String#includes?` scan per
@@ -31,7 +35,7 @@ module Analyzer::Go
       file_contents = read_package_file_contents
       package_function_bodies = lazy_package_bodies(file_contents)
       parallel_analyze(get_files_by_extension(".go")) do |path|
-        next if GoEngine.go_test_file?(base_relative_path(path))
+        next if go_test_path?(path)
         next unless File.exists?(path)
 
         content = file_contents[path]? || read_file_content(path)
@@ -40,10 +44,9 @@ module Analyzer::Go
         ts_routes = Noir::TreeSitterGoRouteExtractor.extract_go_restful_routes(content)
         next if ts_routes.empty?
 
-        route_rows = Set(Int32).new
-        ts_routes.each { |r| route_rows << r.line }
+        route_offsets = ts_routes.map(&.offset).to_set
         external_fns = ts_function_bodies_for_directory(package_function_bodies, File.dirname(path))
-        callees_by_route = Noir::GoCalleeExtractor.callees_for_routes_if(callees_needed?, content, path, route_rows, external_fns)
+        callees_by_route = Noir::GoCalleeExtractor.callees_for_routes_if(callees_needed?, content, path, route_offsets, external_fns)
 
         ts_routes.each do |route|
           details = Details.new(PathInfo.new(path, route.line + 1))
@@ -54,7 +57,7 @@ module Analyzer::Go
             endpoint.params << param unless endpoint.params.includes?(param)
           end
 
-          if entries = callees_by_route[route.line]?
+          if entries = callees_by_route[route.offset]?
             entries.each do |entry|
               callee_name, callee_path, callee_line = entry
               endpoint.push_callee(Callee.new(callee_name, path: callee_path, line: callee_line))
@@ -66,13 +69,6 @@ module Analyzer::Go
       end
 
       result
-    end
-
-    # go-restful path params are `{name}`, with an optional tail/regex
-    # constraint `{name:*}` / `{name:[0-9]+}`; strip the constraint so the
-    # template reads as a clean `{name}` (mirrors the Iris normalizer).
-    def normalize_restful_path(path : String) : String
-      path.gsub(/\{([^{}:]+):[^{}]+\}/) { "{#{$1}}" }
     end
   end
 end

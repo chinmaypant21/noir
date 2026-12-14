@@ -3,7 +3,7 @@ require "../../func_spec.cr"
 expected_endpoints = [
   Endpoint.new("/sign", "GET"),
   Endpoint.new("/sign", "POST", [Param.new("username", "", "form"), Param.new("password", "", "form")]),
-  Endpoint.new("/cookie", "GET"),
+  Endpoint.new("/cookie", "GET", [Param.new("test", "", "cookie")]),
   Endpoint.new("/login", "POST", [Param.new("username", "", "form"), Param.new("password", "", "form")]),
   Endpoint.new("/create_record", "PUT"),
   Endpoint.new("/delete_record", "DELETE", [Param.new("name", "", "json")]),
@@ -12,6 +12,11 @@ expected_endpoints = [
   Endpoint.new("/search", "QUERY", [Param.new("criteria", "", "json")]),
   Endpoint.new("/lookup", "GET", [Param.new("term", "", "query")]),
   Endpoint.new("/lookup", "QUERY", [Param.new("term", "", "query")]),
+  Endpoint.new("/webhook", "POST", [Param.new("secret", "", "json"), Param.new("orderId", "", "json")]),
+  Endpoint.new("/webhook_text", "POST", [Param.new("type", "", "json")]),
+  Endpoint.new("/webhook_spacing", "POST", [Param.new("type", "", "json")]),
+  Endpoint.new("/webhook_keyword", "POST", [Param.new("type", "", "json")]),
+  Endpoint.new("/json_direct", "POST", [Param.new("username", "", "json"), Param.new("email", "", "json")]),
   Endpoint.new("/", "GET"),
 ]
 

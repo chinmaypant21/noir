@@ -88,7 +88,7 @@ module Noir::CLI::RulesCommand
     when "update" then update_rules(parsed.debug, parsed.verbose)
     when "path"   then puts effective_rules_path
     else
-      Noir::CLI.die("Unknown rules action: #{parsed.action}. Valid: #{ACTIONS.join(", ")}.")
+      Noir::CLI.die("Unknown rules action: #{parsed.action}. Valid: #{ACTIONS.join(", ")}.#{Noir::CLI.suggestion(parsed.action, ACTIONS)}")
     end
   rescue ex : File::Error
     # `Dir.exists?` / `Dir.glob` raise (rather than return false) when the
@@ -102,7 +102,7 @@ module Noir::CLI::RulesCommand
     cyan = ->(s : String) { Noir::CLI.name(s) }
     green = ->(s : String) { Noir::CLI.section(s) }
 
-    io.puts <<-HELP
+    Noir::CLI::HelpText.print(io, <<-HELP)
       #{green.call("USAGE:")}
         noir rules <action> [options]
 
@@ -164,8 +164,8 @@ module Noir::CLI::RulesCommand
 
   def self.update_rules(debug : Bool = false, verbose : Bool = false)
     # Honour the global --no-color / NO_COLOR state the router already
-    # resolved (Colorize.enabled?) instead of forcing color on, and let
-    # --debug/-v surface why an update didn't complete.
+    # resolved (Colorize.enabled?) instead of forcing color on. Only --debug
+    # surfaces why an update didn't complete; -v adds nothing here.
     logger = NoirLogger.new(debug, verbose, Colorize.enabled?, false)
 
     unless PassiveRulesUpdater.initialize_rules(logger)
@@ -180,9 +180,9 @@ module Noir::CLI::RulesCommand
       logger.success "Passive rules are ready (#{effective_rules_path})."
     else
       # The specific reason (bad remote, non-git dir, fetch failure) is logged
-      # at debug level, so point the user at `--debug` rather than "logs above"
-      # that a default run never actually printed.
-      if debug || verbose
+      # at debug level, which only `--debug` prints (`-v` does not), so point
+      # the user at `--debug` rather than "logs above" that never printed.
+      if debug
         logger.warning "Passive rules update did not complete cleanly. See the diagnostics above."
       else
         logger.warning "Passive rules update did not complete cleanly. Re-run `noir rules update --debug` for details."

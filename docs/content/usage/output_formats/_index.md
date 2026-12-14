@@ -6,7 +6,9 @@ sort_by = "weight"
 
 +++
 
-Pick an output format with `-f`. Some formats are for scripts and other tools, others are for people to read.
+Use `-f` to set the output format. Choose a format below to see the command and results for the same sample app.
+
+{% output_example() %}{% end %}
 
 ## Choosing the Right Format
 
@@ -22,11 +24,12 @@ Pick an output format with `-f`. Some formats are for scripts and other tools, o
 | Import into Postman | [More](more/) (Postman Collection) | `-f postman` |
 | Visual report sharing | [HTML](html/) | `-f html` |
 | API structure visualization | [Mermaid](mermaid/) | `-f mermaid` |
+| Who can reach each endpoint | [Access Matrix](access_matrix/) | `-f access-matrix` |
 | Just list URLs or params | [More](more/) (Filters) | `-f only-url` |
 
 ## Request body coverage by format
 
-Not every format turns every `param_type` into a wire body. Use this as a quick map (✅ = emitted as a request body / multipart part, ➖ = kept on the endpoint record only, or not applicable):
+Not every format turns every `param_type` into a wire body (✅ = emitted as a request body / multipart part, ➖ = kept on the endpoint record only, or not applicable):
 
 | `param_type` | `json` / `yaml` / plain | `oas2` / `oas3` | `postman` | `curl` / `httpie` / `powershell` / HTML copy-as-curl |
 |---|---|---|---|---|
@@ -48,6 +51,7 @@ Every value `-f` accepts (`noir list formats` prints the same list):
 | `yaml` | YAML | [YAML](yaml/) |
 | `toml` | TOML | [More](more/) |
 | `markdown-table` | Markdown table | [More](more/) |
+| `access-matrix` | Markdown matrix of who can reach each endpoint | [Access Matrix](access_matrix/) |
 | `sarif` | SARIF v2.1.0 | [SARIF](sarif/) |
 | `html` | Self-contained HTML report | [HTML](html/) |
 | `curl`, `httpie`, `powershell` | HTTP client commands | [HTTP Client Commands](curl/) |

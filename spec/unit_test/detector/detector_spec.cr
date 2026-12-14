@@ -6,6 +6,148 @@ require "../../../src/models/code_locator"
 require "../../../src/models/logger"
 
 describe "detect_techs file walker" do
+  {% if flag?(:windows) %}
+    it "keeps files behind an outside junction out of detection and passive results" do
+      root = File.tempname("noir_detector_junction")
+      project = File.join(root, "project")
+      outside = File.join(root, "outside")
+      linked = File.join(project, "linked")
+      Dir.mkdir_p(project)
+      Dir.mkdir_p(outside)
+
+      begin
+        inside_file = File.join(project, "app.py")
+        outside_file = File.join(outside, "secret.py")
+        File.write(inside_file, "from flask import Flask\napp = Flask(__name__)\n")
+        File.write(outside_file, "SECRET_TOKEN=synthetic\n")
+        Process.run("cmd.exe", ["/d", "/c", "mklink", "/J", linked.gsub('/', '\\'), outside.gsub('/', '\\')]).success?.should be_true
+
+        rule = PassiveScan.new(YAML.parse(
+          "id: junction-test\ncategory: secret\ntechs: ['*']\n" \
+          "info: {name: junction, author: [], severity: high, description: junction, reference: []}\n" \
+          "matchers-condition: or\nmatchers:\n  - {type: word, condition: or, patterns: [SECRET_TOKEN]}\n"))
+        options = create_test_options
+        options["base"] = YAML::Any.new([YAML::Any.new(project)])
+        locator = CodeLocator.instance
+        locator.clear_all
+
+        _, passive = detect_techs([project], options, [rule], NoirLogger.new(false, false, false, true))
+
+        locator.all_files.should contain(inside_file)
+        locator.all_files.should_not contain(File.join(linked, "secret.py"))
+        passive.should be_empty
+      ensure
+        Process.run("cmd.exe", ["/d", "/c", "rmdir", linked.gsub('/', '\\')])
+        FileUtils.rm_rf(root)
+        CodeLocator.instance.clear_all
+      end
+    end
+
+    it "visits a self-referential junction only once" do
+      project = File.tempname("noir_detector_junction_cycle")
+      Dir.mkdir_p(project)
+      linked = File.join(project, "cycle")
+      begin
+        File.write(File.join(project, "app.py"), "from flask import Flask\napp = Flask(__name__)\n")
+        Process.run("cmd.exe", ["/d", "/c", "mklink", "/J", linked.gsub('/', '\\'), project.gsub('/', '\\')]).success?.should be_true
+        options = create_test_options
+        options["base"] = YAML::Any.new([YAML::Any.new(project)])
+        locator = CodeLocator.instance
+        locator.clear_all
+
+        detect_techs([project], options, [] of PassiveScan, NoirLogger.new(false, false, false, true))
+
+        locator.all_files.should eq([File.join(project, "app.py")])
+      ensure
+        Process.run("cmd.exe", ["/d", "/c", "rmdir", linked.gsub('/', '\\')])
+        FileUtils.rm_rf(project)
+        CodeLocator.instance.clear_all
+      end
+    end
+
+    it "lists a directory reached through many junction paths a bounded number of times" do
+      project = File.tempname("noir_detector_junction_fanout")
+      depth = 18
+      links = [] of String
+      Dir.mkdir_p(project)
+      begin
+        File.write(File.join(project, "app.py"), "from flask import Flask\napp = Flask(__name__)\n")
+        (1..depth).each do |level|
+          Dir.mkdir_p(File.join(project, "L#{level}"))
+          File.write(File.join(project, "L#{level}", "mod.py"), "x = #{level}\n")
+          File.write(File.join(project, "L#{level}", "skip.py"), "y = #{level}\n")
+        end
+        # Two junctions per level to the next one: walking every path lists
+        # L18 2^17 times, which never finishes in practice.
+        (1...depth).each do |level|
+          %w[a b].each do |name|
+            link = File.join(project, "L#{level}", name)
+            target = File.join(project, "L#{level + 1}")
+            Process.run("cmd.exe", ["/d", "/c", "mklink", "/J", link.gsub('/', '\\'), target.gsub('/', '\\')]).success?.should be_true
+            links << link
+          end
+        end
+        options = create_test_options
+        options["base"] = YAML::Any.new([YAML::Any.new(project)])
+        locator = CodeLocator.instance
+
+        # The second run excludes a file in every directory, which is what
+        # lets another spelling of the same directory be listed again.
+        [nil, "**/skip.py"].each do |excluded|
+          locator.clear_all
+          excluded ? (options["exclude_path"] = YAML::Any.new(excluded)) : options.delete("exclude_path")
+          started = Time.instant
+          detect_techs([project], options, [] of PassiveScan, NoirLogger.new(false, false, false, true))
+          (Time.instant - started).should be < 30.seconds
+          locator.all_files.count(&.ends_with?("mod.py")).should eq(depth)
+          locator.all_files.count(&.ends_with?("skip.py")).should eq(excluded ? 0 : depth)
+        end
+      ensure
+        links.reverse_each { |link| Process.run("cmd.exe", ["/d", "/c", "rmdir", link.gsub('/', '\\')]) }
+        FileUtils.rm_rf(project)
+        CodeLocator.instance.clear_all
+      end
+    end
+
+    it "keeps the unexcluded path when an in-base junction aliases a directory" do
+      project = File.tempname("noir_detector_junction_alias")
+      real_dir = File.join(project, "real")
+      linked = File.join(project, "alias")
+      nested = File.join("src", "routes")
+      Dir.mkdir_p(File.join(real_dir, nested))
+      begin
+        source = File.join(nested, "app.py")
+        File.write(File.join(real_dir, source), "from flask import Flask\napp = Flask(__name__)\n")
+        Process.run("cmd.exe", ["/d", "/c", "mklink", "/J", linked.gsub('/', '\\'), real_dir.gsub('/', '\\')]).success?.should be_true
+        options = create_test_options
+        options["base"] = YAML::Any.new([YAML::Any.new(project)])
+        locator = CodeLocator.instance
+
+        exclusions = {
+          "real/#{source}"  => linked,
+          "alias/#{source}" => real_dir,
+          "real/#{nested}"  => linked,
+          "alias/#{nested}" => real_dir,
+        }
+        exclusions.each do |excluded, kept_dir|
+          locator.clear_all
+          options["exclude_path"] = YAML::Any.new(excluded)
+          detect_techs([project], options, [] of PassiveScan, NoirLogger.new(false, false, false, true))
+          locator.all_files.should eq([File.join(kept_dir, source)])
+        end
+
+        locator.clear_all
+        options.delete("exclude_path")
+        detect_techs([project], options, [] of PassiveScan, NoirLogger.new(false, false, false, true))
+        locator.all_files.size.should eq(1)
+      ensure
+        Process.run("cmd.exe", ["/d", "/c", "rmdir", linked.gsub('/', '\\')])
+        FileUtils.rm_rf(project)
+        CodeLocator.instance.clear_all
+      end
+    end
+  {% end %}
+
   it "prunes Xcode asset catalogs while keeping ordinary JSON and plist files" do
     temp_dir = File.tempname("noir_detector_xcassets")
     Dir.mkdir_p(temp_dir)
@@ -339,6 +481,96 @@ describe "detect_techs file walker" do
     end
   end
 
+  it "prunes Eclipse bin/main and bin/test only in a project with that source set or a Gradle build" do
+    temp_dir = File.tempname("noir_detector_eclipse_bin")
+
+    begin
+      kept = [
+        # the real sources
+        File.join(temp_dir, "app", "src", "main", "java", "demo", "ItemController.java"),
+        File.join(temp_dir, "app", "src", "test", "java", "demo", "ItemControllerTest.java"),
+        # other children of the same bin/ are left alone
+        File.join(temp_dir, "app", "bin", "deploy", "Release.java"),
+        File.join(temp_dir, "gradle-app", "bin", "run.js"),
+        # a scripts bin/ in a project with no src/main, src/test or Gradle file
+        File.join(temp_dir, "tools", "bin", "main", "cli.js"),
+        File.join(temp_dir, "tools", "bin", "test", "smoke.js"),
+        File.join(temp_dir, "tools", "src", "index.js"),
+        # src/test exists here, src/main does not: only bin/test is output
+        File.join(temp_dir, "partial", "src", "test", "java", "demo", "T.java"),
+        File.join(temp_dir, "partial", "bin", "main", "entry.js"),
+        # `main` deeper than directly under bin/
+        File.join(temp_dir, "app", "src", "main", "java", "demo", "bin", "main", "Nested.java"),
+      ]
+      pruned = [
+        File.join(temp_dir, "app", "bin", "main", "demo", "ItemController.java"),
+        File.join(temp_dir, "app", "bin", "test", "demo", "ItemControllerTest.java"),
+        File.join(temp_dir, "partial", "bin", "test", "demo", "T.java"),
+        # a Gradle subproject whose sources live elsewhere (custom source sets)
+        File.join(temp_dir, "gradle-app", "bin", "main", "demo", "Ctl.java"),
+        File.join(temp_dir, "gradle-app", "bin", "test", "demo", "CtlTest.java"),
+      ]
+      Dir.mkdir_p(File.join(temp_dir, "gradle-app"))
+      File.write(File.join(temp_dir, "pom.xml"), "<project></project>\n")
+      File.write(File.join(temp_dir, "gradle-app", "build.gradle.kts"), "plugins { java }\n")
+      (kept + pruned).each do |path|
+        Dir.mkdir_p(File.dirname(path))
+        File.write(path, "// x\n")
+      end
+
+      options = create_test_options
+      options["base"] = YAML::Any.new([YAML::Any.new(temp_dir)])
+      logger = NoirLogger.new(false, false, false, true)
+      locator = CodeLocator.instance
+      locator.clear_all
+
+      detect_techs([temp_dir], options, [] of PassiveScan, logger)
+      files = locator.all_files
+
+      kept.each { |path| files.should contain(path) }
+      pruned.each { |path| files.should_not contain(path) }
+    ensure
+      FileUtils.rm_rf(temp_dir) if temp_dir
+      CodeLocator.instance.clear_all
+    end
+  end
+
+  it "prunes coding-agent state directories" do
+    temp_dir = File.tempname("noir_detector_agent_state")
+
+    begin
+      kept = [
+        File.join(temp_dir, "src", "agents", "Ctl.java"),
+        File.join(temp_dir, "agents", "tool.py"),
+      ]
+      pruned = %w[.agents .claude .codex .cursor .gemini].flat_map do |name|
+        [
+          File.join(temp_dir, name, "skills", "report", "scripts", "build.py"),
+          File.join(temp_dir, "service", name, "skills", "report", "references", "Ctl.java"),
+        ]
+      end
+      (kept + pruned).each do |path|
+        Dir.mkdir_p(File.dirname(path))
+        File.write(path, "// x\n")
+      end
+
+      options = create_test_options
+      options["base"] = YAML::Any.new([YAML::Any.new(temp_dir)])
+      logger = NoirLogger.new(false, false, false, true)
+      locator = CodeLocator.instance
+      locator.clear_all
+
+      detect_techs([temp_dir], options, [] of PassiveScan, logger)
+      files = locator.all_files
+
+      kept.each { |path| files.should contain(path) }
+      pruned.each { |path| files.should_not contain(path) }
+    ensure
+      FileUtils.rm_rf(temp_dir) if temp_dir
+      CodeLocator.instance.clear_all
+    end
+  end
+
   # `-t oas3 --only-techs js_express`: the forced spec tech still needs its
   # detector, which is what registers the spec file for the analyzer.
   it "keeps the detector of a -t tech under --only-techs" do
@@ -586,6 +818,83 @@ describe "detect_techs passive results" do
       # is read for the rule but must not take content-cache budget.
       locator.content_for(notes).should be_nil
       locator.content_for(app).should_not be_nil
+    ensure
+      CodeLocator.instance.clear_all
+      FileUtils.rm_rf(temp_dir) if temp_dir
+    end
+  end
+
+  it "skips a .crystal-cache and the share/ of an unpacked Crystal toolchain" do
+    temp_dir = File.tempname("noir_detector_crystal_toolchain")
+    Dir.mkdir_p(temp_dir)
+
+    begin
+      app = File.join(temp_dir, "src", "app.cr")
+      cached = File.join(temp_dir, ".crystal-cache", "demo-src-app.cr", "macro_run.cr")
+      toolchain = File.join(temp_dir, ".tools", "crystal-9.9.9", "share", "crystal", "src")
+      prelude = File.join(toolchain, "prelude.cr")
+      command = File.join(toolchain, "compiler", "command.cr")
+      own_share = File.join(temp_dir, "share", "notes.cr")
+
+      [app, cached, prelude, command, own_share].each { |file| Dir.mkdir_p(File.dirname(file)) }
+      cli = %(require "option_parser"\nOptionParser.parse do |opts|\n  opts.on("--flag", "x") { }\nend\n)
+      File.write(app, "puts 1\n")
+      File.write(cached, cli)
+      File.write(prelude, "")
+      File.write(command, cli)
+      File.write(own_share, "puts 2\n")
+
+      options = create_test_options
+      options["base"] = YAML::Any.new([YAML::Any.new(temp_dir)])
+      logger = NoirLogger.new(false, false, false, true)
+      locator = CodeLocator.instance
+      locator.clear_all
+
+      techs, _ = detect_techs([temp_dir], options, [] of PassiveScan, logger)
+      techs.should_not contain("crystal_cli")
+      files = locator.all_files
+
+      files.should contain(app)
+      files.should contain(own_share)
+      files.should_not contain(cached)
+      files.should_not contain(command)
+    ensure
+      CodeLocator.instance.clear_all
+      FileUtils.rm_rf(temp_dir) if temp_dir
+    end
+  end
+
+  it "skips .uv-cache and directories containing CACHEDIR.TAG" do
+    temp_dir = File.tempname("noir_detector_cachedir")
+    Dir.mkdir_p(temp_dir)
+
+    begin
+      app_py = File.join(temp_dir, "app.py")
+      uv_cached = File.join(temp_dir, ".uv-cache", "archive-v0", "cli.py")
+      tagged_cached = File.join(temp_dir, "custom_cache", "cached_cli.py")
+      cache_tag = File.join(temp_dir, "custom_cache", "CACHEDIR.TAG")
+
+      Dir.mkdir_p(File.dirname(uv_cached))
+      Dir.mkdir_p(File.dirname(tagged_cached))
+
+      File.write(app_py, "import sys\nprint('hello')\n")
+      File.write(uv_cached, "import argparse\nparser = argparse.ArgumentParser()\n")
+      File.write(cache_tag, "Signature: 8a477f597d28d172789f06886806bc55\n")
+      File.write(tagged_cached, "import argparse\nparser = argparse.ArgumentParser()\n")
+
+      options = create_test_options
+      options["base"] = YAML::Any.new([YAML::Any.new(temp_dir)])
+      logger = NoirLogger.new(false, false, false, true)
+      locator = CodeLocator.instance
+      locator.clear_all
+
+      detect_techs([temp_dir], options, [] of PassiveScan, logger).should_not contain("python_cli")
+      files = locator.all_files
+
+      files.should contain(app_py)
+      files.should_not contain(uv_cached)
+      files.should_not contain(tagged_cached)
+      files.should_not contain(cache_tag)
     ensure
       CodeLocator.instance.clear_all
       FileUtils.rm_rf(temp_dir) if temp_dir

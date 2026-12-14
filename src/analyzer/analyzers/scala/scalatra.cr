@@ -12,6 +12,7 @@ module Analyzer::Scala
     ROUTE_PATTERNS = HTTP_METHODS.map do |method|
       {method, /(?<![.\w])#{method}\s*\(\s*"([^"]+)"/}
     end
+    ROUTE_CANDIDATE_RE = /(?<![.\w])(?:get|post|put|delete|patch|head|options)\s*\(\s*"/
 
     # One precompiled `Regex.union` scan replaces the three `includes?`
     # calls gating the `class`/`object`/`trait` declaration scan in
@@ -43,9 +44,7 @@ module Analyzer::Scala
     # its servlet (`/:id`) instead of the served path (`/hackers-api/:id`).
     private def build_mount_prefixes : Hash(String, String)
       map = {} of String => String
-      all_files.each do |path|
-        next unless File.exists?(path) && File.extname(path) == ".scala"
-        next if sbt_test_path?(path)
+      scan_target_files.each do |path|
         begin
           content = read_file_content(path)
         rescue
@@ -57,23 +56,22 @@ module Analyzer::Scala
           next unless line.includes?("mount")
           line.scan(/\bmount\s*\(\s*(?:new\s+)?([A-Za-z_][\w.]*).*?"(\/[^"]*)"/) do |m|
             cls = m[1].split('.').last
-            map[cls] ||= normalize_mount_prefix(m[2])
+            map[cls] ||= m[2].rstrip("/*")
           end
         end
       end
       map
     end
 
-    private def normalize_mount_prefix(prefix : String) : String
-      prefix.rstrip("/*")
-    end
-
     # Extract routes from Scalatra DSL
     private def extract_routes_from_content(path : String, content : String, include_callee : Bool) : Array(Endpoint)
+      return [] of Endpoint unless content.matches?(ROUTE_CANDIDATE_RE)
+
       endpoints = [] of Endpoint
       lexer = scala_lexer(content)
       lines = scala_code_text(lexer).split('\n')
       code_lines = lexer.code_lines
+      masked_lines = lexer.masked_lines
       mount_prefix = single_mount_prefix(code_lines)
 
       lines.each_with_index do |_line, index|
@@ -93,10 +91,11 @@ module Analyzer::Scala
             endpoint = create_endpoint(full_path, method.upcase, path, index + 1)
 
             # Extract path parameters from the route
-            extract_path_params(endpoint, route_path)
+            Noir::URLPath.add_params(endpoint, route_path, Noir::URLPath::COLON_WORD)
+            endpoint.push_param(Param.new("splat", "", "path")) if route_path.includes?('*')
 
             # Extract parameters from the route block
-            block = extract_block_from_index(lines, index)
+            block = extract_block_from_index(code_lines, masked_lines, index)
             block_content = block ? block[0] : ""
             extract_params_from_block(endpoint, block_content)
             attach_route_callees(endpoint, block_content, path, block[1]) if include_callee && block
@@ -109,24 +108,9 @@ module Analyzer::Scala
       endpoints
     end
 
-    # Extract path parameters from the route pattern
-    private def extract_path_params(endpoint : Endpoint, route_path : String)
-      # Match :param style parameters
-      route_path.scan(/:(\w+)/) do |match|
-        param_name = match[1]
-        endpoint.push_param(Param.new(param_name, "", "path"))
-      end
-
-      # Match *splat parameters (even without name)
-      if route_path.includes?("*")
-        # Scalatra uses "splat" as the default name for wildcard parameters
-        endpoint.push_param(Param.new("splat", "", "path"))
-      end
-    end
-
     # Extract block content starting from a given index
-    private def extract_block_from_index(lines : Array(String), start_index : Int32) : Tuple(String, Int32)?
-      extract_scala_brace_block(lines, start_index)
+    private def extract_block_from_index(code_lines : Array(String), structural_lines : Array(String), start_index : Int32) : Tuple(String, Int32)?
+      extract_scala_brace_block(code_lines, structural_lines, start_index)
     end
 
     private def attach_route_callees(endpoint : Endpoint, body : String, path : String, start_line : Int32)

@@ -29,15 +29,28 @@ require "../../func_spec.cr"
 #     `/invoices/`. That is the false positive the old gate was there to
 #     prevent, and `@visited_url_paths` is what keeps preventing it.
 extracted_endpoints = [
+  Endpoint.new("/optional/", "GET"),
   Endpoint.new("/-/health/", "GET"),
   Endpoint.new("/billing/invoices/", "GET"),
   Endpoint.new("/profile/", "GET"),
   Endpoint.new("/tokens/", "GET"),
-  Endpoint.new("/tokens/<uuid:pk>/", "GET"),
+  Endpoint.new("/tokens/<uuid:pk>/", "GET", [Param.new("pk", "", "path")]),
   Endpoint.new("/gateway/status", "GET"),
 ]
 
-FunctionalTester.new("fixtures/python/django_dynamic_root/", {
+tester = FunctionalTester.new("fixtures/python/django_dynamic_root/", {
   :techs     => 2,
-  :endpoints => 12,
-}, extracted_endpoints).perform_tests
+  :endpoints => 13,
+}, extracted_endpoints)
+tester.perform_tests
+
+describe "django_dynamic_root route resolution", tags: "functional" do
+  it "records the evidence for each reported route" do
+    tester.endpoints.find! { |ep| ep.url == "/optional/" }.resolution.should eq({"prefix" => "unresolved"})
+    tester.endpoints.find! { |ep| ep.url == "/profile/" }.resolution.should eq({"prefix" => "unresolved"})
+    tester.endpoints.find! { |ep| ep.url == "/tokens/" }.resolution.should eq({"prefix" => "unresolved"})
+    tester.endpoints.find! { |ep| ep.url == "/tokens/<uuid:pk>/" }.resolution.should eq({"prefix" => "unresolved"})
+    tester.endpoints.find! { |ep| ep.url == "/billing/invoices/" }.resolution.should be_nil
+    tester.endpoints.find! { |ep| ep.url == "/-/health/" }.resolution.should be_nil
+  end
+end

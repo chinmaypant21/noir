@@ -1,4 +1,5 @@
 require "../../../models/analyzer"
+require "../../engines/go_engine"
 require "../../../miniparsers/go_callee_extractor"
 require "../../../miniparsers/go_route_extractor_ts"
 
@@ -27,6 +28,8 @@ module Analyzer::Go
   # derives `Param` entries from `{...}` placeholders for every analyzer,
   # so they don't need to be extracted here.
   class Kratos < Analyzer
+    include GoTestPath
+    include GoRouteDetails
     analyzer_for "go_kratos"
 
     # Only `.go` files that import Kratos' own HTTP transport package
@@ -58,7 +61,7 @@ module Analyzer::Go
       package_function_bodies = Noir::GoCalleeExtractor.lazy_package_bodies_if(callees_needed?, file_contents)
 
       parallel_analyze(get_files_by_extension(".go")) do |path|
-        next if GoEngine.go_test_file?(base_relative_path(path))
+        next if go_test_path?(path)
         next unless File.exists?(path)
         content = file_contents[path]? || read_file_content(path)
         next unless content_matches?(content, IMPORT_MARKER)
@@ -69,25 +72,30 @@ module Analyzer::Go
         # literal, so the common case is a no-op here. `handle_method:
         # "Handle"` covers the v3+ method-first shape; the verb shortcuts
         # (`r.GET`, `r.POST`, ...) are recognised unconditionally by the
-        # shared walker.
+        # shared walker. `Router.Group("/v2")` joins its prefix onto the
+        # parent router's the same way.
         ts_routes = Noir::TreeSitterGoRouteExtractor.extract_routes(
-          content, group_method: "Route", handle_method: "Handle")
+          content, group_method: "Route", handle_method: "Handle", extra_group_methods: ["Group"])
         next if ts_routes.empty?
 
-        route_rows = Set(Int32).new
-        ts_routes.each { |r| route_rows << r.line }
+        handlers_ignoring_context = Noir::TreeSitterGoRouteExtractor.functions_ignoring_argument(content, ts_routes)
+        route_offsets = ts_routes.map(&.offset).to_set
         external_fns = Noir::GoCalleeExtractor.function_bodies_for_directory(package_function_bodies, File.dirname(path))
-        callees_by_route = Noir::GoCalleeExtractor.callees_for_routes_if(callees_needed?, content, path, route_rows, external_fns)
+        callees_by_route = Noir::GoCalleeExtractor.callees_for_routes_if(callees_needed?, content, path, route_offsets, external_fns)
 
         ts_routes.each do |route|
-          details = Details.new(PathInfo.new(path, route.line + 1))
+          details = go_route_details(route, path, content)
 
+          ignores_context = route.handler_args.size == 1 && handlers_ignoring_context.includes?(route.handler)
           Noir::TreeSitterGoRouteExtractor.fan_out_verbs(route.verb).each do |verb|
             endpoint = Endpoint.new(route.path, verb, details)
+            endpoint.resolution = route.resolution
 
-            endpoint.params << Param.new("body", "", "json") if BODY_VERBS.includes?(verb)
+            if BODY_VERBS.includes?(verb) && !ignores_context
+              endpoint.params << Param.new("body", "", "json")
+            end
 
-            if entries = callees_by_route[route.line]?
+            if entries = callees_by_route[route.offset]?
               entries.each do |entry|
                 name, callee_path, callee_line = entry
                 endpoint.push_callee(Callee.new(name, path: callee_path, line: callee_line))

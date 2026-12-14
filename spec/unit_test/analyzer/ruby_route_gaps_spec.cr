@@ -32,9 +32,51 @@ private def param_names(endpoint : Endpoint, type : String) : Array(String)
   endpoint.params.select(&.param_type.==(type)).map(&.name).sort!
 end
 
-RAILS_GEMFILE = %(source "https://rubygems.org"\ngem "rails"\n)
+RAILS_GEMFILE   = %(source "https://rubygems.org"\ngem "rails"\n)
+SINATRA_GEMFILE = %(source "https://rubygems.org"\ngem "sinatra"\n)
+PADRINO_GEMFILE = %(source "https://rubygems.org"\ngem "padrino"\ngem "sinatra"\n)
 
 describe "Ruby route gaps" do
+  it "does not treat accessor-shaped strings as Sinatra request params" do
+    endpoints = scan_ruby_tree({
+      "Gemfile" => SINATRA_GEMFILE,
+      "app.rb"  => <<-'RUBY',
+        require 'sinatra'
+        get '/search' do
+          hint = "params[:debug] params.fetch(:secret) request.env['HTTP_ROLE'] headers['X-Role'] cookies[:session]"
+          label = "#{params[:filter]}"
+          params['q']
+        end
+        RUBY
+    })
+
+    search = find_ep(endpoints, "GET", "/search")
+    param_names(search, "query").should eq(["filter", "q"])
+    param_names(search, "header").should be_empty
+    param_names(search, "cookie").should be_empty
+  end
+
+  it "does not treat accessor-shaped strings as Padrino request params" do
+    endpoints = scan_ruby_tree({
+      "Gemfile"    => PADRINO_GEMFILE,
+      "app/app.rb" => <<-'RUBY',
+        require 'padrino-core'
+        class SearchApp < Padrino::Application
+          get '/search' do
+            hint = "params[:debug] params.fetch(:secret) request.env['HTTP_ROLE'] headers['X-Role'] cookies[:session]"
+            label = "#{params[:filter]}"
+            params['q']
+          end
+        end
+        RUBY
+    })
+
+    search = find_ep(endpoints, "GET", "/search")
+    param_names(search, "query").should eq(["filter", "q"])
+    param_names(search, "header").should be_empty
+    param_names(search, "cookie").should be_empty
+  end
+
   it "reads Rails 8 params.expect as strong params" do
     endpoints = scan_ruby_tree({
       "Gemfile"                                => RAILS_GEMFILE,
@@ -86,6 +128,144 @@ describe "Ruby route gaps" do
 
     report = find_ep(endpoints, "GET", "/reports")
     report.params.select(&.param_type.==("query")).map(&.name).should eq(%w[page alpha beta])
+  end
+
+  it "resolves Rails controllers from every app/controllers root the app autoloads" do
+    endpoints = scan_ruby_tree({
+      "Gemfile"          => RAILS_GEMFILE,
+      "config/routes.rb" => <<-RUBY,
+        Rails.application.routes.draw do
+          namespace :api do
+            resources :assistants, only: [:show] do
+              member do
+                get :metrics
+              end
+            end
+          end
+          get 'challenge/:id', to: 'domains#verify'
+        end
+        RUBY
+      "app/controllers/application_controller.rb"               => "class ApplicationController < ActionController::Base\nend\n",
+      "extra/app/controllers/api/assistants_controller.rb"      => "class Api::AssistantsController < ApplicationController\n  def show; end\n\n  def metrics\n    params[:range]\n  end\nend\n",
+      "extra/app/controllers/domains_controller.rb"             => "class DomainsController < ApplicationController\n  def verify\n  end\nend\n",
+      "nested_app/config/routes.rb"                             => "Rails.application.routes.draw do\nend\n",
+      "nested_app/app/controllers/api/assistants_controller.rb" => "class Api::AssistantsController < ActionController::Base\n  def show; end\nend\n",
+    })
+
+    metrics = find_ep(endpoints, "GET", "/api/assistants/:id/metrics")
+    metrics.handler.try(&.path).to_s.should end_with("extra/app/controllers/api/assistants_controller.rb")
+    metrics.handler.try(&.line).should eq(4)
+    param_names(metrics, "query").should eq(%w[range])
+    find_ep(endpoints, "GET", "/api/assistants/:id").handler.try(&.path).to_s.should end_with("extra/app/controllers/api/assistants_controller.rb")
+    find_ep(endpoints, "GET", "/challenge/:id").handler.try(&.path).to_s.should end_with("extra/app/controllers/domains_controller.rb")
+  end
+
+  it "attributes Rails params to the methods an action really calls, and callback reads to the routes they serve" do
+    endpoints = scan_ruby_tree({
+      "Gemfile"          => RAILS_GEMFILE,
+      "config/routes.rb" => <<-RUBY,
+        Rails.application.routes.draw do
+          resource :profile, only: [:update] do
+            member do
+              put :set_active_account
+            end
+          end
+          resources :contacts, only: [:create] do
+            resources :notes, only: [:create, :show]
+          end
+          get 'pages', to: 'pages#index'
+        end
+        RUBY
+      "app/controllers/profiles_controller.rb" => <<-RUBY,
+        class ProfilesController < ApplicationController
+          def update
+            @user.update!(profile_params)
+          end
+
+          def set_active_account
+            find_account(profile_params[:account_id])
+            allowed?(params[:controller], params[:action])
+          end
+
+          private
+
+          def profile_params
+            params.require(:profile).permit(:email, :name, :account_id)
+          end
+        end
+        RUBY
+      "app/controllers/contacts_controller.rb" => <<-RUBY,
+        class ContactsController < ApplicationController
+          before_action :set_contact
+          before_action :set_theme
+
+          def create
+            @contact = Contact.create!(params.permit(:email))
+          end
+
+          private
+
+          def set_contact
+            return if params[:contact_id].blank?
+
+            @contact = Contact.find(params[:contact_id])
+          end
+
+          def set_theme
+            @theme = params[:theme]
+          end
+        end
+        RUBY
+      "app/controllers/notes_controller.rb" => <<-RUBY,
+        class NotesController < ContactsController
+          before_action :note, except: [:create]
+
+          def create
+            @note = @contact.notes.create!(note_params)
+          end
+
+          def show; end
+
+          private
+
+          def note
+            @note ||= @contact.notes.find(params[:id])
+          end
+
+          def note_params
+            params.require(:note).permit(:content)
+          end
+        end
+        RUBY
+      "app/controllers/pages_controller.rb" => <<-RUBY,
+        class PagesController < ApplicationController
+          def index
+            render_page(params[:slug])
+          end
+
+          private
+
+          def render_page(slug)
+            locale_for(slug)
+          end
+
+          def locale_for(slug)
+            params[:locale]
+          end
+        end
+        RUBY
+    })
+
+    param_names(find_ep(endpoints, "PATCH", "/profile"), "form").should eq(%w[account_id email name])
+    param_names(find_ep(endpoints, "PUT", "/profile/set_active_account"), "form").should eq(%w[account_id])
+    # `set_contact` reads the nested routes' `:contact_id`, not a field.
+    param_names(find_ep(endpoints, "POST", "/contacts"), "form").should eq(%w[email theme])
+    note = find_ep(endpoints, "POST", "/contacts/:contact_id/notes")
+    param_names(note, "form").should eq(%w[content theme])
+    param_names(note, "path").should eq(%w[contact_id])
+    param_names(find_ep(endpoints, "GET", "/contacts/:contact_id/notes/:id"), "path").should eq(%w[contact_id id])
+    param_names(find_ep(endpoints, "GET", "/pages"), "query").should eq(%w[locale slug])
+    endpoints.each { |endpoint| endpoint.params.each(&.tags.should(be_empty)) }
   end
 
   it "gives shallow-nested Rails resources unnested member routes" do
@@ -233,6 +413,108 @@ describe "Ruby route gaps" do
     param_names(find_ep(endpoints, "POST", "/api/users"), "json").should eq(%w[name])
   end
 
+  it "reads GitLab's Grape shapes: option-only verbs, continued namespaces, loops and concerns (#3317)" do
+    endpoints = scan_ruby_tree({
+      "Gemfile"        => %(source "https://rubygems.org"\ngem "grape"\n),
+      "app/api/api.rb" => <<-RUBY,
+        class API < Grape::API
+          prefix :api
+          version 'v4', using: :path
+          mount Things
+          mount Pkgs
+        end
+        RUBY
+      "app/api/things.rb" => <<-'RUBY',
+        class Things < Grape::API
+          resource :things do
+            namespace ':id/files' do
+              get urgency: :low do
+                present []
+              end
+              delete urgency: :low do
+                status 204
+              end
+            end
+            namespace 'conans/:package_name',
+              requirements: { package_name: /.+/ } do
+              get 'search' do
+                present []
+              end
+            end
+          end
+          { "group" => :groups, "project" => :projects }.each do |source_type, category|
+            resource source_type.pluralize, requirements: {} do
+              get ":id/members" do
+              end
+            end
+          end
+          [:issues, :snippets].each do |kind|
+            get ":id/#{kind}/notes" do
+            end
+          end
+          [Issue, Snippet].each do |model|
+            resource model.name.underscore do
+              get ":id/#{models_path}/discussions" do
+              end
+            end
+          end
+        end
+        RUBY
+      # A same-named Rails concern with no routes must not capture the include.
+      "app/models/concerns/shared.rb" => <<-RUBY,
+        module Shared
+          extend ActiveSupport::Concern
+          included do
+            has_many :things
+          end
+        end
+        RUBY
+      "app/api/concerns/shared.rb" => <<-RUBY,
+        module API
+          module Concerns
+            module Shared
+              extend ActiveSupport::Concern
+              included do
+                namespace 'users' do
+                  params do
+                    optional :ignorecase, type: Boolean
+                  end
+                  get 'authenticate' do
+                  end
+                end
+              end
+            end
+          end
+        end
+        RUBY
+      "app/api/pkgs.rb" => <<-RUBY,
+        class Pkgs < Grape::API
+          before { authenticate! }
+
+          namespace 'pkgs/:id',
+            # the id may contain dots
+            requirements: { id: /.+/ } do
+            include Concerns::Shared
+          end
+        end
+        RUBY
+    })
+
+    find_ep(endpoints, "GET", "/api/v4/things/{id}/files")
+    find_ep(endpoints, "DELETE", "/api/v4/things/{id}/files")
+    find_ep(endpoints, "GET", "/api/v4/things/conans/{package_name}/search")
+    find_ep(endpoints, "GET", "/api/v4/groups/{id}/members")
+    find_ep(endpoints, "GET", "/api/v4/projects/{id}/members")
+    find_ep(endpoints, "GET", "/api/v4/{id}/issues/notes")
+    find_ep(endpoints, "GET", "/api/v4/{id}/snippets/notes")
+    find_ep(endpoints, "GET", "/api/v4/{model}/{id}/{models_path}/discussions")
+    users = find_ep(endpoints, "GET", "/api/v4/pkgs/{id}/users/authenticate")
+    users.details.code_paths.map { |info| File.basename(info.path) }.should eq(["shared.rb", "pkgs.rb"])
+    users.details.code_paths.first.path.should end_with("api/concerns/shared.rb")
+    endpoints.any?(&.url.includes?("\#{")).should be_false
+    endpoints.none? { |e| e.url == "/users/authenticate" }.should be_true
+  end
+
   it "prefixes modular Sinatra apps with their config.ru mapping" do
     endpoints = scan_ruby_tree({
       "Gemfile"   => %(source "https://rubygems.org"\ngem "sinatra"\n),
@@ -340,6 +622,17 @@ describe "Ruby route gaps" do
     find_ep(endpoints, "POST", "/users/sign_in").params.map { |p| "#{p.name}:#{p.param_type}" }.should eq(%w[email:form password:form])
   end
 
+  it "keeps the provider capture when a Devise provider list is only partly literal" do
+    endpoints = scan_ruby_tree({
+      "Gemfile"            => RAILS_GEMFILE,
+      "app/models/user.rb" => "class User\n  devise :omniauthable, omniauth_providers: [:github, configured_provider]\nend\n",
+      "config/routes.rb"   => "Rails.application.routes.draw do\n  devise_for :users\nend\n",
+    })
+    endpoints.select(&.url.includes?("/auth/")).map(&.url).uniq!.sort!.should eq([
+      "/users/auth/:provider", "/users/auth/:provider/callback",
+    ])
+  end
+
   it "reads every Devise declaration and resolves controllers from the enclosing module scope" do
     endpoints = scan_ruby_tree({
       "Gemfile"            => RAILS_GEMFILE,
@@ -401,5 +694,125 @@ describe "Ruby route gaps" do
     find_ep(endpoints, "PUT", "/users/password").params.map { |p| "#{p.name}:#{p.param_type}" }.should eq(%w[reset_password_token:json password:json password_confirmation:json])
     find_ep(endpoints, "POST", "/users/confirmation").params.map { |p| "#{p.name}:#{p.param_type}" }.should eq(%w[email:json])
     find_ep(endpoints, "POST", "/users/unlock").params.map { |p| "#{p.name}:#{p.param_type}" }.should eq(%w[email:json])
+  end
+
+  it "joins a hash-rocket route whose controller#action sits on the next line, and maps a dashed member path to its underscored action" do
+    endpoints = scan_ruby_tree({
+      "Gemfile"                                   => RAILS_GEMFILE,
+      "app/controllers/application_controller.rb" => "class ApplicationController < ActionController::API\nend\n",
+      "app/controllers/users_controller.rb"       => <<-RUBY,
+        class UsersController < ApplicationController
+          def reset_bounce_score; end
+          def update_section; end
+        end
+        RUBY
+      "config/routes.rb" => <<-RUBY,
+        Rails.application.routes.draw do
+          resources :users, only: [] do
+            member do
+              post "reset-bounce-score"
+            end
+          end
+          put "dash/:id/section" =>
+                "users#update_section",
+              :constraints => { id: /d+/ }
+        end
+        RUBY
+    })
+
+    find_ep(endpoints, "POST", "/users/:id/reset-bounce-score").handler.try(&.name).should eq("users#reset_bounce_score")
+    find_ep(endpoints, "PUT", "/dash/:id/section").handler.try(&.name).should eq("users#update_section")
+  end
+
+  it "unrolls an each loop over a list the app defines as a literal, in block and brace form" do
+    endpoints = scan_ruby_tree({
+      "Gemfile"                                   => RAILS_GEMFILE,
+      "app/controllers/application_controller.rb" => "class ApplicationController < ActionController::API\nend\n",
+      "app/controllers/list_controller.rb"        => "class ListController < ApplicationController\n  def latest; end\n  def top; end\nend\n",
+      "lib/discourse.rb"                          => <<-RUBY,
+        module Discourse
+          def self.filters
+            @filters ||= %i[latest top]
+          end
+
+          def self.computed
+            @computed ||= filters.map(&:to_s)
+          end
+        end
+        RUBY
+      "config/routes.rb" => <<-'RUBY',
+        Rails.application.routes.draw do
+          Discourse.filters.each { |filter| get "#{filter}" => "list##{filter}" }
+          scope "/c" do
+            Discourse.filters.each do |filter|
+              get "/l/#{filter}" => "list##{filter}"
+            end
+          end
+          Discourse.computed.each { |kind| get "k/#{kind}" => "list#latest" }
+        end
+        RUBY
+    })
+
+    find_ep(endpoints, "GET", "/latest").handler.try(&.name).should eq("list#latest")
+    find_ep(endpoints, "GET", "/top").handler.try(&.name).should eq("list#top")
+    find_ep(endpoints, "GET", "/c/l/top")
+    # A computed list stays unresolved: the route is kept with its placeholder.
+    endpoints.map(&.url).should contain("/k/{kind}")
+    endpoints.none?(&.url.includes?("filter")).should be_true
+  end
+
+  it "unrolls only the list the named constant defines, and adds what plugins push onto it" do
+    routes = <<-'RUBY'
+      Rails.application.routes.draw do
+        Discourse.filters.each { |f| get "g/#{f}" => "list#show" }
+        Admin::Discourse.filters.each { |f| get "adm/#{f}" => "list#show" }
+      end
+      RUBY
+    base = {
+      "Gemfile"                                   => RAILS_GEMFILE,
+      "app/controllers/application_controller.rb" => "class ApplicationController < ActionController::API\nend\n",
+      "app/controllers/list_controller.rb"        => "class ListController < ApplicationController\n  def show; end\nend\n",
+      "lib/discourse.rb"                          => "module Discourse\n  def self.filters\n    @filters ||= %i[latest top]\n  end\nend\n",
+      # Another constant's method of the same name, and a lookalike class.
+      "app/services/legacy/discourse.rb" => "class FakeDiscourse\n  def self.filters\n    %i[fake]\n  end\nend\n",
+      "config/routes.rb"                 => routes,
+    }
+    endpoints = scan_ruby_tree(base.merge({"plugins/voting/plugin.rb" => "Discourse.filters.push(:votes)\n"}))
+    urls = endpoints.map(&.url)
+    urls.should contain("/g/latest")
+    urls.should contain("/g/top")
+    urls.should contain("/g/votes")
+    urls.should_not contain("/g/fake")
+    # `Admin::Discourse` is `admin/discourse.rb`; no such file is in the scan.
+    urls.should_not contain("/adm/latest")
+    urls.should_not contain("/g/{f}")
+
+    # A value only runtime knows: the unrolled copies are a floor and the
+    # placeholder route stays.
+    open_ended = scan_ruby_tree(base.merge({"plugins/x/plugin.rb" => "Discourse.filters.concat(Registry.names)\n"})).map(&.url)
+    open_ended.should contain("/g/latest")
+    open_ended.should contain("/g/{f}")
+  end
+
+  it "resolves permit lists named by a method or an unknown constant in time linear in the controller" do
+    app = ->(n : Int32) do
+      actions = (0...n).join { |i| "  def a#{i}\n    Thing.create(params.require(:thing).permit(#{i.even? ? "allowed" : "SHARED"}))\n  end\n" }
+      {
+        "Gemfile"                                   => RAILS_GEMFILE,
+        "config/routes.rb"                          => "Rails.application.routes.draw do\n" + (0...n).join { |i| "  post \"/a#{i}\", to: \"big#a#{i}\"\n" } + "end\n",
+        "app/controllers/application_controller.rb" => "class ApplicationController < ActionController::Base\nend\n",
+        "app/controllers/big_controller.rb"         => "class BigController < ApplicationController\n#{actions}  private\n\n  def allowed\n    %i[title body]\n  end\nend\n",
+      }
+    end
+    small = app.call(300)
+    large = app.call(1200)
+    scan_ruby_tree(small)
+    small_time = measure_without_gc { scan_ruby_tree(small) }
+    endpoints = [] of Endpoint
+    large_time = measure_without_gc { endpoints = scan_ruby_tree(large) }
+    endpoints.size.should eq 1200
+    param_names(find_ep(endpoints, "POST", "/a1198"), "form").should eq(%w[body title])
+    param_names(find_ep(endpoints, "POST", "/a1199"), "form").should be_empty
+    (large_time / small_time).should be < 10
   end
 end

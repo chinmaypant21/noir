@@ -1,5 +1,9 @@
+require "../analyzer/engines/python_engine"
+require "../models/access"
+require "../models/code_locator"
 require "../models/endpoint"
 require "../models/logger"
+require "../mobile/linker"
 require "../techs/techs"
 require "../utils/media_filter"
 require "../utils/*"
@@ -22,15 +26,23 @@ class EndpointOptimizer
   # GraphQL, WSDL and AsyncAPI are left out: no code analyzer emits their
   # operations in a comparable form, so the tag would be on every one of them.
   SPEC_ONLY_TECHNOLOGIES = Set{"oas2", "oas3", "openrpc", "raml", "smithy", "typespec"}
+  # Proxy configs whose `ANY` route is folded into the code routes at its
+  # path (`expand_proxy_routes`).
+  PROXY_ROUTE_TECHNOLOGIES = Set{"k8s_ingress", "envoy"}
+  SPEC_ONLY_ACCESS_TAGGERS = SPEC_ONLY_TECHNOLOGIES.map { |technology| Tag.declared_access_tagger(technology) }.to_set
 
   # `:id`, `:id?`, `:id(\d+)`, `*`, `*path`, `{id}`, `<int:id>`, `[id]`.
   AI_FOLD_PLACEHOLDER_RE = /\A(?::\w.*|\*\w*|\{[^}]*\}|<[^>]*>|\[[^\]]*\])\z/
   URL_AUTHORITY_RE       = /\A[a-zA-Z][a-zA-Z0-9+.\-]*:\/\/[^\/]*/
 
+  private alias RouteScope = {String, String?, String?, String?}
+  private alias RouteKey = {String, String, RouteScope, String, String}
+
   @logger : NoirLogger
   @options : Hash(String, YAML::Any)
   @pvalue_rules : Hash(String, Array(PValueRule))
   @source_scope_cache : Hash(String, String)
+  @bases : Array(String)
 
   # A URL that already carries its own scheme + authority
   # (e.g. `https://host/path`). The HAR / OAS detectors emit these, so
@@ -45,16 +57,44 @@ class EndpointOptimizer
     "settings.gradle.kts",
     "shard.yml",
     "package.json",
+    "composer.json",
+    "Gemfile",
+    "deno.json",
+    "deno.jsonc",
+    "Package.swift",
+    "pubspec.yaml",
     "go.mod",
     "Cargo.toml",
     "pyproject.toml",
+    "requirements.txt",
+    "setup.py",
+    "setup.cfg",
+    "Pipfile",
     "mix.exs",
   }
+
+  # A bare `BUILD` file is not a project. Every Bazel package has one, so
+  # treating the filename as a manifest would split one app per directory.
+  # The directory counts only when the file invokes a `*_binary` or `*_image` rule.
+  BAZEL_DEPLOYABLE_RE = /\b[A-Za-z_]\w*_(?:binary|image)\s*\(/
+
+  # How far into a Go file `go_main_package?` looks for the package clause.
+  GO_PACKAGE_PROBE_BYTES = 64 * 1024
+
+  # Python app instances: `app = FastAPI()`, `app: Flask = flask.Flask(__name__)`,
+  # indented too, for a `create_app()` factory.
+  PYTHON_APP_TECHNOLOGIES   = {"python_fastapi", "python_flask"}
+  PYTHON_APP_CONSTRUCTOR_RE = /^[ \t]*[A-Za-z_][\w.]*[ \t]*(?::[^=\n]*)?=[ \t]*(?:fastapi\.|flask\.)?(?:FastAPI|Flask)[ \t]*\(/m
+  PYTHON_TRIPLE_QUOTED_RE   = /"""[\s\S]*?"""|'''[\s\S]*?'''/
 
   def initialize(@logger : NoirLogger, @options : Hash(String, YAML::Any))
     @pvalue_rules = initialize_pvalue_rules
     @source_scope_cache = Hash(String, String).new
-    @go_program_dirs = Hash(String, Set(String)).new
+    @go_program_counts = Hash(String, Int32).new
+    @python_split_roots = Set(String).new
+    @python_app_owners = Hash(String, Tuple(String, String)?).new
+    @python_app_dirs = Hash(String, Bool).new
+    @bases = [] of String
   end
 
   # Main optimization workflow - calls all optimization steps
@@ -78,7 +118,7 @@ class EndpointOptimizer
   # still resolve to "whichever fiber won" — the exact non-determinism
   # this sort exists to remove — making the winning `technology` flip
   # between runs on a single machine, not just across machines.
-  private def endpoint_order_key(endpoint : Endpoint) : Tuple(String, Int32, String, String, String)
+  private def endpoint_order_key(endpoint : Endpoint) : Tuple(String, Int32, String, String, String, String)
     code_path = endpoint.details.code_paths.first?
     {
       code_path.try(&.path) || "",
@@ -86,18 +126,33 @@ class EndpointOptimizer
       endpoint.url,
       endpoint.method,
       endpoint.details.technology || "",
+      endpoint.details.primary_origin.try(&.variant) || "",
     }
   end
 
   # Remove duplicated endpoints and parameters, validate HTTP methods, clean URLs
   def optimize_endpoints(endpoints : Array(Endpoint)) : Array(Endpoint)
+    @bases = resolve_scan_bases
+    @source_scope_cache.clear
+    @go_program_counts.clear
+    @go_main_dirs = nil
+    @python_app_owners.clear
+    @python_app_dirs.clear
+    @python_files_by_dir = nil
+    @ios_app_dirs = nil
+
     @logger.info "Optimizing endpoints."
     @logger.sub "➔ Removing duplicated endpoints and params."
-    final_map = {} of Tuple(String, String, String) => Endpoint
+    final_map = {} of RouteKey => Endpoint
     duplicate_count = 0
-    allowed_methods = get_allowed_methods
+    @python_split_roots = split_python_app_roots(endpoints)
+    endpoints = endpoints.map { |endpoint| record_origin(normalize_method(endpoint)) }
     endpoints = fold_ai_into_static(endpoints)
-    cross_tech_keys = cross_technology_duplicate_keys(endpoints, allowed_methods)
+    declaration_scopes = infer_declaration_scopes(endpoints)
+    cross_tech_keys = cross_technology_duplicate_keys(endpoints, declaration_scopes)
+    code_paths = code_route_paths(endpoints)
+    held = [] of {RouteKey, Endpoint}
+    prefix_templates = Hash({Endpoint::PrefixTemplate, RouteKey}, Array({RouteKey, Endpoint})).new
 
     # `parallel_analyze` does not preserve input order: files go to N
     # workers through a bounded channel, so collection order depends on
@@ -115,25 +170,10 @@ class EndpointOptimizer
     ordered_endpoints.each do |endpoint|
       tiny_tmp = endpoint
 
-      # Normalize the HTTP method to upper case. This makes the dedup
-      # key case-insensitive (`get` and `GET` for the same URL are one
-      # endpoint, not two) and keeps the emitted method canonical.
-      # Unknown verbs fall back to GET.
-      upcased_method = tiny_tmp.method.upcase
-      if tiny_tmp.cli?
-        # CLI endpoints carry the synthetic "CLI" verb, not an HTTP method;
-        # keep it intact instead of coercing the "unknown verb" to GET.
-        tiny_tmp.method = upcased_method
-      elsif allowed_methods.includes?(upcased_method)
-        tiny_tmp.method = upcased_method
-      else
-        @logger.debug_sub "  - Invalid HTTP method: '#{tiny_tmp.method}' for '#{tiny_tmp.url}', defaulting to GET"
-        tiny_tmp.method = "GET"
-      end
-
-      # Drop param names that cannot be sent as-is: one containing a space,
-      # and one that is blank. A blank name renders as `--cookie '='` in the
-      # curl builder, an empty `└──` node in plain output and a
+      # Form field names can contain spaces because they are encoded when
+      # written to the request body. Drop blank names in every location and
+      # spaced names in the other locations. A blank name renders as
+      # `--cookie '='` in the curl builder, an empty `└──` node in plain output and a
       # `{"name": ""}` entry that makes the OAS document invalid, so an
       # analyzer that knows a param exists but not what it is called must
       # not leak that hole into the report.
@@ -157,8 +197,11 @@ class EndpointOptimizer
       tiny_tmp.callees = endpoint.callees.dup
       seen_params = Set(Tuple(String, String)).new
       endpoint.params.each do |param|
-        next if param.name.includes?(" ") || param.name.blank?
-        next unless seen_params.add?({param.name, param.request_type})
+        next if param.name.blank? || (param.request_type != "form" && param.name.includes?(' '))
+        unless seen_params.add?({param.name, param.request_type})
+          tiny_tmp.push_param(param) if param.schema || !param.required.nil?
+          next
+        end
         # `request_type`, not `param_type`: the fourteen analyzers that
         # spell a request body `body` rather than `json` produce params no
         # `--pvalue json=` (or `--pvalue any=`) rule ever matched, so their
@@ -179,11 +222,6 @@ class EndpointOptimizer
         next
       end
 
-      # Seed the contributing-technology list with the endpoint's own
-      # analyzer, so the list is complete whether or not a duplicate ever
-      # merges into it.
-      tiny_tmp = record_own_technology(tiny_tmp)
-
       # Duplicate check
       absolute_url = tiny_tmp.url.matches?(ABSOLUTE_URL_RE)
 
@@ -193,24 +231,43 @@ class EndpointOptimizer
       # even to already-rooted URLs (the double-slash collapse below
       # papered over it). Mobile deep links are exempt: an unresolved
       # `@string/...://` or `${...}://` scheme isn't a relative path, so
-      # rooting it (`/@string/...`) would corrupt the URL.
-      if !absolute_url && tiny_tmp.url[0] != '/' && !tiny_tmp.non_http?
+      # rooting it (`/@string/...`) would corrupt the URL. Nor is a regex
+      # that splits on a top-level `|` or opens with an anchored group: `/`
+      # before nginx `~ (^/a$)|(^/b$)` makes it match nothing. `.htaccess`
+      # `^(api|v1)/(.*)$` is still the path `/(api|v1)/(.*)`.
+      unrooted_regex = tiny_tmp.kind == "regex" && (tiny_tmp.url.starts_with?("(^") || Noir::URLPath.top_level_alternation?(tiny_tmp.url))
+      if !absolute_url && tiny_tmp.url[0] != '/' && !tiny_tmp.non_http? && !unrooted_regex
         tiny_tmp.url = "/#{tiny_tmp.url}"
       end
 
       # Mobile deep-link URLs are kept verbatim: a `${...}` there is an
       # unresolved gradle manifest placeholder, not a JS template literal
-      # for the shape-normalizer to rewrite.
+      # for the shape-normalizer to rewrite. Nor is a regex route (`kind:
+      # "regex"`): `(?<id>\d+)` there is a pattern, not a placeholder.
+      verbatim = tiny_tmp.non_http? || tiny_tmp.kind == "regex"
       keep_constraints = regex_placeholders?(tiny_tmp)
-      tiny_tmp.url = normalize_url_shape(tiny_tmp.url, keep_constraints: keep_constraints) unless tiny_tmp.non_http?
-      dedup_url = tiny_tmp.non_http? ? tiny_tmp.url : normalize_url_shape(tiny_tmp.url, collection_endpoint?(tiny_tmp), keep_constraints)
-      unified_url = tiny_tmp.non_http? ? dedup_url : unify_path_placeholders(dedup_url)
-      # Placeholder spellings are unified only where another technology
-      # reports the route too (code + spec/collection). Within one analyzer,
-      # `/users/{id}` and `/users/{user}` are kept as it reported them.
-      dedup_url = unified_url if cross_tech_keys.includes?({tiny_tmp.method, unified_url})
+      tiny_tmp.url = normalize_url_shape(tiny_tmp.url, keep_constraints: keep_constraints) unless verbatim
+      key, unified_url = dedup_key(tiny_tmp, verbatim, keep_constraints, declaration_scopes, cross_tech_keys)
+      if template = tiny_tmp.prefix_template
+        tiny_tmp.prefix_template = nil
+        fallback = tiny_tmp
+        fallback.mark_resolution("prefix")
+        fallback.url = normalize_url_shape(template.url)
+        # Merging the concrete route mutates its arrays. Keep this call's
+        # evidence independent until we know which handler and inputs survive.
+        fallback.details = tiny_tmp.details
+        fallback.params = tiny_tmp.params.dup
+        fallback.tags = tiny_tmp.tags.dup
+        fallback.callees = tiny_tmp.callees.dup
+        fallback_key, _ = dedup_key(fallback, false, false, declaration_scopes, cross_tech_keys)
+        (prefix_templates[{template, fallback_key}] ||= [] of {RouteKey, Endpoint}) << {key, fallback}
+      end
 
-      key = {tiny_tmp.method, dedup_url, endpoint_source_scope(tiny_tmp, unified_url, cross_tech_keys) + route_condition_key(tiny_tmp)}
+      # Folded into the code routes at its path once they are all merged.
+      if proxy_route?(tiny_tmp) && code_paths.includes?(unified_url)
+        held << {key, tiny_tmp}
+        next
+      end
 
       if final_map.has_key?(key)
         dup = final_map[key]
@@ -227,49 +284,167 @@ class EndpointOptimizer
           final_map[key] = absorb_technologies(served, client)
           next
         end
-        if graphql_endpoint?(dup) || graphql_endpoint?(tiny_tmp)
-          dup = merge_graphql_params(dup, tiny_tmp)
-        else
-          # The key unifies placeholder spellings, so the duplicate may name
-          # its slots differently (`/items/{item_id}` vs `/items/:itemId`).
-          # The winner's URL is the one reported; the loser's path params
-          # would name slots that URL does not have.
-          merge_params(dup, tiny_tmp, source_collection_pair?(dup, tiny_tmp), skip_path: dup.url != tiny_tmp.url)
-        end
-        tiny_tmp.tags.each { |tag| merge_tag(dup, tag) }
-        tiny_tmp.callees.each do |callee|
-          dup.push_callee(callee)
-        end
-        # Decided before the paths merge: once the handler's path is in
-        # `code_paths`, the "every path is a document" check no longer holds.
-        dup = promote_source_context(dup, tiny_tmp)
-        tiny_tmp.details.code_paths.each do |path_info|
-          dup.details.add_path(path_info) unless dup.details.code_paths.any? { |existing| existing == path_info }
-        end
-        dup = promote_scalar_context(dup, tiny_tmp)
-        dup = absorb_technologies(dup, tiny_tmp)
-        dup.handler ||= tiny_tmp.handler
-        final_map[key] = dup
+        final_map[key] = merge_duplicate(dup, tiny_tmp)
       else
         final_map[key] = tiny_tmp
       end
     end
+    restore_unrepresented_templates(final_map, prefix_templates)
+    fold_proxy_routes(final_map, held)
 
     @logger.verbose_sub "➔ Total duplicated endpoints: #{duplicate_count}"
     merged = merge_concrete_example_endpoints(final_map.values)
     tag_spec_only_endpoints(prune_collection_graphql_transport_endpoints(merged))
   end
 
+  private def dedup_key(endpoint, verbatim, keep_constraints, declaration_scopes, cross_tech_keys)
+    dedup_url = verbatim ? endpoint.url : normalize_url_shape(endpoint.url, collection_endpoint?(endpoint), keep_constraints)
+    unified_url = verbatim ? dedup_url : unify_path_placeholders(dedup_url)
+    # Placeholder spellings are unified only where another technology
+    # reports the route too (code + spec/collection). Within one analyzer,
+    # `/users/{id}` and `/users/{user}` are kept as it reported them.
+    scope = route_scope(endpoint, unified_url, declaration_scopes)
+    dedup_url = unified_url if cross_tech_keys.includes?({endpoint.method, unified_url, scope})
+    # A lone SDL file falls back to `/graphql`; Django mounts the same
+    # schema at `graphql/`. One operation either way.
+    dedup_url = dedup_url.sub("/#", "#") if graphql_endpoint?(endpoint)
+
+    { {endpoint.method, dedup_url, scope, route_condition_key(endpoint), proxy_route_key(endpoint)}, unified_url }
+  end
+
+  # A default can share an address with a separately registered handler.
+  # Drop a call's symbolic spelling only if a merged row for one of its
+  # concrete defaults still carries the evidence of that particular call.
+  private def restore_unrepresented_templates(final_map, prefix_templates) : Nil
+    prefix_templates.each do |(_, key), alternatives|
+      alternatives.each do |_, fallback|
+        covered = alternatives.any? do |concrete_key, _|
+          concrete = final_map[concrete_key]
+          concrete.handler == fallback.handler &&
+            fallback.details.code_paths.all? { |location| concrete.details.code_paths.includes?(location) } &&
+            fallback.params.all? { |param| concrete.params.includes?(param) }
+        end
+        next if covered
+        existing = final_map[key]?
+        final_map[key] = existing ? merge_duplicate(existing, fallback) : fallback
+      end
+    end
+  end
+
+  private def resolve_scan_bases : Array(String)
+    raw = @options["base"]?
+    return [] of String unless raw
+    (raw.as_a?.try(&.map(&.to_s)) || [raw.to_s]).reject(&.empty?).map { |base| Noir::PathScope.normalize_root(base) }.uniq!
+  end
+
+  private def project_label(scope : String) : String?
+    return if scope.empty?
+    return unless root = Noir::PathScope.longest_base(scope, @bases)
+
+    relative = scope[root.size..].lstrip('/')
+    return relative.presence || "." if @bases.size == 1
+
+    # Explicit roots are paired by their argument order in diff scans.
+    # Their names on disk can differ between the two source trees.
+    name = "base #{@bases.index!(root) + 1}"
+    relative.empty? ? name : "#{name}/#{relative}"
+  end
+
+  private def record_origin(endpoint : Endpoint) : Endpoint
+    details = endpoint.details
+    return endpoint unless technology = details.technology.presence
+    path = details.code_paths.first?.try(&.path)
+    project = project_label(framework_source_scope(endpoint)) || details.project.presence
+    platform = if technology.in?("ios", "android")
+                 technology
+               elsif technology == "well_known_applinks"
+                 case File.basename(path || "")
+                 when "assetlinks.json"                                               then "android"
+                 when "apple-app-site-association", "apple-app-site-association.json" then "ios"
+                 end
+               end
+    kind = case NoirTechs.view(technology)
+           when "gateway" then "infra"
+           when "spec"    then "spec"
+           when "traffic" then "traffic"
+           else
+             if technology == "well_known_applinks" || (platform && path && path.ends_with?(/\.(?:xml|plist|entitlements)\z/))
+               "config"
+             else
+               "code"
+             end
+           end
+
+    if details.origins.empty?
+      variant_path = path.try { |file| Noir::PathScope.base_relative(file, @bases) } if platform == "android"
+      variant = variant_path.try(&.match(%r{(?:^|/)src/([^/]+)/(?:AndroidManifest\.xml|res/)}).try(&.[1])) if platform == "android"
+      variant = nil if variant == "main"
+      app = endpoint.metadata.try(&.["package"]?).presence if platform
+      details.origins = [Origin.new(technology, kind, project, platform, variant, app)]
+    else
+      # An analyzer can supply configuration identity before project scope is known.
+      details.origins = details.origins.map do |origin|
+        Origin.new(origin.technology, origin.kind, origin.project || project, origin.platform, origin.variant, origin.application)
+      end
+    end
+    details.add_technology(technology)
+    details.project = project if project && project != "." && !NoirTechs::DECLARATION_TECHS.includes?(technology)
+    endpoint.details = details
+    endpoint
+  end
+
+  private def origin_scope(endpoint : Endpoint) : RouteScope
+    project, platform, application, variant = endpoint.details.origin_identity
+    {project.presence || framework_source_scope(endpoint), platform, application, variant}
+  end
+
+  private def declaration_for_scope?(endpoint : Endpoint) : Bool
+    kind = endpoint.details.primary_origin.try(&.kind)
+    !endpoint.non_http? && (kind.in?("spec", "traffic") || graphql_endpoint?(endpoint) && source_document_endpoint?(endpoint))
+  end
+
+  # A project-less API document can describe a single implementation at the
+  # matching address. An unscoped implementation is itself a distinct scope.
+  private def infer_declaration_scopes(endpoints : Array(Endpoint)) : Hash({String, String}, String)
+    scopes = Hash({String, String}, Set(String)).new
+    endpoints.each do |endpoint|
+      next unless declaration_for_scope?(endpoint) && origin_scope(endpoint)[0].empty?
+      url = unify_path_placeholders(normalized_dedup_url(endpoint)).sub("/#", "#")
+      scopes[{endpoint.method, url}] ||= Set(String).new
+    end
+    return {} of {String, String} => String if scopes.empty?
+
+    endpoints.each do |endpoint|
+      next if endpoint.non_http? || source_document_endpoint?(endpoint)
+      url = unify_path_placeholders(normalized_dedup_url(endpoint)).sub("/#", "#")
+      if candidates = scopes[{endpoint.method, url}]?
+        candidates << origin_scope(endpoint)[0]
+      end
+    end
+    result = {} of {String, String} => String
+    scopes.each do |key, values|
+      result[key] = values.first if values.size == 1
+    end
+    result
+  end
+
+  private def route_scope(endpoint : Endpoint, url : String, inferred : Hash({String, String}, String)) : RouteScope
+    scope = origin_scope(endpoint)
+    return scope unless scope[0].empty? && declaration_for_scope?(endpoint)
+    {inferred[{endpoint.method, url.sub("/#", "#")}]? || "", nil, nil, nil}
+  end
+
   # A repository can carry an API document because it implements it or
   # because it publishes it for others. When code analyzers ran and none of
   # them reported a spec operation, say so instead of dropping it.
   private def tag_spec_only_endpoints(endpoints : Array(Endpoint)) : Array(Endpoint)
-    return endpoints unless endpoints.any? { |endpoint| code_technology_contributed?(endpoint) }
+    code_projects = endpoints.compact_map { |endpoint| origin_scope(endpoint)[0] if code_technology_contributed?(endpoint) }.to_set
+    return endpoints if code_projects.empty?
 
     endpoints.each_with_index do |endpoint, idx|
-      technologies = endpoint.details.technologies
-      next unless technologies.any? { |technology| SPEC_ONLY_TECHNOLOGIES.includes?(technology) }
+      next unless endpoint.details.contributing_technologies.any? { |technology| SPEC_ONLY_TECHNOLOGIES.includes?(technology) }
       next if code_technology_contributed?(endpoint)
+      next unless code_projects.includes?(origin_scope(endpoint)[0])
       endpoint.add_tag(Tag.new("spec-only", "Declared by an API specification; no code analyzer reported this route", "optimizer"))
       endpoints[idx] = endpoint
     end
@@ -277,7 +452,7 @@ class EndpointOptimizer
   end
 
   private def code_technology_contributed?(endpoint : Endpoint) : Bool
-    endpoint.details.technologies.any? { |technology| !NoirTechs::DECLARATION_TECHS.includes?(technology) }
+    endpoint.details.contributing_technologies.any? { |technology| !NoirTechs::DECLARATION_TECHS.includes?(technology) }
   end
 
   # An AI endpoint that names a static route under another path-param
@@ -291,7 +466,7 @@ class EndpointOptimizer
     return endpoints if ai.empty? || static.empty?
 
     static = static.sort_by { |endpoint| endpoint_order_key(endpoint) }
-    index = {} of Tuple(String, String) => Int32
+    index = {} of {String, String, RouteScope} => Int32
     static.each_with_index { |endpoint, idx| index[ai_fold_key(endpoint)] ||= idx }
 
     unmatched = ai.reject do |endpoint|
@@ -307,56 +482,72 @@ class EndpointOptimizer
     static + unmatched
   end
 
-  private def ai_fold_key(endpoint : Endpoint) : Tuple(String, String)
+  private def ai_fold_key(endpoint : Endpoint) : {String, String, RouteScope}
     segments = comparable_path_segments(endpoint.url.sub(URL_AUTHORITY_RE, ""))
-    {endpoint.method.upcase, "/" + segments.map { |seg| seg.matches?(AI_FOLD_PLACEHOLDER_RE) ? "{}" : seg }.join('/')}
+    {endpoint.method, "/" + segments.map { |seg| seg.matches?(AI_FOLD_PLACEHOLDER_RE) ? "{}" : seg }.join('/'), origin_scope(endpoint)}
   end
 
   private def merge_params(target : Endpoint, source : Endpoint, drop_collection_noise : Bool = false, skip_path : Bool = false) : Nil
+    drop_sample_body = drop_collection_noise && collection_endpoint?(source) && declares_inputs?(target)
     source.params.each do |param|
       next if drop_collection_noise && collection_noise_param?(source, param)
+      next if drop_sample_body && collection_body_param?(param)
       next if skip_path && param.param_type == "path"
 
-      existing_param = target.params.find { |target_param| target_param.name == param.name && target_param.request_type == param.request_type }
-      target.params << param unless existing_param
+      target.push_param(param)
     end
   end
 
   # Folds each concrete collection request (`/users/42`) into the first
   # templated endpoint (`/users/{id}`) it instantiates.
   #
-  # Candidate templates are bucketed once by method and segment count — the
-  # only ones `template_matches_concrete_example?` can accept — in endpoint
-  # order, so the first match is the same one a scan of every endpoint found.
-  # That scan re-tested every endpoint per concrete request: O(n²), 13s for
-  # a 4000-request Postman collection. A template is never a concrete source
-  # and a merge keeps its URL, so the buckets stay valid while merging.
+  # A template matches when its literal segments equal the request's and each
+  # placeholder sits on an example value (`42`, a UUID, `:id`). Templates are
+  # indexed by {method, size}, then placeholder mask, then literal segments,
+  # so a request looks up one list per mask instead of testing every template:
+  # a collection's `:id` URLs are all templates, and that scan was O(n²).
   private def merge_concrete_example_endpoints(endpoints : Array(Endpoint)) : Array(Endpoint)
-    templates = Hash(Tuple(String, Int32), Array(Tuple(Int32, Array(String)))).new
+    templates = Hash({String, Int32}, Hash(Array(Bool), Hash(Array(String), Array(Int32)))).new
     endpoints.each_with_index do |endpoint, idx|
       next unless templated_endpoint?(endpoint)
       segments = comparable_path_segments(endpoint.url)
-      (templates[{endpoint.method, segments.size}] ||= [] of Tuple(Int32, Array(String))) << {idx, segments}
+      mask = segments.map { |seg| placeholder_segment?(seg) }
+      next unless mask.includes?(true)
+      by_mask = templates[{endpoint.method, segments.size}] ||= Hash(Array(Bool), Hash(Array(String), Array(Int32))).new
+      by_literals = by_mask[mask] ||= Hash(Array(String), Array(Int32)).new
+      (by_literals[masked_segments(segments, mask)] ||= [] of Int32) << idx
     end
     return endpoints if templates.empty?
 
+    # A merge can change a template's origins, so its cached scope is dropped.
+    scopes = Hash(Int32, RouteScope).new
     removed = Set(Int32).new
     endpoints.each_with_index do |source, source_idx|
       next unless concrete_example_source?(source)
       concrete_segments = comparable_path_segments(source.url)
-      next unless candidates = templates[{source.method, concrete_segments.size}]?
+      next unless by_mask = templates[{source.method, concrete_segments.size}]?
 
-      candidates.each do |target_idx, template_segments|
+      examples = concrete_segments.map { |seg| example_path_value?(seg) }
+      source_scope = scopes[source_idx] ||= origin_scope(source)
+      best = nil
+      by_mask.each do |mask, by_literals|
+        next unless mask.each_with_index.all? { |placeholder, idx| !placeholder || examples[idx] }
+        next unless candidates = by_literals[masked_segments(concrete_segments, mask)]?
+
         # A collection `:id` URL is both a source and a template, so two of
         # them would fold into each other and both vanish; a template that
         # already folded away is gone too.
-        next if target_idx == source_idx || removed.includes?(target_idx)
-        next unless template_matches_concrete_example?(template_segments, concrete_segments)
-
-        endpoints[target_idx] = merge_endpoint_context(endpoints[target_idx], source)
-        removed << source_idx
-        break
+        hit = candidates.find do |target_idx|
+          target_idx != source_idx && !removed.includes?(target_idx) &&
+            (scopes[target_idx] ||= origin_scope(endpoints[target_idx])) == source_scope
+        end
+        best = hit if hit && (best.nil? || hit < best)
       end
+      next unless best
+
+      endpoints[best] = merge_endpoint_context(endpoints[best], source)
+      scopes.delete(best)
+      removed << source_idx
     end
 
     merged = [] of Endpoint
@@ -364,6 +555,11 @@ class EndpointOptimizer
       merged << endpoint unless removed.includes?(idx)
     end
     merged
+  end
+
+  # Placeholder positions blanked out; path segments are never empty.
+  private def masked_segments(segments : Array(String), mask : Array(Bool)) : Array(String)
+    segments.map_with_index { |seg, idx| mask[idx] ? "" : seg }
   end
 
   private def concrete_example_source?(endpoint : Endpoint) : Bool
@@ -384,7 +580,7 @@ class EndpointOptimizer
   end
 
   private def templated_url?(url : String) : Bool
-    (url.includes?("{") && url.includes?("}")) || url.matches?(WHOLE_SEGMENT_PLACEHOLDER_RE)
+    (url.includes?("{") && url.includes?("}")) || url.matches?(Noir::URLPath::WHOLE_SEGMENT_PLACEHOLDER_RE)
   end
 
   private def collection_endpoint?(endpoint : Endpoint) : Bool
@@ -411,27 +607,24 @@ class EndpointOptimizer
     collection_noise_header_param?(param)
   end
 
+  # A collection request's body is sample data, and a test may send fields
+  # the handler never reads to check that they are ignored. Once the code
+  # names its own inputs, only those describe the endpoint; a handler the
+  # analyzer read no inputs from keeps the sample as its only hint. Path,
+  # header and cookie params say nothing about the body (`db.insert(req.body)`
+  # beside one `req.headers[...]` read).
+  private def collection_body_param?(param : Param) : Bool
+    {"json", "form"}.includes?(param.request_type)
+  end
+
+  private def declares_inputs?(endpoint : Endpoint) : Bool
+    endpoint.params.any? { |param| !{"path", "header", "cookie"}.includes?(param.param_type) }
+  end
+
   private def collection_noise_header_param?(param : Param) : Bool
     return false unless param.param_type == "header"
 
     COLLECTION_NOISE_HEADERS.includes?(param.name.downcase)
-  end
-
-  private def template_matches_concrete_example?(template_segments : Array(String), concrete_segments : Array(String)) : Bool
-    return false unless template_segments.size == concrete_segments.size
-
-    matched_placeholder = false
-    template_segments.each_with_index do |template_segment, idx|
-      concrete_segment = concrete_segments[idx]
-      if placeholder_segment?(template_segment)
-        return false unless example_path_value?(concrete_segment)
-        matched_placeholder = true
-      elsif template_segment != concrete_segment
-        return false
-      end
-    end
-
-    matched_placeholder
   end
 
   private def comparable_path_segments(url : String) : Array(String)
@@ -449,6 +642,159 @@ class EndpointOptimizer
     return true if segment.matches?(/\A[0-9a-fA-F]{24}\z/)
     return true if segment.matches?(/\A[^\/{}]*:[A-Za-z_][A-Za-z0-9_]*[^\/{}]*\z/)
     segment.matches?(/\A[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\z/)
+  end
+
+  private def merge_duplicate(dup : Endpoint, tiny_tmp : Endpoint) : Endpoint
+    if graphql_endpoint?(dup) || graphql_endpoint?(tiny_tmp)
+      dup = merge_graphql_params(dup, tiny_tmp)
+    else
+      # The key unifies placeholder spellings, so the duplicate may name
+      # its slots differently (`/items/{item_id}` vs `/items/:itemId`).
+      # The winner's URL is the one reported (a foreign `{name:regex}` is
+      # dropped below); the loser's path params would name slots that URL
+      # does not have.
+      merge_params(dup, tiny_tmp, source_collection_pair?(dup, tiny_tmp), skip_path: dup.url != tiny_tmp.url)
+    end
+    merge_declared_access(dup, tiny_tmp)
+    tiny_tmp.tags.each { |tag| merge_tag(dup, tag) }
+    tiny_tmp.callees.each do |callee|
+      dup.push_callee(callee)
+    end
+    # Decided before the paths merge: once the handler's path is in
+    # `code_paths`, the "every path is a document" check no longer holds.
+    dup = promote_source_context(dup, tiny_tmp)
+    tiny_tmp.details.code_paths.each do |path_info|
+      dup.details.add_path(path_info) unless dup.details.code_paths.any? { |existing| existing == path_info }
+    end
+    dup = promote_scalar_context(dup, tiny_tmp)
+    dup = absorb_technologies(dup, tiny_tmp)
+    if handler = tiny_tmp.handler
+      dup.handler = dup.handler.try(&.with_locations_from(handler)) || handler
+    end
+    # After promotion, so a specification's bare `{id}` does not erase the
+    # code constraint it was just replaced with.
+    drop_foreign_placeholder_constraint(dup, tiny_tmp)
+  end
+
+  # `{id:[0-9]+}` and `{id}` are the same slot. The constraint stays when
+  # every code registration carries one (chi, gorilla/mux, Laravel): it
+  # selects the route, and a specification's bare `{id}` only describes
+  # that route. It does not stay when another code analyzer registered the
+  # slot without the regex. Go 1.22 ServeMux's `{id}` is not `{id:[0-9]+}`,
+  # and reporting the chi spelling on a merged `go_http` route hands
+  # consumers a pattern the mux rejects. Two constrained spellings are
+  # left on the winner — `{type:issues}` and `{type:pulls}` are different
+  # routes, not one slot with a foreign regex.
+  private def drop_foreign_placeholder_constraint(target : Endpoint, source : Endpoint) : Endpoint
+    return target if target.url == source.url
+
+    relaxed_target = strip_brace_constraints(target.url)
+    relaxed_source = strip_brace_constraints(source.url)
+    return target unless relaxed_target == relaxed_source
+
+    target_bare = target.url == relaxed_target
+    source_bare = source.url == relaxed_source
+    return target if target_bare == source_bare
+
+    bare = target_bare ? target : source
+    return target if source_document_endpoint?(bare)
+
+    target.url = relaxed_target
+    target
+  end
+
+  # An Ingress rule or an Envoy route without a `:method` matcher sends every
+  # method to its backend, so it is `ANY`; the code behind it says which
+  # methods exist. Where code serves its path, the row is merged into each
+  # of those routes, as it was while these analyzers reported `GET` (#3081):
+  # its host, TLS and guard hold in front of that code. It is held out of
+  # the dedup until then, so it does not first merge into another `ANY`
+  # declaration (nginx) at the path. Elsewhere it stays `ANY`.
+  private def proxy_route?(endpoint : Endpoint) : Bool
+    endpoint.method == "ANY" && PROXY_ROUTE_TECHNOLOGIES.includes?(endpoint.details.technology || "")
+  end
+
+  # An `ANY` Ingress or Envoy row stays apart from another technology's `ANY`
+  # row (an nginx location) at its path: a guard only one of them states
+  # would cover the other's open route, and its TLS the other's http one.
+  # Ingress rules for different Services front different workloads, so
+  # they stay apart too.
+  private def proxy_route_key(endpoint : Endpoint) : String
+    return "" unless proxy_route?(endpoint)
+    backend = proxy_backend(endpoint)
+    "|proxy:#{endpoint.details.technology}#{"|svc:#{backend}" unless backend.empty?}"
+  end
+
+  private def proxy_backend(endpoint : Endpoint) : String
+    endpoint.tags.find(&.name.==("ingress-backend")).try(&.description) || ""
+  end
+
+  # Dedup-key URLs (placeholders unified) a code analyzer reports.
+  private def code_route_paths(endpoints : Array(Endpoint)) : Set(String)
+    paths = Set(String).new
+    return paths unless endpoints.any? { |endpoint| proxy_route?(endpoint) }
+    endpoints.each do |endpoint|
+      technology = endpoint.details.technology
+      next if endpoint.non_http? || technology.nil? || NoirTechs::DECLARATION_TECHS.includes?(technology)
+      paths << unify_path_placeholders(normalized_dedup_url(endpoint))
+    end
+    paths
+  end
+
+  private def fold_proxy_routes(final_map : Hash(RouteKey, Endpoint), held : Array({RouteKey, Endpoint})) : Nil
+    return if held.empty?
+
+    opened = Set(RouteKey).new
+    code = Hash({String, RouteScope}, Array(RouteKey)).new
+    final_map.each do |key, endpoint|
+      next if endpoint.non_http? || !code_technology_contributed?(endpoint)
+      (code[{unify_path_placeholders(key[1]), key[2]}] ||= [] of RouteKey) << key
+    end
+    entries = held.map do |key, proxy|
+      {key, proxy, unify_path_placeholders(key[1]), key[2]}
+    end
+    # Ingress rules that send one path to different Services front different
+    # workloads, and nothing says which of them is the code: none folds. Only
+    # client-facing rules vote: a defaultBackend never serves a path a rule
+    # claims, and a rewrite row is the upstream path, not a competing route.
+    # Ingress analysis cannot link a Service manifest to the code it serves.
+    backends = Hash({String, RouteScope}, Set(String)).new
+    entries.each do |_, proxy, path, scope|
+      backend = proxy_backend(proxy)
+      next if backend.empty? || proxy.tags.none? { |tag| tag.name == "ingress-source" && tag.description == "rule" }
+      (backends[{path, scope}] ||= Set(String).new) << backend
+    end
+    entries.each do |key, proxy, path, scope|
+      targets = [] of RouteKey
+      unless proxy.details.technology == "k8s_ingress" && backends[{path, scope}]?.try(&.size.> 1)
+        targets = (code[{path, scope}]? || targets)
+          .group_by(&.[0]).values.compact_map { |rows| rows[0] if rows.size == 1 }
+      end
+      targets = [key] if targets.empty?
+      open = proxy.tags.none? { |tag| tag.name == "auth" && tag.tagger == Tag.declared_access_tagger(proxy.details.technology || "") }
+      targets.each do |target|
+        opened << target if open
+        # Each merge takes the row's arrays, so every route gets its own copy.
+        copy = proxy
+        copy.tags = proxy.tags.dup
+        copy.params = proxy.params.dup
+        copy.callees = proxy.callees.dup
+        details = copy.details
+        details.code_paths = details.code_paths.dup
+        details.technologies = details.technologies.dup
+        copy.details = details
+        final_map[target] = (existing = final_map[target]?) ? merge_duplicate(existing, copy) : copy
+      end
+    end
+
+    # `merge_declared_access` lifts a guard only for an open declaration of
+    # the same technology; an open Envoy route in front of the route an
+    # Ingress guards is a way in all the same.
+    taggers = PROXY_ROUTE_TECHNOLOGIES.map { |technology| Tag.declared_access_tagger(technology) }
+    opened.each do |target|
+      next unless endpoint = final_map[target]?
+      endpoint.tags.reject! { |tag| tag.name == "auth" && taggers.includes?(tag.tagger) }
+    end
   end
 
   private def merge_endpoint_context(target : Endpoint, source : Endpoint) : Endpoint
@@ -473,31 +819,83 @@ class EndpointOptimizer
     target
   end
 
-  private def record_own_technology(endpoint : Endpoint) : Endpoint
-    details = endpoint.details
-    details.add_technology(details.technology)
-    endpoint.details = details
-    endpoint
-  end
-
-  # Keep every technology that contributed to a merged endpoint.
-  #
-  # The dedup keeps the winner's `technology` and, until this list existed,
-  # discarded the loser's — so an endpoint declared by both a Go router and
-  # the project's swagger document was reported as Go only, and a consumer
-  # asking "which sources know this route" had to run one scan per
-  # technology to find out. Runs after the promotions above on purpose: a
-  # promotion may have replaced `technology`, and both the old and the new
-  # value belong in the list.
-  #
-  # Returns the endpoint for the same reason `promote_scalar_context` does.
+  # Preserve all contributing origins when one endpoint supplies the display
+  # fields and another supplies parameters, paths or tags.
   private def absorb_technologies(target : Endpoint, source : Endpoint) : Endpoint
     details = target.details
     details.add_technology(details.technology)
-    details.add_technology(source.details.technology)
-    source.details.technologies.each { |technology| details.add_technology(technology) }
+    source.details.contributing_technologies.each { |technology| details.add_technology(technology) }
+    details.origins = (details.origins + source.details.origins).uniq!
+    if details.project.empty? && !source.details.project.empty?
+      details.project = source.details.project
+    end
     target.details = details
     target
+  end
+
+  # Declarations in one scope routing one path merge into one row. The access
+  # rule each declares guards only its own, so a guarded and an open
+  # declaration of the same technology make an open row: the guard is kept
+  # only while every declaration of that technology merged so far states
+  # one. Runs before the tags merge, which would otherwise union them.
+  #
+  # nginx and an Ingress enforce their rule in front of whatever serves the
+  # route, so it holds over the code behind them too. An OAS `security`
+  # only documents the API, and a generator's global default (swaggo's
+  # `@security`) covers the login and share-link routes the code leaves
+  # open. Once code serves the route, its own guards decide.
+  private def merge_declared_access(target : Endpoint, source : Endpoint) : Nil
+    if code_technology_contributed?(target) || code_technology_contributed?(source)
+      SPEC_ONLY_TECHNOLOGIES.each do |documented|
+        tagger = Tag.declared_access_tagger(documented)
+        target.tags.reject!(&.tagger.==(tagger))
+        source.tags.reject!(&.tagger.==(tagger))
+      end
+    end
+
+    # The first declaration of a technology brings its guard in as is.
+    technology = source.details.technology
+    if technology && target.details.technologies.includes?(technology)
+      tagger = Tag.declared_access_tagger(technology)
+      guard = ->(tag : Tag) { tag.name == "auth" && tag.tagger == tagger }
+      if target.tags.any?(&guard) && source.tags.any?(&guard)
+        join_declared_requires(target, source, guard) unless SPEC_ONLY_TECHNOLOGIES.includes?(technology)
+      else
+        target.tags.reject!(&guard)
+        source.tags.reject!(&guard)
+      end
+    end
+
+    # A Swagger 2 and an OpenAPI 3 document of one route are alternatives
+    # like two documents of one contract.
+    join_declared_requires(target, source, ->(tag : Tag) { SPEC_ONLY_ACCESS_TAGGERS.includes?(tag.tagger) })
+  end
+
+  # Each declaration guards the calls it routes, so a caller either one
+  # admits reaches the merged row. Every access tag `selects` of the row
+  # carries the joined requirement, which also lets `merge_tag` fold two
+  # tags with one text into one, as it did before tags carried `requires`.
+  private def join_declared_requires(target : Endpoint, source : Endpoint, selects : Tag -> Bool) : Nil
+    side = ->(endpoint : Endpoint) { endpoint.tags.select(&selects).flat_map { |tag| Access.of(tag) }.uniq! }
+    sides = {side.call(target), side.call(source)}
+    return if sides.any?(&.empty?) || (target.tags + source.tags).none? { |tag| selects.call(tag) && tag.requires }
+
+    joined = Access.either(sides[0].map(&.any_of), sides[1].map(&.any_of))
+    # Past the cap the requirement is the guard's text, which still refuses
+    # anonymous callers when both sides do.
+    floor = joined.size > Access::MAX_CLAUSES && sides.all? { |clauses| Access.cell(clauses, Access::Atom.new(:anonymous)) == false }
+    {target, source}.each do |endpoint|
+      endpoint.tags.map! do |tag|
+        next tag unless selects.call(tag)
+        tag.requires = if floor
+                         [Access::Clause.new([Access::Atom.new(:authenticated)], tag.description, tag.path, tag.line),
+                          Access::Clause.unresolved(tag.description, tag.description, tag.path, tag.line)]
+                       else
+                         Access.clauses(joined, tag.description, tag.path, tag.line)
+                       end
+        tag
+      end
+    end
   end
 
   private def merge_tag(target : Endpoint, tag : Tag) : Nil
@@ -516,6 +914,8 @@ class EndpointOptimizer
     return target unless source_document_endpoint?(target)
     return target if source_document_endpoint?(source)
 
+    # Read before `technology` below turns into the code's.
+    drop_sample_body = collection_endpoint?(target) && declares_inputs?(source)
     details = target.details
     details.technology = source.details.technology if source.details.technology
     # The document's path params name the document's slots; once the URL is
@@ -537,10 +937,11 @@ class EndpointOptimizer
     end
     details.code_paths = promoted
     target.details = details
-    # Strip the collection's boilerplate headers, but not one the handler
-    # itself reads (`req.headers['origin']`): that one is real input.
+    # Strip the collection's boilerplate headers and sample body fields, but
+    # not one the handler itself reads (`req.headers['origin']`): that one
+    # is real input.
     target.params.reject! do |param|
-      collection_noise_header_param?(param) &&
+      (collection_noise_header_param?(param) || (drop_sample_body && collection_body_param?(param))) &&
         source.params.none? { |own| own.name == param.name && own.request_type == param.request_type }
     end
     target
@@ -556,12 +957,16 @@ class EndpointOptimizer
   #
   # - `protocol`: ~20 analyzers set `ws` on endpoints that also have an
   #   ordinary HTTP path (`python/fastapi.cr`, `python/starlette.cr`,
-  #   `java/spring.cr`, `elixir/phoenix_channel.cr`, …). `WebsocketTagger`
+  #   `java/spring.cr`, `elixir/phoenix_channel.cr`, …). the `websocket` tagger
   #   keys off exactly this field and the taggers run *after* the optimizer,
   #   so losing it dropped the `websocket` tag from the report.
   # - `metadata`: the mobile deep-link facts (action/category/host/package).
   # - `details.status_code`: recorded by spec/capture-derived analyzers.
   # - `kind`: Next.js marks server actions here; the plain report prints it.
+  # - `resolution`: a claim either row marks stays marked. A row without the
+  #   mark has not been shown to resolve that claim (no producer may read it
+  #   at all; a spec's path can lack the same base), so a merge never makes a
+  #   claim more certain. On the same claim the winner's value is kept.
   #
   # `internal` is not carried: a client declaration never merges into a
   # served route here (see `optimize_endpoints`), so both sides agree on it.
@@ -572,6 +977,9 @@ class EndpointOptimizer
     target.protocol = source.protocol if target.protocol == "http" && source.protocol != "http"
     target.metadata = source.metadata if target.metadata.nil?
     target.kind = source.kind if target.kind.empty?
+    if marks = source.resolution
+      target.resolution = target.resolution.try { |own| marks.merge(own) } || marks
+    end
 
     if target.details.status_code.nil? && (status_code = source.details.status_code)
       details = target.details
@@ -582,50 +990,36 @@ class EndpointOptimizer
     target
   end
 
-  private def cross_technology_duplicate_keys(endpoints : Array(Endpoint), allowed_methods : Array(String)) : Set(Tuple(String, String))
-    technologies_by_key = Hash(Tuple(String, String), Set(String)).new
-    urls_by_key_technology = Hash(Tuple(String, String, String), Set(String)).new
-    framework_scopes_by_key = Hash(Tuple(String, String), Set(String)).new
+  private def cross_technology_duplicate_keys(endpoints : Array(Endpoint),
+                                              inferred : Hash({String, String}, String)) : Set({String, String, RouteScope})
+    spellings_by_key = Hash({String, String, RouteScope}, Hash(String, String?)).new
 
     endpoints.each do |endpoint|
+      raw_url = endpoint.url
+      # Literal URLs already deduplicate by the same key across technologies.
+      # Normalization can create a slot from a named capture or interpolation.
+      next unless raw_url.includes?('{') || raw_url.includes?(':') || raw_url.includes?('<')
+
       shaped_url = normalized_dedup_url(endpoint)
       next if shaped_url.empty?
       url = endpoint.non_http? ? shaped_url : unify_path_placeholders(shaped_url)
+      # Keep literal `{}` rows too: that spelling can share a key with a
+      # named slot from another analyzer.
+      next if url == shaped_url && !url.includes?("{}")
 
-      method = normalized_dedup_method(endpoint.method, allowed_methods)
-      key = {method, url}
+      key = {endpoint.method, url, route_scope(endpoint, url, inferred)}
       technology = endpoint.details.technology || ""
-      (technologies_by_key[key] ||= Set(String).new) << technology
-      (urls_by_key_technology[{method, url, technology}] ||= Set(String).new) << shaped_url
-
-      scope = framework_source_scope(endpoint)
-      (framework_scopes_by_key[key] ||= Set(String).new) << scope unless scope.empty?
+      spellings = spellings_by_key[key] ||= Hash(String, String?).new
+      # Once one analyzer reports multiple spellings, keep that ambiguity.
+      prior = spellings.fetch(technology, shaped_url)
+      spellings[technology] = prior == shaped_url ? shaped_url : nil
     end
 
-    keys = Set(Tuple(String, String)).new
-    technologies_by_key.each do |key, technologies|
-      next unless technologies.size > 1
-      # Unifying placeholders must not merge two routes one analyzer reported
-      # apart (`/users/:id` and `/users/:username`, separate handlers): when
-      # any technology spells the key more than one way, keep exact URLs.
-      next if technologies.any? { |technology| urls_by_key_technology[{key[0], key[1], technology}].size > 1 }
-      # Neutralizing the scope merges a collection endpoint with the framework
-      # one at the same path. But when 2+ distinct build-module scopes share the
-      # path, neutralizing would also collapse those distinct multi-module
-      # endpoints into one, so keep their scopes intact in that case.
-      next if (framework_scopes_by_key[key]?.try(&.size) || 0) > 1
-      keys << key
+    keys = Set({String, String, RouteScope}).new
+    spellings_by_key.each do |key, spellings|
+      keys << key if spellings.size > 1 && !spellings.has_value?(nil)
     end
     keys
-  end
-
-  private def normalized_dedup_method(method : String, allowed_methods : Array(String)) : String
-    upcased_method = method.upcase
-    # CLI endpoints use the synthetic "CLI" verb; keep it so their cross-tech
-    # dedup key matches the method preserved in the main loop (which exempts
-    # cli? from the GET fallback) instead of being coerced to "GET".
-    return upcased_method if upcased_method == "CLI"
-    allowed_methods.includes?(upcased_method) ? upcased_method : "GET"
   end
 
   private def normalized_dedup_url(endpoint : Endpoint) : String
@@ -639,27 +1033,15 @@ class EndpointOptimizer
     normalize_url_shape(normalized, collection_endpoint?(endpoint), regex_placeholders?(endpoint))
   end
 
-  # A whole-segment path placeholder in any framework's spelling: `{id}`,
-  # `:id` (Express/Rails/Postman) or `<id>` / `<int:id>` (Flask/Django).
-  # Constraints were stripped by `normalize_url_shape`, except a regex
-  # router's (`{id:[0-9]+}`, `{sha:[a-f0-9]{7,64}}`), which still unifies
-  # with a spec's `{id}`.
-  WHOLE_SEGMENT_PLACEHOLDER_RE = %r{(?<=/)(?:\{[A-Za-z_]\w*(?::(?:[^{}/]|\{[^{}/]*\})+)?\}|:[A-Za-z_]\w*|<(?:[A-Za-z_]\w*:)?[A-Za-z_]\w*>)(?=[/?#]|\z)}
-
   # Dedup-key form of a URL: every whole-segment placeholder becomes `{}`, so
   # one route reported by its code (`/users/:id`) and by a spec or collection
   # (`/users/{userId}`) is one endpoint. A literal segment (`/users/new`)
-  # stays distinct. Only the key changes; the reported URL keeps its spelling.
-  # Applied only across technologies (see `cross_technology_duplicate_keys`).
-  # ponytail: placeholders differing only by constraint (`{id:[0-9]+}` vs
-  # `{name:[a-z]+}`) also unify, since the key ignores the constraint.
+  # stays distinct. Only the key changes. Applied only across technologies
+  # (see `cross_technology_duplicate_keys`).
+  # The key ignores placeholder constraints, so differently constrained placeholders can merge. An
+  # unconstrained code registration takes precedence in the reported path.
   private def unify_path_placeholders(url : String) : String
-    url.gsub(WHOLE_SEGMENT_PLACEHOLDER_RE, "{}")
-  end
-
-  private def endpoint_source_scope(endpoint : Endpoint, dedup_url : String, cross_tech_keys : Set(Tuple(String, String))) : String
-    return "" if cross_tech_keys.includes?({endpoint.method, dedup_url})
-    framework_source_scope(endpoint)
+    Noir::URLPath.unify_path_placeholders(url)
   end
 
   # Handlers that share an address but match different request conditions
@@ -670,49 +1052,138 @@ class EndpointOptimizer
     "|" + endpoint.route_conditions.map { |param| "#{param.param_type}:#{param.name}=#{param.value}" }.sort!.join("&")
   end
 
-  # The build-module scope an endpoint carries on its own merits (ignoring any
-  # cross-technology neutralization). Code endpoints get the project root of
-  # their first path, so two separately deployed apps of a monorepo that serve
-  # the same route stay two endpoints; declarations (specs, collections, infra
-  # config) and graphql / Spring static endpoints stay unscoped.
+  # The project of the declaring file, or the deployable app within it.
   private def framework_source_scope(endpoint : Endpoint) : String
-    return "" if NoirTechs::DECLARATION_TECHS.includes?(endpoint.details.technology || "")
-    return "" if graphql_endpoint?(endpoint)
-    return "" if spring_static_asset?(endpoint)
-
     first_path = endpoint.details.code_paths.first?.try(&.path)
     return "" unless first_path
 
-    source_project_scope(first_path)
+    if endpoint.details.technology == "ios"
+      ios_scope = ios_project_scope(first_path)
+      return ios_scope if ios_scope
+    end
+
+    scope = source_project_scope(first_path)
+    return scope if @python_split_roots.empty?
+    owner = python_app_owner(endpoint)
+    owner && @python_split_roots.includes?(owner[0]) ? owner[1] : scope
   end
 
-  private def spring_static_asset?(endpoint : Endpoint) : Bool
-    return false unless endpoint.method == "GET"
+  private def ios_project_scope(path : String) : String?
+    locator = CodeLocator.instance
+    dirs = @ios_app_dirs ||= locator.all(Noir::LocatorKeys::IOS_INFO_PLIST).map do |plist|
+      File.dirname(locator.expanded_path_for(plist))
+    end.uniq!
+    expanded = locator.expanded_path_for(path)
+    owner = Noir::PathScope.longest_base(expanded, dirs)
+    return owner if owner
 
-    first_path = endpoint.details.code_paths.first?.try(&.path)
-    return false unless first_path
+    NoirMobileLinker::IosHandlers.xcode_project_root(path)
+  end
 
-    normalized = first_path.gsub('\\', '/')
-    {
-      "/src/main/resources/META-INF/resources/",
-      "/src/main/resources/resources/",
-      "/src/main/resources/static/",
-      "/src/main/resources/public/",
-    }.any? { |marker| normalized.includes?(marker) }
+  @ios_app_dirs : Array(String)?
+
+  # Two FastAPI / Flask apps under one Python manifest (an API and a sidecar
+  # deployed apart) are two deployables, like the `package main` dirs of one
+  # Go module: a route belongs to the nearest directory that constructs an
+  # app. A project is split only where two of its apps serve the same route,
+  # so one app with routers in many files, or a sub-app it mounts under its
+  # own prefix, stays whole. Once a project is split, every route with an app
+  # owner takes that app's directory as its scope; a route with no owner
+  # above it (a sibling router package, say) keeps the project scope.
+  # Returns the split project roots.
+  private def split_python_app_roots(endpoints : Array(Endpoint)) : Set(String)
+    roots = Set(String).new
+    # Owner lookup reads files, so only a route declared from two directories gets one.
+    endpoints.select { |endpoint| python_app_path(endpoint) }
+      .group_by { |endpoint| {endpoint.method, normalized_dedup_url(endpoint)} }
+      .each_value do |group|
+        next if group.map { |endpoint| File.dirname(python_app_path(endpoint) || "") }.uniq!.size < 2
+        group.compact_map { |endpoint| python_app_owner(endpoint) }.group_by(&.[0]).each do |root, owners|
+          roots << root if owners.map(&.[1]).uniq!.size > 1
+        end
+      end
+    roots
+  end
+
+  private def python_app_path(endpoint : Endpoint) : String?
+    return unless PYTHON_APP_TECHNOLOGIES.includes?(endpoint.details.technology || "")
+    endpoint.details.code_paths.first?.try(&.path).try { |path| path if path.ends_with?(".py") }
+  end
+
+  # {project root, app dir} of a FastAPI / Flask endpoint: the nearest
+  # directory at or above its file, within its project, that constructs an app.
+  private def python_app_owner(endpoint : Endpoint) : Tuple(String, String)?
+    return unless path = python_app_path(endpoint)
+
+    start_dir = Noir::PathScope.expand(File.dirname(path))
+    @python_app_owners.put_if_absent(start_dir) do
+      root = source_project_scope(path).presence ||
+             Noir::PathScope.longest_base(start_dir, @bases).try { |base| Noir::PathScope.normalize_root(base) }
+      next unless root
+
+      dir = start_dir
+      loop do
+        break {root, dir} if python_app_dir?(dir)
+        parent = File.dirname(dir)
+        break if dir == root || parent == dir || !Noir::PathScope.under_normalized_root?(parent, root)
+        dir = parent
+      end
+    end
+  end
+
+  private def python_app_dir?(dir : String) : Bool
+    @python_app_dirs.put_if_absent(dir) do
+      (python_files_by_dir[dir]? || [] of String).any? do |file|
+        content = CodeLocator.instance.read_source(file) || next false
+        next false unless content.includes?("FastAPI") || content.includes?("Flask")
+        content.scrub.gsub(PYTHON_TRIPLE_QUOTED_RE, "").matches?(PYTHON_APP_CONSTRUCTOR_RE)
+      rescue IO::Error
+        false
+      end
+    end
+  end
+
+  @python_files_by_dir : Hash(String, Array(String))?
+
+  # Scanned `.py` files by expanded directory. Tests, installed packages,
+  # `build/` / `dist/` output and copies under hidden directories are left out: a
+  # test's own `app = FastAPI()` is no deployable, and a copy of an app is
+  # the same app, so its routes keep merging with the original's.
+  private def python_files_by_dir : Hash(String, Array(String))
+    @python_files_by_dir ||= begin
+      locator = CodeLocator.instance
+      bases = @bases
+      index = Hash(String, Array(String)).new
+      locator.files_by_extension(".py").each do |file|
+        base = Noir::PathScope.longest_base(file, bases)
+        next if file.includes?("/site-packages/") || File.basename(file) == "conftest.py" || Analyzer::Python::PythonEngine.python_test_path?(file, base)
+        next if Noir::PathScope.relative_under(file, base).split('/')[0...-1].any? { |dir| dir.starts_with?('.') || dir.in?("build", "dist") }
+        (index[File.dirname(locator.expanded_path_for(file))] ||= [] of String) << file
+      end
+      index
+    end
   end
 
   private def source_project_scope(path : String) : String
     return "" if path.empty?
-    start_dir = File.directory?(path) ? path : File.dirname(path)
+    # Walked expanded, from the file up to the scan base that owns it. A
+    # relative walk ended at `.` (its own dirname) without looking at the
+    # root manifest of a `-b .` scan, and an absolute one ran on past the
+    # base into whatever holds the checkout, so the scope hung on how the
+    # base was spelled and where it sits.
+    start_dir = Noir::PathScope.expand(File.directory?(path) ? path : File.dirname(path))
     # Keyed by directory: every code endpoint is scoped now, and its files
     # share far fewer directories than paths.
-    @source_scope_cache[start_dir] ||= begin
+    project_scope = @source_scope_cache[start_dir] ||= begin
       scope = ""
       dir = start_dir
+      bases = @bases
+      floor = Noir::PathScope.longest_base(start_dir, bases).try { |base| Noir::PathScope.normalize_root(base) }
 
-      while dir && !dir.empty? && dir != "."
-        if PROJECT_MANIFEST_FILES.any? { |manifest| File.exists?(File.join(dir, manifest)) }
-          scope = Noir::PathScope.expand(dir)
+      loop do
+        break if floor && !Noir::PathScope.under_normalized_root?(dir, floor)
+        if project_manifest?(dir) || bazel_deployable_dir?(dir)
+          scope = dir
           break
         end
 
@@ -721,15 +1192,41 @@ class EndpointOptimizer
         dir = parent
       end
 
-      # One Go module, many programs (gin-gonic/examples, a `cmd/` tree):
-      # each `package main` directory is its own deployable, so `POST
-      # /upload` in two of them must not merge into one row carrying the
-      # first one's path and the other's handler.
-      if path.ends_with?(".go") && !scope.empty? && go_program_dir?(start_dir, scope)
-        scope = Noir::PathScope.expand(start_dir)
+      # No manifest inside the base (`-b app/src`, `-b module/cmd`): with
+      # several bases, each one is its own project, so two of them never
+      # fold into one row. A single base stays unscoped.
+      if scope.empty? && floor && bases.size > 1
+        scope = floor
       end
 
       scope
+    end
+
+    # Go executables can own distinct scopes inside one module. Keep this
+    # language-specific decision outside the directory-level manifest memo.
+    return project_scope unless path.ends_with?(".go")
+    module_root = project_scope.presence || Noir::PathScope.longest_base(start_dir, @bases)
+    module_root && go_program_dir?(start_dir, module_root) ? start_dir : project_scope
+  end
+
+  private def project_manifest?(dir : String) : Bool
+    locator = CodeLocator.instance
+    if locator.scan_files_active?
+      locator.source_files_in(dir).any? do |file|
+        PROJECT_MANIFEST_FILES.includes?(File.basename(file)) || file.ends_with?(/\.(?:csproj|fsproj|vbproj)\z/)
+      end
+    else
+      PROJECT_MANIFEST_FILES.any? { |manifest| locator.source_file?(File.join(dir, manifest)) }
+    end
+  end
+
+  private def bazel_deployable_dir?(dir : String) : Bool
+    {"BUILD", "BUILD.bazel"}.any? do |name|
+      path = File.join(dir, name)
+      next false unless CodeLocator.instance.source_file?(path)
+      CodeLocator.instance.read_source(path).try(&.matches?(BAZEL_DEPLOYABLE_RE)) || false
+    rescue IO::Error | InvalidByteSequenceError
+      false
     end
   end
 
@@ -737,33 +1234,71 @@ class EndpointOptimizer
   # holds more than one such directory. A single-binary module keeps the
   # module as its scope, whatever directory its routes are declared in.
   private def go_program_dir?(dir : String, module_root : String) : Bool
-    programs = @go_program_dirs[module_root] ||= begin
+    return false unless go_main_dirs.includes?(dir)
+    count = @go_program_counts[module_root] ||= go_main_dirs.count { |main_dir| Noir::PathScope.under_normalized_root?(main_dir, module_root) }
+    count > 1
+  end
+
+  @go_main_dirs : Set(String)?
+
+  # Expanded directories of every scanned `package main`. Read off the
+  # detector's file index rather than a glob, so `--exclude-path` and the
+  # walk's pruning (`node_modules`, `.git`) hold here too.
+  private def go_main_dirs : Set(String)
+    @go_main_dirs ||= begin
+      locator = CodeLocator.instance
       found = Set(String).new
-      Dir.glob(File.join(module_root, "**", "*.go")) do |file|
+      locator.files_by_extension(".go").each do |file|
         next if file.ends_with?("_test.go") || file.includes?("/vendor/") || file.includes?("/testdata/")
-        found << File.dirname(file) if go_main_package?(file)
+        dir = File.dirname(locator.expanded_path_for(file))
+        found << dir if !found.includes?(dir) && go_main_package?(file)
       end
       found
     end
-    programs.size > 1 && programs.includes?(Noir::PathScope.expand(dir))
   end
 
+  # The package clause is the first code in a Go file: skip the BOM, line
+  # comments and `/* */` spans above it, however long the license header
+  # runs, within the first `GO_PACKAGE_PROBE_BYTES`. Scrubbed: the cut can
+  # split a character, and PCRE refuses invalid UTF-8.
   private def go_main_package?(file : String) : Bool
-    File.open(file) do |io|
-      # The package clause follows the license header; 4 KB covers one.
-      buffer = Bytes.new(4096)
-      read = io.read(buffer)
-      String.new(buffer[0, read]).matches?(/^package\s+main\b/m)
+    content = CodeLocator.instance.read_source(file) || return false
+    head = Noir::TextFile.byte_window(content, 0, GO_PACKAGE_PROBE_BYTES)
+    in_block = false
+    head.lchop('\uFEFF').each_line do |line|
+      if in_block
+        close = line.index("*/") || next
+        line = line[close + 2..]
+        in_block = false
+      end
+      line = line.lstrip
+      while line.starts_with?("/*")
+        unless close = line.index("*/", 2)
+          in_block = true
+          break
+        end
+        line = line[close + 2..].lstrip
+      end
+      next if in_block || !line.starts_with?("package")
+      clause = line.match(/\Apackage\s+(\w+)/) || next
+      return clause[1] == "main"
     end
+    false
   rescue IO::Error
     false
   end
 
-  # Get allowed HTTP methods. AsyncAPI verbs (`PUBLISH`, `SUBSCRIBE`,
-  # `SEND`, `RECEIVE`) ride along so the optimizer leaves event-driven
-  # endpoints alone — DAST consumers route on these, and downgrading
-  # them to `GET` would collapse publish + subscribe into one row.
-  private def get_allowed_methods : Array(String)
-    ALLOWED_HTTP_METHODS + SYNTHETIC_ENDPOINT_METHODS
+  # Normalize before any route keys are built, including the AI and spec folds.
+  private def normalize_method(endpoint : Endpoint) : Endpoint
+    if endpoint.method.matches?(HTTP_METHOD_TOKEN_RE)
+      endpoint.method = endpoint.method.upcase(:ascii)
+    else
+      @logger.debug_sub "  - Invalid HTTP method #{endpoint.method.inspect} for #{endpoint.url.inspect} (#{endpoint.details.technology || "unknown"})"
+      # A space keeps this label distinct from every possible extension method.
+      endpoint.method = "UNKNOWN METHOD"
+      marks = {"method" => Endpoint::RESOLUTION_UNRESOLVED}
+      endpoint.resolution = endpoint.resolution.try(&.merge(marks)) || marks
+    end
+    endpoint
   end
 end

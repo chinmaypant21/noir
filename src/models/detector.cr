@@ -3,6 +3,8 @@ require "./code_locator"
 require "./skipped_files"
 require "../utils/file_extension"
 require "../utils/text_file"
+require "../utils/json"
+require "../utils/c_comments"
 require "../utils/utils"
 require "json"
 require "yaml"
@@ -169,6 +171,11 @@ class Detector
     false
   end
 
+  # Detectors that resolve other source files need the completed registry.
+  def requires_scan_files? : Bool
+    false
+  end
+
   # Whether the detector can be skipped on subsequent files once it
   # has matched. Defaults to `true` (idempotent — the detector only
   # signals tech presence). Detectors that perform side effects in
@@ -212,16 +219,17 @@ class Detector
   # static set, so cache the compiled patterns process-wide.
   @@gemfile_dependency_res = {} of String => Regex
   @@gemspec_dependency_res = {} of String => Regex
+  @@composer_lock_res = {} of String => Regex
   @@dependency_res_mutex = Mutex.new
 
   # Tolerant matcher for a Gemfile `gem "<name>"` line. Accepts both the
   # bare and parenthesized call forms with arbitrary spacing — `gem 'x'`,
   # `gem "x"`, `gem('x')`, `gem( "x" )` — and a trailing version
-  # constraint, while still requiring the closing quote right after the
-  # name so `gem 'sinatra'` never matches `gem 'sinatra-contrib'`.
+  # constraint, while ignoring `#` comments and requiring the closing quote
+  # right after the name so `gem 'sinatra'` never matches `gem 'sinatra-contrib'`.
   def gemfile_dependency?(file_contents : String, gem_name : String) : Bool
     re = @@dependency_res_mutex.synchronize do
-      @@gemfile_dependency_res[gem_name] ||= /\bgem\s*\(?\s*['"]#{Regex.escape(gem_name)}['"]/
+      @@gemfile_dependency_res[gem_name] ||= /^[^#\n]*\bgem\s*\(?\s*['"]#{Regex.escape(gem_name)}['"]/m
     end
     content_matches?(file_contents, re)
   end
@@ -233,10 +241,12 @@ class Detector
   # `"add_dependency 'sinatra'"` substring markers matched.
   def gemspec_dependency?(file_contents : String, gem_name : String) : Bool
     re = @@dependency_res_mutex.synchronize do
-      @@gemspec_dependency_res[gem_name] ||= /\badd(?:_runtime)?_dependency\s*\(?\s*['"]#{Regex.escape(gem_name)}['"]/
+      @@gemspec_dependency_res[gem_name] ||= /^[^#\n]*\badd(?:_runtime)?_dependency\s*\(?\s*['"]#{Regex.escape(gem_name)}['"]/m
     end
     content_matches?(file_contents, re)
   end
+
+  COMPOSER_DEPENDENCY_SECTIONS = {"require", "require-dev"}
 
   # Whether a `composer.json` / `composer.lock` names `package` (exact,
   # quoted). In a lock file only an installed entry (`"name": "<pkg>"`)
@@ -244,13 +254,133 @@ class Detector
   # `conflict` maps, and `roave/security-advisories` alone lists ~3,000
   # names (`api-platform/core`, `mautic/core-lib`, …) as conflicts, so a
   # bare substring fired API Platform and Mautic on plain Laravel apps.
-  # Composer always writes `"name": "x"` with that exact spacing.
+  # In `composer.json`, only `require` and `require-dev` keys count, not
+  # `conflict`, `suggest`, `replace`, or prose fields.
   def composer_dependency?(filename : String, file_contents : String, package : String) : Bool
+    return false unless file_contents.includes?(package)
+
     if filename.ends_with?("composer.lock")
-      file_contents.includes?(%("name": "#{package}"))
-    else
-      file_contents.includes?(%("#{package}"))
+      re = @@dependency_res_mutex.synchronize do
+        @@composer_lock_res[package] ||= /"name"\s*:\s*"#{Regex.escape(package)}"/
+      end
+      return content_matches?(file_contents, re)
     end
+
+    root = json_any?(file_contents).try(&.as_h?) || return false
+    COMPOSER_DEPENDENCY_SECTIONS.any? do |section|
+      root[section]?.try(&.as_h?).try(&.has_key?(package)) || false
+    end
+  end
+
+  PACKAGE_JSON_DEPENDENCY_SECTIONS = {"dependencies", "devDependencies", "peerDependencies", "optionalDependencies"}
+  TS_SOURCE_EXTENSIONS             = {".ts", ".mts", ".cts", ".tsx"}
+
+  # A `package.json` dependency matching `package_re`, or a non-declaration
+  # TypeScript source file matching `import_re` outside comments (the
+  # TypeScript decorator-framework detectors).
+  def package_json_or_ts_import?(filename : String, file_contents : String, package_re : Regex, import_re : Regex) : Bool
+    if File.basename(filename) == "package.json"
+      return false unless content_matches?(file_contents, package_re)
+      root = json_any?(file_contents).try(&.as_h?) || return false
+      return PACKAGE_JSON_DEPENDENCY_SECTIONS.any? do |section|
+        deps = root[section]?.try(&.as_h?) || next false
+        deps.each_key.any? { |dep| content_matches?(%("#{dep}":), package_re) }
+      end
+    end
+
+    return false if filename.ends_with?(".d.ts") || filename.ends_with?(".d.mts") || filename.ends_with?(".d.cts")
+    return false unless TS_SOURCE_EXTENSIONS.any? { |ext| filename.ends_with?(ext) }
+    return false unless content_matches?(file_contents, import_re)
+    content_matches?(Noir::CComments.strip(file_contents, quotes: %("'), raw_quotes: "`"), import_re)
+  end
+
+  GO_MOD_IGNORED_DIRECTIVES = {"module", "go", "toolchain", "replace", "exclude", "retract", "tool", "ignore"}
+
+  @@go_mod_literal_res = {} of String => Regex
+
+  # Whether `filename` is a `go.mod` naming `marker` on a direct requirement
+  # line (not marked `// indirect` and not inside `module`, `replace`,
+  # `exclude`, `retract`, `tool`, or `ignore` directives).
+  def go_mod_dependency?(filename : String, file_contents : String, marker : String | Regex) : Bool
+    return false unless File.basename(filename) == "go.mod"
+
+    pattern = case marker
+              when Regex
+                marker
+              else
+                @@dependency_res_mutex.synchronize do
+                  @@go_mod_literal_res[marker] ||= /(?:^|[\s"])#{Regex.escape(marker)}(?=$|[\/\s"])/
+                end
+              end
+
+    in_ignored_block = false
+    file_contents.each_line.any? do |raw_line|
+      code, _, comment = raw_line.partition("//")
+      stripped = code.strip
+      next false if stripped.empty?
+
+      if in_ignored_block
+        in_ignored_block = false if stripped.includes?(')')
+        next false
+      end
+
+      first_word = stripped.split(/\s+|\(/, 2).first
+      if GO_MOD_IGNORED_DIRECTIVES.includes?(first_word)
+        in_ignored_block = stripped.includes?('(') && !stripped.includes?(')')
+        next false
+      end
+
+      # cmd/go's own reading: the comment is `indirect` or `indirect; …`.
+      comment = comment.strip
+      next false if comment == "indirect" || comment.starts_with?("indirect;")
+      content_matches?(stripped, pattern)
+    end
+  end
+
+  GO_BUILD_IGNORE_RE = /^\/\/go:build\s+ignore\b/m
+
+  # `go_mod_dependency?`, or a `.go` file that imports `marker`. `go get`
+  # marks a module `// indirect` until `go mod tidy` runs, even one the code
+  # imports, so the import itself also counts. Only an import path counts,
+  # not a comment or a code template naming the module, and not a file the
+  # build leaves out (`_test.go`, `testdata/`, `vendor/`, `//go:build ignore`).
+  def go_dependency?(filename : String, file_contents : String, marker : Regex) : Bool
+    return go_mod_dependency?(filename, file_contents, marker) unless filename.ends_with?(".go")
+    return false unless content_matches?(file_contents, marker)
+    relative = base_relative_path(filename)
+    return false if relative.ends_with?("_test.go")
+    return false if {"testdata/", "vendor/"}.any? { |dir| relative.starts_with?(dir) || relative.includes?("/#{dir}") }
+    return false if file_contents.matches?(GO_BUILD_IGNORE_RE)
+    go_imports?(file_contents, marker)
+  end
+
+  # Walks the import declarations, which Go puts before every other
+  # top-level declaration, so a template string further down never counts.
+  private def go_imports?(file_contents : String, marker : Regex) : Bool
+    in_block = false
+    code = Noir::CComments.strip(file_contents, raw_quotes: "`")
+    code.each_line do |raw|
+      line = raw.strip
+      next if line.empty?
+
+      unless in_block
+        next if line.starts_with?("package ") || line.starts_with?("package\t")
+        break unless go_import_keyword?(line)
+        line = line.lchop("import").lstrip
+        in_block = line.starts_with?('(')
+      end
+
+      return true if (line.includes?('"') || line.includes?('`')) && content_matches?(line, marker)
+      in_block = false if in_block && line.includes?(')')
+    end
+    false
+  end
+
+  private def go_import_keyword?(line : String) : Bool
+    return false unless line.starts_with?("import")
+    return true if line.size == 6
+    ch = line[6]
+    ch.whitespace? || ch == '(' || ch == '"' || ch == '`'
   end
 
   # A document that matched this format's content marker but could not be

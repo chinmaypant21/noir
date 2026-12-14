@@ -39,7 +39,8 @@ module Analyzer::Php
                                        prefix : String,
                                        file_path : String,
                                        include_callee : Bool,
-                                       base_line : Int32 = 1) : Array(Endpoint)
+                                       base_line : Int32 = 1,
+                                       depth : Int32 = 0) : Array(Endpoint)
       endpoints = [] of Endpoint
       route_groups = extract_route_groups(content)
       offsets = Noir::CharOffsets.new(content)
@@ -68,7 +69,7 @@ module Analyzer::Php
 
         details = Details.new(PathInfo.new(file_path, route_line))
         endpoint = Endpoint.new(full_path, method, params, details.dup)
-        attach_route_callees(endpoint, handler_body, file_path, body_start_line) if include_callee
+        attach_handler_callees(endpoint, handler_body, file_path, body_start_line) if include_callee
         endpoints << endpoint
         pos = next_pos
       end
@@ -100,7 +101,7 @@ module Analyzer::Php
 
           details = Details.new(PathInfo.new(file_path, route_line))
           endpoint = Endpoint.new(full_path, http_method, params, details.dup)
-          attach_route_callees(endpoint, handler_body, file_path, body_start_line) if include_callee
+          attach_handler_callees(endpoint, handler_body, file_path, body_start_line) if include_callee
           endpoints << endpoint
         end
         pos = next_pos
@@ -108,10 +109,14 @@ module Analyzer::Php
 
       # 3. Recurse into groups so nested route registrations pick up the
       #    accumulated prefix without the outer pass also emitting them.
-      route_groups.each do |group|
-        new_prefix = group.prefix.empty? ? prefix : build_full_path(prefix, group.prefix)
-        group_base_line = base_line + offsets.line(group.body_start) - 1
-        endpoints.concat(analyze_routes_content(group.body, new_prefix, file_path, include_callee, group_base_line))
+      if depth >= ROUTE_GROUP_MAX_DEPTH
+        record_route_group_depth_skip(file_path) unless route_groups.empty?
+      else
+        route_groups.each do |group|
+          new_prefix = group.prefix.empty? ? prefix : build_full_path(prefix, group.prefix)
+          group_base_line = base_line + offsets.line(group.body_start) - 1
+          endpoints.concat(analyze_routes_content(group.body, new_prefix, file_path, include_callee, group_base_line, depth + 1))
+        end
       end
 
       endpoints
@@ -225,13 +230,6 @@ module Analyzer::Php
 
     private def inside_group_body?(pos : Int32, groups : Array(RouteGroup)) : Bool
       groups.any? { |group| pos >= group.body_start && pos < group.body_end }
-    end
-
-    private def attach_route_callees(endpoint : Endpoint, body : String?, file_path : String, start_line : Int32?)
-      return unless body && start_line
-
-      callees = Noir::PhpCalleeExtractor.callees_for_body(body, file_path, start_line)
-      attach_php_callees(endpoint, callees)
     end
 
     private def extract_methods_from_array(methods_str : String) : Array(String)

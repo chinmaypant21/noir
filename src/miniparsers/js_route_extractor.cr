@@ -1,13 +1,18 @@
+require "../models/file_role"
 require "../models/endpoint"
 require "../miniparsers/js_callee_extractor"
 require "../miniparsers/js_handler_resolver"
 require "../minilexers/js_lexer"
 require "../miniparsers/js_parser"
+require "../miniparsers/import_graph"
 require "../models/code_locator"
 require "../utils/url_path"
 require "../utils/js_literal_scanner"
 require "../analyzer/analyzers/javascript/express_constants"
 require "../utils/text_file"
+require "./ts_class_fields"
+require "./express_middleware"
+require "./express_route_class_mounts"
 
 module Noir
   # JSRouteExtractor provides a unified interface for extracting routes from JavaScript files
@@ -71,11 +76,17 @@ module Noir
                             debug : Bool = false,
                             *,
                             include_callees : Bool = false,
-                            route_callees : Hash(String, Array(JSCalleeExtractor::Entry))? = nil) : Array(Endpoint)
+                            route_callees : Hash(String, Array(JSCalleeExtractor::Entry))? = nil,
+                            unwrap_guards : Bool = false,
+                            resolve_mount_prefixes : Bool = false,
+                            local_mounts : Hash(String, Array(String))? = nil,
+                            middleware : ExpressMiddleware? = nil,
+                            on_routes : Bool = false,
+                            koa_bindings : Bool = false) : Array(Endpoint)
       return [] of Endpoint unless File.exists?(file_path)
 
       begin
-        content = content || Noir::TextFile.read(file_path)
+        content = content || (CodeLocator.instance.read_source(file_path) || "")
 
         # Cheap pre-filter: every shape the JSParser knows about ends
         # in a verb call (`x.get(`, `.post(`, ...), a Fastify/Restify
@@ -84,7 +95,7 @@ module Noir
         # of these — UI components, fixtures, helpers, third-party JS
         # bundles — so a large frontend tree doesn't pay parser cost
         # for files that can't host an endpoint.
-        return [] of Endpoint unless route_call_candidate?(content)
+        return [] of Endpoint unless route_call_candidate?(content) || (on_routes && content.matches?(ON_ROUTE_CALL_PATTERN, options: Noir::TextFile::MATCH_OPTIONS))
         # Skip minified/bundled assets (webpack/rollup/esbuild output,
         # `*.min.js`, generated single-line blobs). They never define
         # hand-written routes, and tokenizing a multi-megabyte bundle is
@@ -113,8 +124,22 @@ module Noir
         # `this.route('GET', '/p')`), so a comment inside a call would hide
         # the literal. Blanking keeps every line and column.
         content = strip_js_comments(content)
-        parser = JSParser.new(content, this_receiver_ok: content_matches?(content, SERVER_EVIDENCE_MARKER))
+        # `${BASE_URL}/items` or `BASE_URL + '/items'`, `BASE_URL` imported
+        # from `./config`.
+        constants = content.includes?("${") || content.includes?('+') || content.matches?(MEMBER_PATH_ARG_RE, options: Noir::TextFile::MATCH_OPTIONS) ? file_string_constants(file_path, content, resolve_mount_prefixes || on_routes) : nil
+        mount_constants = (resolve_mount_prefixes || on_routes) ? (constants || file_string_constants(file_path, content, true)) : nil
+        mount_middleware = resolve_mount_prefixes ? ->(expression : String) { mount_middleware?(expression, content, file_path) } : nil
+        parser = JSParser.new(content, source_path: file_path, this_receiver_ok: content_matches?(content, SERVER_EVIDENCE_MARKER), constants: constants, mount_constants: mount_constants, resolve_mount_prefixes: resolve_mount_prefixes, mount_middleware: mount_middleware, on_routes: on_routes, record_middleware: !middleware.nil?, koa_bindings: koa_bindings)
         route_patterns = parser.parse_routes
+        # Helpers run after extraction and need the same relative local mounts.
+        if resolve_mount_prefixes
+          unread_bindings = parser.router_prefixes.select { |_, prefixes| prefixes.any? { |p| JSMountPrefix.marked?(p) } }
+          unique = unread_bindings.empty? ? Set(String).new : JSMountPrefix.unique_bindings(content, file_path, unread_bindings.keys)
+          unread_bindings.each do |binding, prefixes|
+            next unless unique.includes?(binding)
+            local_mounts.try { |mounts| mounts[binding] = prefixes }
+          end
+        end
 
         if debug && parser.hit_max_iterations?
           STDERR.puts "Warning: Maximum iterations reached in JS parser, parsing may be incomplete"
@@ -145,6 +170,14 @@ module Noir
         lookup_key = Analyzer::Javascript::ExpressConstants.file_key(absolute_file_path)
         # Use all() since routers can be mounted at multiple prefixes
         file_prefixes = locator.all(lookup_key)
+        class_prefixes = [] of Tuple(Array(Range(Int32, Int32)), String, Array(String), Bool)
+        if resolve_mount_prefixes && !locator.all(Analyzer::Javascript::ExpressConstants.class_names_key(absolute_file_path)).empty?
+          ExpressRouteClassMounts.classes(content, file_path, read_sites: true).each do |route_class|
+            key = Analyzer::Javascript::ExpressConstants.class_key(absolute_file_path, route_class.name)
+            prefixes = locator.all(key)
+            class_prefixes << {route_class.sites, key.name, prefixes, route_class.default_router} unless prefixes.empty?
+          end
+        end
 
         offsets = ByteOffsets.new(content)
 
@@ -152,28 +185,20 @@ module Noir
         # Ranges and route positions below are BYTE offsets (see ByteOffsets).
         function_ranges = [] of Tuple(String, Int32, Int32)
         function_names = Set(String).new
-        function_patterns = {
-          /function\s+(\w+)\s*\(/                                       => :function,
-          /(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?function\b/     => :function,
-          /(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?\([^)]*\)\s*=>/ => :arrow,
-          /(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?\w+\s*=>/       => :arrow,
-        }
-        function_patterns.each do |pattern, kind|
+        function_patterns = [
+          /function\s+(\w+)\s*\(/,
+          /(?:const|let|var)\s+(\w+)\s*=\s*(?:async\s+)?function\b/,
+        ]
+        function_patterns.each do |pattern|
           content.scan(pattern) do |m|
             next unless m.size >= 2
             func_name = m[1]
             match_start = m.byte_begin(0)
 
-            open_brace_idx = if kind == :arrow
-                               arrow_idx = content.byte_index("=>", match_start)
-                               next unless arrow_idx
-                               content.byte_index('{', arrow_idx + 2)
-                             else
-                               param_start = content.byte_index('(', match_start)
-                               next unless param_start
-                               param_end = JSLiteralScanner.find_matching_paren_at_byte(content, param_start) || param_start
-                               content.byte_index('{', param_end + 1)
-                             end
+            param_start = content.byte_index('(', match_start)
+            next unless param_start
+            param_end = JSLiteralScanner.find_matching_paren_at_byte(content, param_start) || param_start
+            open_brace_idx = content.byte_index('{', param_end + 1)
 
             next unless open_brace_idx
             close_brace_idx = JSLiteralScanner.find_matching_brace_at_byte(content, open_brace_idx)
@@ -181,6 +206,10 @@ module Noir
             function_ranges << {func_name, open_brace_idx, close_brace_idx}
             function_names.add(func_name)
           end
+        end
+        arrow_function_ranges(content, file_path).each do |range|
+          function_ranges << range
+          function_names.add(range[0])
         end
 
         # Build internal mount relationships: parent function -> child function with prefix
@@ -217,7 +246,7 @@ module Noir
         # the prefix directly to routes whose start position falls inside.
         anonymous_register_ranges = [] of Tuple(Int32, Int32, String)
         anonymous_register_patterns = [
-          /\b\w+\.register\s*\(\s*(?:async\s+)?function\s*\([^)]*\)\s*\{/,
+          /\b\w+\.register\s*\(\s*(?:async\s+)?function\s*[\w$]*\s*\([^)]*\)\s*\{/,
           /\b\w+\.register\s*\(\s*(?:async\s+)?\([^)]*\)\s*=>\s*\{/,
           /\b\w+\.register\s*\(\s*(?:async\s+)?\w+\s*=>\s*\{/,
         ]
@@ -266,7 +295,8 @@ module Noir
         # Routers imported by name: prefixes recorded under the exported
         # name apply to routes registered on the local binding.
         prefixes_by_binding = Hash(String, Array(String)).new
-        export_bindings(content).each do |local, exported_names|
+        exports = export_bindings(content)
+        exports.each do |local, exported_names|
           list = exported_names.flat_map do |exported|
             locator.all(Analyzer::Javascript::ExpressConstants.function_key(absolute_file_path, exported))
           end.uniq!.reject!(&.empty?)
@@ -295,8 +325,27 @@ module Noir
         end
 
         endpoints = [] of Endpoint
+        # How many registrations in this file each last argument ends, for
+        # telling a shared renderer from a route's own handler; counted on
+        # first need.
+        last_step_counts = [] of Hash(String, Int32)
+        count_last_steps = Proc(Hash(String, Int32)).new do
+          if last_step_counts.empty?
+            tally = Hash(String, Int32).new(0)
+            route_patterns.each do |pat|
+              pat_start = pat.start_pos >= 0 ? offsets.byte(pat.start_pos) : -1
+              route_arguments(content, pat_start).last?.try { |last| tally[last.strip] += 1 }
+            end
+            last_step_counts << tally
+          end
+          last_step_counts[0]
+        end
+        default_export = if resolve_mount_prefixes && !file_prefixes.empty?
+                           content.match(/^[ \t]*(?:module\.exports\s*=|export\s+default)\s*([\w$]+)[ \t]*;?[ \t]*$/m).try(&.[1])
+                         end
         route_patterns.each do |pattern|
           start_byte = pattern.start_pos >= 0 ? offsets.byte(pattern.start_pos) : -1
+          owner_keys = [lookup_key.name] if middleware
           # Apply cross-file router prefix if present (function-scoped first)
           prefixes = [] of String
           if start_byte >= 0
@@ -310,10 +359,26 @@ module Noir
             end
             containing_functions.sort_by! { |_, span| span }
 
+            # koa-router: a router handed to a helper (`registerBilling(bill)`)
+            # serves the helper's routes on that parameter (or a router
+            # mounted on it) under the argument's prefixes.
+            if koa_bindings
+              containing_functions.each do |func_name, _|
+                bound = ->(name : String) { locator.all(Analyzer::Javascript::ExpressConstants.param_key(absolute_file_path, func_name, name)).reject(&.empty?) }
+                root = bound.call(pattern.receiver).empty? ? parser.nearest_ancestor(pattern.receiver) { |name| !bound.call(name).empty? } : pattern.receiver
+                if root
+                  prefixes = bound.call(root)
+                  break
+                end
+              end
+            end
+
             # Walk outward through enclosing functions until we find one with prefixes
             containing_functions.each do |func_name, _|
+              break unless prefixes.empty?
               func_prefixes = prefixes_by_function[func_name]
               unless func_prefixes.empty?
+                owner_keys = [Analyzer::Javascript::ExpressConstants.function_key(absolute_file_path, func_name).name] if middleware
                 prefixes = func_prefixes
                 break
               end
@@ -348,10 +413,20 @@ module Noir
               # part (`/comfy`) into the route's own path.
               if root = parser.nearest_ancestor(receiver[1]) { |name| prefixes_by_binding.has_key?(name) }
                 prefixes = prefixes_by_binding[root]
+                owner_keys = exports[root].map { |name| Analyzer::Javascript::ExpressConstants.function_key(absolute_file_path, name).name } if middleware
               end
             end
           end
-          if prefixes.empty? && !file_prefixes.empty?
+          if class_mount = class_prefixes.find { |sites, _, _, _| sites.any?(&.includes?(start_byte)) }
+            prefixes = prefixes | class_mount[2]
+            prefixes |= file_prefixes if class_mount[3]
+            owner_keys = [class_mount[1]] if middleware
+          end
+          # An unplaced router may be mounted outside this scan. Keep its
+          # own path, without borrowing a sibling router's file mount.
+          registration_unknown = resolve_mount_prefixes && prefixes.empty? &&
+                                 parser.unmounted_express_router?(pattern.receiver, !file_prefixes.empty?, default_export)
+          if prefixes.empty? && !file_prefixes.empty? && !registration_unknown
             prefixes = file_prefixes
           end
           prefixes = [""] if prefixes.empty?
@@ -360,34 +435,63 @@ module Noir
           normalized_method = normalize_http_method(pattern.method)
 
           line_number = start_byte >= 0 ? offsets.line(start_byte) : 1
-          route_details = Details.new(PathInfo.new(file_path, line_number))
+          if middleware
+            route_steps = route_arguments(content, start_byte)
+            route_steps.shift? unless pattern.pathless?
+            local_prefix = parser.router_prefixes[pattern.receiver]?.try &.find do |candidate|
+              JSMountPrefix.join(candidate, pattern.raw_path) == pattern.path
+            end
+            if local_prefix && (sites = parser.local_chains[{pattern.receiver, local_prefix}]?)
+              local_frames = sites.map do |site|
+                at = offsets.byte(site.start_pos)
+                args = route_arguments(content, at).skip(1)
+                use = ExpressMiddleware::Use.new(absolute_file_path, site.receiver, at, site.prefix, args)
+                ExpressMiddleware::Frame.new(use, site.parent_prefix, use.before_child(site.child))
+              end
+            end
+          end
 
           # Body/query/header/... params from the handler, read once per
           # route rather than once per prefix and expanded method.
           context = Endpoint.new("", "")
-          extract_params_from_context(offsets, pattern, context)
-          handler = named_handler(content, start_byte, file_path)
+          extract_params_from_context(offsets, pattern, context, file_path)
+          step = handler_step(content, start_byte, file_path, offsets, unwrap_guards, count_last_steps)
+          handler = step ? named_handler(step[0], content, file_path, unwrap_guards, reference_offset: pattern.start_pos) : nil
           handler_facts = handler ? handler_definition_facts(handler, include_callees) : nil
-          handler = nil if handler_facts.try(&.guard)
+          handler = nil unless step.nil? || serves?(handler_facts, before_renderer: step[3])
+          handler ||= step ? inline_handler(step[0], step[1], content, file_path, unwrap_guards) : nil
           # Only a route that has a handler, named or inline: a guard-only
           # registration (`app.put('/x', security.denyAll())`) has none for
           # its steps to feed.
-          chain_callees = if include_callees
+          chain_callees = if include_callees && step
                             route_args = route_arguments(content, start_byte)
-                            if (handler && handler_facts) || route_args.last?.try(&.matches?(INLINE_CLOSURE_START_RE))
-                              chain_step_callees(route_args[0...-1], content, file_path)
+                            if (handler && handler_facts) || (handler && handler.name == "closure") || route_args.last?.try(&.matches?(INLINE_CLOSURE_START_RE))
+                              chain_step_callees(route_args[0...step[2]], content, file_path)
                             end
                           end
 
+          # A middleware-only `.all` (`router.all(['/apps', '/apps/*'], requireStaff)`)
+          # serves nothing. Expanding it mints seven routes per path. An
+          # unresolved name has no facts and stays: unknown steps are routes.
+          next if normalized_method == "ALL" && handler.nil? && handler_facts
+
           # Handle router.all by expanding to all HTTP methods
           prefixes.each do |prefix|
-            path_with_prefix = prefix.empty? ? pattern.path : URLPath.join(prefix, pattern.path)
+            path_with_prefix = prefix.empty? ? pattern.path : JSMountPrefix.join(prefix, pattern.path)
             path_with_prefix = "/" if path_with_prefix.empty?
 
+            location = PathInfo.new(file_path, line_number)
+            if middleware && route_steps && owner_keys
+              base = local_prefix ? JSMountPrefix.join(prefix, local_prefix) : prefix
+              location.route_middleware = middleware.chain(absolute_file_path, pattern.receiver, start_byte, base, prefix, owner_keys, path_with_prefix, route_steps, local_frames: local_frames)
+            end
+            route_details = Details.new(location)
             if normalized_method == "ALL"
               all_methods = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
               all_methods.each do |method|
                 endpoint = Endpoint.new(path_with_prefix, method, route_details)
+                endpoint.kind = "regex" if pattern.regex?
+                endpoint.mark_resolution("registration") if registration_unknown
 
                 # Add path parameters detected in the URL
                 pattern.params.each do |param|
@@ -400,10 +504,12 @@ module Noir
                 apply_handler_facts(endpoint, handler_facts)
                 push_callees(endpoint, chain_callees)
 
-                endpoints << endpoint
+                endpoints << JSMountPrefix.finish(endpoint)
               end
             else
               endpoint = Endpoint.new(path_with_prefix, normalized_method, route_details)
+              endpoint.kind = "regex" if pattern.regex?
+              endpoint.mark_resolution("registration") if registration_unknown
 
               # Add path parameters detected in the URL
               pattern.params.each do |param|
@@ -416,14 +522,16 @@ module Noir
               apply_handler_facts(endpoint, handler_facts)
               push_callees(endpoint, chain_callees)
 
-              endpoints << endpoint
+              endpoints << JSMountPrefix.finish(endpoint)
             end
           end
         end
 
         endpoints
-      rescue
-        # If parser fails, return empty array
+      rescue e
+        # A parser failure costs the file its routes; say so, or the loss
+        # looks like a file with none.
+        STDERR.puts "Route extraction failed for #{file_path}: #{e.message}" if debug
         [] of Endpoint
       end
     end
@@ -434,8 +542,11 @@ module Noir
     # `.route(`, plus Express-style mounts `.use(` which feed into the
     # cross-file router prefix table). Matching is millions of times
     # cheaper than tokenizing the file.
+    # Hono's `app.on('GET', '/path', handler)`, read only for `on_routes`:
+    # `.on(` is every event listener in a JavaScript tree.
+    ON_ROUTE_CALL_PATTERN       = /\.(?:\s|\n|\r)*on(?:\s|\n|\r)*\(/
     BRACKET_ROUTE_CALL_PATTERN  = /\[\s*['"](?:get|post|put|delete|del|patch|options|head|all|query)['"]\s*\]\s*\(/i
-    FLEXIBLE_ROUTE_CALL_PATTERN = /\.(?:\s|\n|\r)*(?:get|post|put|delete|del|patch|options|head|all|query|route|register|use)(?:\s|\n|\r)*\(/i
+    FLEXIBLE_ROUTE_CALL_PATTERN = /\.(?:\s|\n|\r)*(?:get|post|put|delete|del|patch|options|head|all|query|route|register|use)(?:\s|\n|\r)*[(<]/i
 
     # A 22-literal `includes?` pre-pass used to run ahead of these two
     # patterns (`".get("`, `".get ("`, ... for each verb). Every one of
@@ -443,6 +554,9 @@ module Noir
     # `FLEXIBLE_ROUTE_CALL_PATTERN` already matches with zero or one
     # whitespace character — so the pre-pass could never change the
     # result, and each miss cost 22 Rabin-Karp walks of the whole file.
+    # `app.get(ROUTES.users, …)`: a path read off an object constant.
+    MEMBER_PATH_ARG_RE = /\.\s*(?:get|post|put|delete|del|patch|options|head|all|query)\s*\(\s*[A-Za-z_$][\w$]*\s*\.\s*[A-Za-z_$]/i
+
     def self.route_call_candidate?(content : String) : Bool
       content.matches?(BRACKET_ROUTE_CALL_PATTERN, options: Noir::TextFile::MATCH_OPTIONS) ||
         content.matches?(FLEXIBLE_ROUTE_CALL_PATTERN, options: Noir::TextFile::MATCH_OPTIONS)
@@ -922,6 +1036,9 @@ module Noir
     CLIENT_SIDE_FRAMEWORK_MARKER = Regex.union(CLIENT_SIDE_FRAMEWORK_MARKERS)
     HTTP_SERVER_LIBRARY_MARKER   = Regex.union(HTTP_SERVER_LIBRARY_MARKERS)
 
+    NAMED_TEST = FileRole::Convention.new(:test, path: STRICT_TEST_PATH_MARKER, name: TEST_STUB_FILENAME_MARKER)
+    TEST_SUITE = FileRole::Convention.new(:test, path: TEST_DIR_MARKER, name: UNDERSCORE_TEST_FILENAME_MARKER, content: TEST_SUITE_MARKER)
+
     # Every marker below names a directory *inside the project*
     # (`__tests__/`, `dist/`, `vendor/`, `public/`, ...), so they are
     # matched on the scan-base-relative path. Matched on the absolute
@@ -933,7 +1050,7 @@ module Noir
                              include_client_frameworks : Bool = true) : Bool
       relative_path = CodeLocator.instance.base_relative(file_path)
       basename = File.basename(file_path)
-      return true if test_file?(basename, relative_path, content)
+      return true if FileRole.classify(relative_path, NAMED_TEST, TEST_SUITE, filename: basename, content: content).test?
       has_library = content_matches?(content, TEST_STUB_LIBRARY_MARKER) ||
                     (include_client_frameworks && content_matches?(content, CLIENT_SIDE_FRAMEWORK_MARKER))
       if basename.matches?(HYPHEN_TEST_FILENAME_MARKER)
@@ -952,19 +1069,11 @@ module Noir
     # use this instead of `test_stub_only?`, which would let any server
     # import keep a test's routes and drop real routes beside axios/react.
     def self.test_file?(file_path : String, content : String) : Bool
-      test_file?(File.basename(file_path), CodeLocator.instance.base_relative(file_path), content)
+      FileRole.classify(CodeLocator.instance.base_relative(file_path), NAMED_TEST, TEST_SUITE, filename: file_path, content: content).test?
     end
 
-    private def self.test_file?(basename : String, relative_path : String, content : String) : Bool
-      return true if test_named_or_in_test_tree?(basename, relative_path)
-      return false unless relative_path.matches?(TEST_DIR_MARKER) || basename.matches?(UNDERSCORE_TEST_FILENAME_MARKER)
-      content_matches?(content, TEST_SUITE_MARKER)
-    end
-
-    # The content-free half of `test_file?`: a test by its name
-    # (`*.test.*`, `*.spec.*`, ...) or inside a dedicated test tree
-    # (`__tests__/`, `e2e/`, ...). Shared with `JavascriptEngine#js_test_file?`,
-    # which has to decide before it reads the file.
+    # The Koa auth tagger passes its original file path here. Preserve that
+    # legacy scope until its checkout-dependent behavior can change separately.
     def self.test_named_or_in_test_tree?(basename : String, relative_path : String) : Bool
       basename.matches?(TEST_STUB_FILENAME_MARKER) || relative_path.matches?(STRICT_TEST_PATH_MARKER)
     end
@@ -1155,21 +1264,128 @@ module Noir
       File.basename(file_path).matches?(TRPC_NEXT_MOUNT_BASENAME) && content.includes?("createNextApiHandler")
     end
 
-    # The route's last argument resolved to a definition when it is a
-    # plain reference (`login`, `users.create`, `auth()`); nil for an
-    # inline closure. `start_byte` is the route call's byte offset: byte
-    # arithmetic to the closing paren, so a non-ASCII file costs O(args)
-    # per route rather than O(file).
-    def self.named_handler(content : String, start_byte : Int32, file_path : String) : Handler?
-      args = route_arguments(content, start_byte)
-      # A `route('/x').get(h)` link carries only the handler; a plain
-      # `app.get('/x')` has only the path, which no reference regex accepts.
-      return if args.empty?
-      Noir::JSHandlerResolver.resolve(args.last, content, file_path)
+    # The handler step (`handler_step`) resolved to a definition when it is a
+    # plain reference (`login`, `users.create`, `auth()`), possibly in a
+    # transparent wrapper (`asyncHandler(login)`); nil for an inline closure.
+    # `unwrap_guards`: the caller's auth tagger reports a refusing wrapper
+    # (`withAuth(list)`) as the guard, so the handler is what it wraps.
+    def self.named_handler(step : String, content : String, file_path : String, unwrap_guards : Bool = false, *, reference_offset : Int32? = nil) : Handler?
+      Noir::JSHandlerResolver.resolve(step, content, file_path, unwrap_guards, reference_offset: reference_offset)
     rescue
       # Best-effort field: a resolver error must not cost the route — the
       # per-file isolation above this would drop every route in the file.
       nil
+    end
+
+    # A pathless mount can put a known handler before the router.
+    def self.mount_middleware?(expression : String, content : String, file_path : String) : Bool
+      return true if JSMountPrefix.middleware?(expression, content)
+      handler = named_handler(expression, content, file_path)
+      facts = handler.try { |h| handler_definition_facts(h, false) }
+      # An unresolved external middleware argument can also represent a runtime path.
+      !!(facts && (facts.responds || facts.guard || facts.passes_on || facts.writes_locals))
+    end
+
+    # A function literal: `function`, `x =>`, or a parameter list then `=>`
+    # (`async (ctx: Context<{ id: string }>) => …`). `(a || b)` is not one.
+    INLINE_FUNCTION_RE = /\A\s*(?:async\s+)?(?:function\b|[A-Za-z_$][\w$]*\s*=>|\([^()]*(?:\([^()]*\)[^()]*)*\)\s*(?::[^=]*)?=>)/
+
+    # The closure written inline as the handler step (`router.get('/x',
+    # auth(), async (ctx) => {…})`, or inside a transparent wrapper:
+    # `asyncHandler(async (req, res) => {…})`) has no name to resolve; it is
+    # the handler, at the line it starts on.
+    def self.inline_handler(step : String, line : Int32, content : String, file_path : String, unwrap_guards : Bool = false) : Handler?
+      arg = step
+      3.times do
+        inner = Noir::JSHandlerResolver.unwrap(arg, content, file_path, unwrap_guards) || break
+        line += arg[0, inner[1]].count('\n')
+        arg = inner[0]
+      end
+      return if !arg.matches?(INLINE_FUNCTION_RE) || arg.matches?(ERROR_HANDLER_SIGNATURE_RE)
+      Handler.new("closure", file_path, line)
+    rescue
+      nil
+    end
+
+    LOCALS_READ_RE  = /\b(?:res|response)\s*\.\s*locals\b/
+    LOCALS_WRITE_RE = /\b(?:res|response)\s*\.\s*locals\s*(?:\.\s*[\w$]+|\[[^\]]+\])?\s*=(?!=)/
+
+    # The route argument that serves the request, as {source, line it starts
+    # on, index, whether it precedes the renderer}: the last one, unless the last one is a shared renderer
+    # (`router.get('/', load, respond)`: `respond` sends whatever the step
+    # before it left on `res.locals`, and ends many registrations). Then it
+    # is the step before it, when that step is the route's own work: an
+    # inline closure, or a definition that writes `res.locals`, that calls
+    # `next()` and is not a guard. A pass-through like `noCache` is not.
+    def self.handler_step(content : String, start_byte : Int32, file_path : String, offsets : ByteOffsets,
+                          unwrap_guards : Bool = false, last_step_counts : Proc(Hash(String, Int32))? = nil) : Tuple(String, Int32, Int32, Bool)?
+      return if start_byte < 0
+      open_paren = content.byte_index('(', start_byte) || return
+      close_paren = JSLiteralScanner.find_matching_paren_at_byte(content, open_paren) || return
+      args_slice = content.byte_slice(open_paren + 1, close_paren - open_paren - 1)
+      # A trailing comma (`asyncHandler(…),\n)`) leaves an empty last span.
+      spans = Noir::TopLevelSplit.split_spans(args_slice, ',', Noir::TopLevelSplit::Rules::JS_POSITIONAL_ARGS, 0, args_slice.size).reject(&.[0].blank?)
+      return if spans.empty?
+      idx = spans.size - 1
+      if idx >= 2 && last_step_counts && shared_renderer?(spans[idx][0].strip, content, file_path, last_step_counts) &&
+         prepares_for_renderer?(spans[idx - 1][0], content, file_path, unwrap_guards)
+        idx -= 1
+      end
+      arg, pos = spans[idx]
+      leading = arg.size - arg.lstrip.size
+      step = arg.strip
+      if property = options_handler(step)
+        step = property[0]
+        leading += property[1]
+      end
+      {step, offsets.line(open_paren) + args_slice[0, pos + leading].count('\n'), idx, idx < spans.size - 1}
+    rescue
+      nil
+    end
+
+    OPTIONS_HANDLER_RE        = /\Ahandler\s*:\s*/
+    OPTIONS_HANDLER_METHOD_RE = /\A(async\s+)?handler\s*(?=\()/
+
+    # The handler an options object declares, as {source, char offset in
+    # `object`}: Fastify's full declaration `fastify.route({ method, url,
+    # handler: users.show })` and `fastify.get(url, { schema, handler })`.
+    # A method (`async handler(request, reply) {…}`) reads as the function
+    # expression it is.
+    def self.options_handler(object : String) : Tuple(String, Int32)?
+      return unless object.starts_with?('{')
+      close = JSLiteralScanner.find_matching_brace(object, 0) || return
+      Noir::TopLevelSplit.split_spans(object, ',', Noir::TopLevelSplit::Rules::JS_POSITIONAL_ARGS, 1, close).each do |entry, at|
+        entry = entry.strip
+        if entry == "handler"
+          return {entry, at}
+        elsif value = entry.match(OPTIONS_HANDLER_RE)
+          return {entry[value.end(0)..], at + value.end(0)}
+        elsif method = entry.match(OPTIONS_HANDLER_METHOD_RE)
+          return {"#{method[1]?}function #{entry[method.end(0)..]}", at}
+        end
+      end
+      nil
+    end
+
+    # A named step that responds with `res.locals` and is the last argument
+    # of at least two route registrations in this file.
+    private def self.shared_renderer?(step : String, content : String, file_path : String, last_step_counts : Proc(Hash(String, Int32))) : Bool
+      return false unless step.matches?(/\A[A-Za-z_$][\w$.]*\z/)
+      handler = Noir::JSHandlerResolver.resolve(step, content, file_path) || return false
+      return false unless handler_definition_facts(handler, false).try(&.renders_locals)
+      last_step_counts.call[step] >= 2
+    end
+
+    private def self.prepares_for_renderer?(step : String, content : String, file_path : String, unwrap_guards : Bool) : Bool
+      body = step
+      3.times do
+        inner = Noir::JSHandlerResolver.unwrap(body, content, file_path, unwrap_guards) || break
+        body = inner[0]
+      end
+      return body.matches?(BARE_NEXT_RE) && !guard_definition?(body) if body.matches?(INLINE_FUNCTION_RE)
+      handler = Noir::JSHandlerResolver.resolve(step, content, file_path, unwrap_guards) || return false
+      facts = handler_definition_facts(handler, false) || return false
+      facts.passes_on && facts.writes_locals && !facts.guard
     end
 
     def self.route_arguments(content : String, start_byte : Int32) : Array(String)
@@ -1177,7 +1393,7 @@ module Noir
       open_paren = content.byte_index('(', start_byte) || return [] of String
       close_paren = JSLiteralScanner.find_matching_paren_at_byte(content, open_paren) || return [] of String
       args_slice = content.byte_slice(open_paren + 1, close_paren - open_paren - 1)
-      Noir::TopLevelSplit.split_spans(args_slice, ',', Noir::TopLevelSplit::Rules::JS_POSITIONAL_ARGS, 0, args_slice.size).map(&.[0])
+      Noir::TopLevelSplit.split_spans(args_slice, ',', Noir::TopLevelSplit::Rules::JS_POSITIONAL_ARGS, 0, args_slice.size).map(&.[0]).reject(&.blank?)
     end
 
     # Callees of the route-specific steps before the handler. In Express's
@@ -1209,9 +1425,10 @@ module Noir
     # `responds` says the body answers the request itself (sends and never
     # calls bare `next()`), which is what tells a path-mounted handler from
     # a path-mounted guard.
-    record HandlerFacts, params : Array(Param), callees : Array(JSCalleeExtractor::Entry), responds : Bool, guard : Bool = false
+    record HandlerFacts, params : Array(Param), callees : Array(JSCalleeExtractor::Entry), responds : Bool, guard : Bool = false,
+      renders_locals : Bool = false, passes_on : Bool = false, writes_locals : Bool = false, sends : Bool = true
 
-    RESPONDS_RE  = /\b(?:res|response|reply)\s*(?:\.status\s*\([^)]*\)\s*)?\.(?:send|sendFile|sendfile|json|jsonp|render|end|redirect|download|write)\s*\(/
+    RESPONDS_RE  = /\b(?:res|response|reply)\s*(?:\.status\s*\([^)]*\)\s*)?\.(?:send|sendStatus|sendFile|sendfile|json|jsonp|render|end|redirect|download|write)\s*\(/
     BARE_NEXT_RE = /\bnext\s*\(\s*\)/
     # A router factory (`module.exports = () => { router.get('/:id', …);
     # return router }`) sends inside the routes it registers; it is a
@@ -1231,14 +1448,57 @@ module Noir
 
     Noir::ExtractionResultCache.register_clearer do
       @@handler_facts_mutex.synchronize { @@handler_facts.clear }
+      @@stripped_sources_mutex.synchronize { @@stripped_sources.clear }
+      @@comment_masks_mutex.synchronize { @@comment_masks.clear }
+      @@exported_constants_mutex.synchronize { @@exported_constants.clear }
+    end
+
+    # Comment-stripped definition files: many handlers live in, and hand
+    # their request to, the same few modules.
+    @@stripped_sources = Hash(String, String).new
+    @@stripped_sources_mutex = Mutex.new
+
+    private def self.stripped_source(path : String) : String
+      if hit = @@stripped_sources_mutex.synchronize { @@stripped_sources[path]? }
+        return hit
+      end
+      text = strip_js_comments((CodeLocator.instance.read_source(path) || ""))
+      @@stripped_sources_mutex.synchronize { ExtractionResultCache.store_capped(@@stripped_sources, path, text, 512) }
+    end
+
+    # Whether the `(req, res, next)` definition at `line` does anything with
+    # its response besides `res.locals`: sends, sets, or hands it to a
+    # function that answers (`helpers.formatApiResponse(200, res)`). A shape
+    # without a response parameter (Koa's `(ctx, next)`) is taken to.
+    private def self.touches_response?(body : String, content : String, line : Int32) : Bool
+      params = definition_params(content, line)
+      response = params[1]? if params && params.size >= 3
+      return true if response.nil? || response.empty?
+      return true if body.matches?(/(?<![\w$.])#{Regex.escape(response)}\b(?!\s*\.\s*locals\b)/)
+      # `req.res.json(item)`, or `reply(req, item)` answering through the request.
+      request = params.try(&.first?) || ""
+      return false if request.empty?
+      req = Regex.escape(request)
+      body.matches?(/(?<![\w$.])#{req}\s*\.\s*res\b|(?<![\w$.])(?!next\b)[A-Za-z_$][\w$.]*\s*\((?:[^()]*,)?\s*#{req}\s*[,)]/)
+    end
+
+    # Whether a resolved step serves the request: not a guard, and not a
+    # pass-through that only calls `next()` (`router.all('/api/*',
+    # prepareAPI)` registers no handler). Unknown facts keep the step.
+    # The step before a shared renderer (`handler_step`) passes on by design.
+    def self.serves?(facts : HandlerFacts?, before_renderer : Bool = false) : Bool
+      return true unless facts
+      return false if facts.guard
+      before_renderer || !(facts.passes_on && !facts.sends)
     end
 
     def self.handler_definition_facts(handler : Handler, include_callees : Bool) : HandlerFacts?
       path = handler.path || return
       line = handler.line || return
-      key = ExtractionResultCache.key(path, "js_handler_facts", line.to_s, include_callees ? "callees" : "")
+      fn = handler.as?(JSHandlerResolver::ExportedFunction).try(&.definition)
+      key = ExtractionResultCache.key(path, "js_handler_facts", line.to_s, fn.try(&.hash).to_s, include_callees ? "callees" : "")
       ExtractionResultCache.fetch(@@handler_facts, key, @@handler_facts_mutex) do
-        read_handler_facts(path, line, include_callees)
+        read_handler_facts(path, line, fn, include_callees)
       end
     rescue
       # Same contract as `named_handler`: never cost the route.
@@ -1286,8 +1546,7 @@ module Noir
       extract_path_params(stripped, context)
 
       callees = if include_callees
-                  language = path.matches?(/\.[mc]?tsx?\z/) ? :typescript : :javascript
-                  JSCalleeExtractor.callees_for_function_body(body, path, line, language: language)
+                  JSCalleeExtractor.callees_for_function_body(body, path, line)
                 else
                   [] of JSCalleeExtractor::Entry
                 end
@@ -1298,8 +1557,21 @@ module Noir
 
     def self.apply_handler_facts(endpoint : Endpoint, facts : HandlerFacts?)
       return unless facts
-      facts.params.each { |param| endpoint.push_param(param) }
+      facts.params.each do |param|
+        # A handler shared by several routes reads every route's params
+        # (`renderShare` reads `ctx.params.documentSlug` for `/s/:shareId`
+        # too); a path param this route's template does not bind is never set.
+        next if param.param_type == "path" && !route_binds_path_param?(endpoint.url, param.name)
+        endpoint.push_param(param)
+      end
       push_callees(endpoint, facts.callees)
+    end
+
+    # `:name`, `{name}`, `{*name}`, `*name`; a regex route (`(`) may bind
+    # anything, so it keeps every param.
+    private def self.route_binds_path_param?(url : String, name : String) : Bool
+      return true if url.includes?('(')
+      url.includes?(":#{name}") || url.includes?("{#{name}") || url.includes?("*#{name}")
     end
 
     def self.push_callees(endpoint : Endpoint, callees : Array(JSCalleeExtractor::Entry)?)
@@ -1312,19 +1584,47 @@ module Noir
       body.matches?(GUARD_REFUSAL_RE) && !body.gsub(GUARD_REFUSAL_RE, "").matches?(RESPONDS_RE)
     end
 
-    private def self.read_handler_facts(path : String, line : Int32, include_callees : Bool) : HandlerFacts
-      content = strip_js_comments(TextFile.read(path))
+    private def self.read_handler_facts(path : String, line : Int32, fn : JSHandlerTable::Fn?, include_callees : Bool) : HandlerFacts
+      content = stripped_source(path)
       line_start = 0
       (line - 1).times do
         line_start = (content.byte_index('\n', line_start) || return empty_handler_facts) + 1
       end
       line_end = content.byte_index('\n', line_start) || content.bytesize
+      if fn
+        body = strip_js_comments(fn.body)
+        signature_and_body = "(#{strip_js_comments(fn.params)}) => #{body}"
+      else
+        body, signature_and_body = handler_text_at_line(content, line_start, line_end)
+      end
+
+      context = Endpoint.new("", "")
+      extract_body_params(signature_and_body, context)
+      extract_query_params(signature_and_body, context)
+      extract_header_params(signature_and_body, context)
+      extract_cookie_params(signature_and_body, context)
+      extract_path_params(signature_and_body, context)
+
+      guard = guard_definition?(body)
+      request_callee_reads(body, content, path, line, context) unless guard
+      callees = if include_callees && !guard
+                  JSCalleeExtractor.callees_for_function_body(body, path, fn.try(&.body_line) || line)
+                else
+                  [] of JSCalleeExtractor::Entry
+                end
+      responds = body.matches?(RESPONDS_RE) && !body.matches?(BARE_NEXT_RE) && !body.matches?(ROUTER_BODY_RE) && !guard
+      renders_locals = body.matches?(RESPONDS_RE) && body.matches?(LOCALS_READ_RE)
+      HandlerFacts.new(context.params, callees, responds, guard, renders_locals, body.matches?(BARE_NEXT_RE), body.matches?(LOCALS_WRITE_RE),
+        touches_response?(body, fn ? signature_and_body : content, fn ? 1 : line))
+    end
+
+    private def self.handler_text_at_line(content : String, line_start : Int32, line_end : Int32) : Tuple(String, String)
       # The body brace is the one after the last `=>` on the line (or after
       # a `function` signature's closing `)`), so destructured parameters
       # `({ query })` and `Request<{ id: string }>` annotations are not
       # mistaken for the function body.
-      # ponytail: a brace on a later line (a signature that wraps) and a
-      # concise arrow (`= () => expressJwt(...)`) yield the definition line only.
+      # Wrapped signatures with a later opening brace, and concise arrow functions, contribute only
+      # their definition line.
       brace_from = line_start
       while (arrow = content.byte_index("=>", brace_from)) && arrow < line_end
         brace_from = arrow + 2
@@ -1357,22 +1657,174 @@ module Noir
         signature_and_body = body
       end
 
-      context = Endpoint.new("", "")
-      extract_body_params(signature_and_body, context)
-      extract_query_params(signature_and_body, context)
-      extract_header_params(signature_and_body, context)
-      extract_cookie_params(signature_and_body, context)
-      extract_path_params(signature_and_body, context)
+      {body, signature_and_body}
+    end
 
-      guard = guard_definition?(body)
-      callees = if include_callees && !guard
-                  language = path.matches?(/\.[mc]?tsx?\z/) ? :typescript : :javascript
-                  JSCalleeExtractor.callees_for_function_body(body, path, line, language: language)
-                else
-                  [] of JSCalleeExtractor::Entry
-                end
-      responds = body.matches?(RESPONDS_RE) && !body.matches?(BARE_NEXT_RE) && !body.matches?(ROUTER_BODY_RE) && !guard
-      HandlerFacts.new(context.params, callees, responds, guard)
+    REQUEST_CALL_RE       = /(?<![\w$.])((?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*)\s*\(/
+    NOT_A_CALLEE_RE       = /\A(?:if|for|while|switch|catch|function|async|return|typeof|await|new|next|super)\z|\A(?:res|response)\./
+    MAX_REQUEST_CALLEES   = 12
+    REQUEST_RECEIVER_NAME = /\A(?:req|request)\z/
+
+    # What the functions a handler hands its request to read off it: `const
+    # { uid } = await getUidFromToken(req, res)` reads `req.query.uid` in
+    # `getUidFromToken`. One hop, definitions in the scan only, and only a
+    # call that passes the request object itself (`fire('x', { req })` hands
+    # over a record, `get(req.params.id)` a value).
+    private def self.request_callee_reads(body : String, content : String, path : String, line : Int32, context : Endpoint)
+      followed = 0
+      # A dispatcher calls the same helper from many branches
+      # (`errorForbidden(req, res)`); each is read once.
+      seen = Set(String).new
+      body.scan(REQUEST_CALL_RE) do |m|
+        break if followed >= MAX_REQUEST_CALLEES
+        callee = m[1].gsub(/\s+/, "")
+        next if callee.matches?(NOT_A_CALLEE_RE)
+        next if seen.includes?(callee)
+        open = m.end(0) - 1
+        close = JSLiteralScanner.find_matching_paren(body, open) || next
+        args = TopLevelSplit.split(body[open + 1...close], ',', TopLevelSplit::Rules::JS_POSITIONAL_ARGS).map(&.strip)
+        position = args.index(&.matches?(REQUEST_RECEIVER_NAME)) || next
+        seen << callee
+        target = Noir::JSHandlerResolver.resolve(callee, content, path) || next
+        target_path = target.path || next
+        target_line = target.line || next
+        next if target_path == path && target_line == line
+        followed += 1
+        text = target_path == path ? content : stripped_source(target_path)
+        formals = definition_params(text, target_line) || next
+        name = formals[position]? || next
+        # `fromRemote({ session }, client)`: no name to read through.
+        next if name.empty?
+        reads = definition_body(text, target_line)
+        # A request-shaped name in another slot can hold an unrelated object.
+        # Hide that binding before normalizing the actual request receiver.
+        formals.each_with_index do |formal, i|
+          next unless formal.matches?(REQUEST_RECEIVER_NAME)
+          next if args[i]?.try(&.matches?(REQUEST_RECEIVER_NAME))
+          reads = reads.gsub(/(?<![\w$.])#{formal}\b/, "otherObject")
+        end
+        reads = reads.gsub(/(?<![\w$.])#{Regex.escape(name)}(?=\s*\??\.)/, "req") unless name.matches?(REQUEST_RECEIVER_NAME)
+        extract_body_params(reads, context)
+        extract_query_params(reads, context)
+        extract_header_params(reads, context)
+        extract_cookie_params(reads, context)
+      end
+    rescue
+      nil
+    end
+
+    # The parameter names of the function defined at `line` (`function f(req,
+    # res)`, `f = async (req, res) =>`, `f = req =>`); "" for a destructured
+    # or rest parameter.
+    def self.definition_params(content : String, line : Int32) : Array(String)?
+      line_start = 0
+      (line - 1).times do
+        line_start = (content.byte_index('\n', line_start) || return) + 1
+      end
+      line_end = content.byte_index('\n', line_start) || content.bytesize
+      own_line = content.byte_slice(line_start, line_end - line_start)
+      if fn = own_line.match(/\bfunction\b\s*\*?\s*[\w$]*\s*\(/)
+        open = fn.end(0) - 1
+        close = JSLiteralScanner.find_matching_paren(own_line, open) || return
+      elsif arrow = own_line.rindex("=>")
+        head = own_line[0...arrow].rstrip
+        unless head.ends_with?(')')
+          return head.match(/([A-Za-z_$][\w$]*)\z/).try { |mm| [mm[1]] }
+        end
+        close = head.size - 1
+        depth = 0
+        open = nil
+        close.downto(0) do |idx|
+          case head[idx]
+          when ')' then depth += 1
+          when '('
+            depth -= 1
+            if depth == 0
+              open = idx
+              break
+            end
+          end
+        end
+        open || return
+      else
+        return
+      end
+      TopLevelSplit.split(own_line[open + 1...close], ',', TopLevelSplit::Rules::JS_POSITIONAL_ARGS).map do |param|
+        param.strip.match(/\A([A-Za-z_$][\w$]*)/).try(&.[1]) || ""
+      end
+    end
+
+    # The body of the function defined at `line` of `content`, its signature
+    # allowed to wrap lines (`function v(\n  ctx,\n): Promise<{ a: A }> {`):
+    # the first `{` after the last `=>` on the line, or after the parameter
+    # list, that follows `)` or `>` — braces inside a return type follow `<`
+    # or `:`. A concise body (`= () => jwt({ … })`) yields the definition line.
+    def self.definition_body(content : String, line : Int32) : String
+      line_start = 0
+      (line - 1).times do
+        line_start = (content.byte_index('\n', line_start) || return "") + 1
+      end
+      line_end = content.byte_index('\n', line_start) || content.bytesize
+      own_line = content.byte_slice(line_start, line_end - line_start)
+      # `export const verifyAuth =` with the function on the next line
+      # (Prettier's layout for a curried arrow).
+      if own_line.rstrip.ends_with?('=') && line_end < content.bytesize && !own_line.includes?("=>")
+        line_start = line_end + 1
+        line_end = content.byte_index('\n', line_start) || content.bytesize
+        own_line = content.byte_slice(line_start, line_end - line_start)
+      end
+      from = line_start
+      while (arrow = content.byte_index("=>", from)) && arrow < line_end
+        from = arrow + 2
+      end
+      if from == line_start
+        paren_open = content.byte_index('(', line_start) || return own_line
+        return own_line if paren_open >= line_end
+        from = (JSLiteralScanner.find_matching_paren_at_byte(content, paren_open) || return own_line) + 1
+      end
+      bytes = content.to_slice
+      stop = Math.min(content.bytesize, from + 400)
+      pos = from
+      type_depth = 0 # braces of a return type (`Promise<{ a: A; b: B }>`)
+      paren_depth = 0
+      while pos < stop
+        case bytes[pos]
+        when ';'.ord
+          break if type_depth == 0
+        when '('.ord
+          paren_depth += 1
+        when ')'.ord
+          # The call a concise arrow was an argument of closes its line
+          # (`router.get('/', (req, res) => res.json(x))`): what follows is
+          # the next statement, semicolon or not.
+          paren_depth -= 1
+          break if paren_depth < 0 && content.byte_slice(pos + 1, (content.byte_index('\n', pos) || content.bytesize) - pos - 1).delete(')').blank?
+        when '}'.ord
+          type_depth -= 1
+          break if type_depth < 0
+        when '{'.ord
+          prev = pos - 1
+          while prev >= from && bytes[prev].unsafe_chr.ascii_whitespace?
+            prev -= 1
+          end
+          if type_depth == 0 && prev >= from - 1 &&
+             (bytes[prev] == ')'.ord || bytes[prev] == '>'.ord || plain_return_type?(content.byte_slice(from, pos - from)))
+            close = JSLiteralScanner.find_matching_brace_at_byte(content, pos) || break
+            return content.byte_slice(pos + 1, close - pos - 1)
+          end
+          type_depth += 1
+        end
+        pos += 1
+      end
+      own_line
+    end
+
+    # `): void {`, `): Response {`, `): string[] {`: a return type with no
+    # brackets of its own, so the next `{` opens the body.
+    PLAIN_RETURN_TYPE = /\A\s*:\s*[A-Za-z_$][\w$.]*(?:\[\])*\s*\z/
+
+    private def self.plain_return_type?(between : String) : Bool
+      between.matches?(PLAIN_RETURN_TYPE)
     end
 
     private def self.empty_handler_facts : HandlerFacts
@@ -1471,6 +1923,128 @@ module Noir
       bindings
     end
 
+    # `const NAME = 'lit'`, and `process.env.X || 'lit'` (`??` too): the
+    # literal is what the app serves when the variable is unset.
+    # The literal must end the expression: `'/api/' + version` is no constant.
+    STRING_CONST_RE = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::\s*[\w.]+\s*)?=\s*(?:process\.env(?:\.\w+|\[['"][^'"]+['"]\])\s*(?:\|\||\?\?)\s*)?(?:'([^'\n]*)'|"([^"\n]*)"|`([^`$]*)`)(?:\s+as\s+const)?(?=\s*(?:[;,\n]|\z))/
+    # `import { A, B as C } from './x'`, `const { A, B: C } = require('./x')`.
+    NAMED_RELATIVE_IMPORT_RE = /\bimport\s*(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*from\s*['"](\.[^'"]*)['"]|\b(?:const|let|var)\s*\{([^}]*)\}\s*=\s*require\s*\(\s*['"](\.[^'"]*)['"]\s*\)/
+
+    # `const routes = Object.freeze({ prefix, verification: `${prefix}/verification` })`.
+    # A string `enum Routes { Users = '/users' }` too.
+    OBJECT_CONST_RE = /\b(?:(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::\s*[\w.]+\s*)?=\s*(?:Object\.freeze\s*\(\s*)?|enum\s+([A-Za-z_$][\w$]*)\s*)\{/
+    # One property: `key: 'lit'`, `key: `${a}/b``, `key: CONST`, or the shorthand `key`.
+    OBJECT_CONST_ENTRY_RE = /\A\s*([A-Za-z_$][\w$]*)\s*(?:[:=]\s*(?:'([^'\n]*)'|"([^"\n]*)"|`([^`]*)`|([A-Za-z_$][\w$]*)))?\s*\z/
+    # A nested object, `user: { root: 'users' }`, read as `NAME.user.root`.
+    OBJECT_CONST_NESTED_RE = /\A\s*([A-Za-z_$][\w$]*)\s*:\s*\{/
+    MAX_OBJECT_CONST_BYTES = 4096
+    MAX_OBJECT_CONST_DEPTH =    4
+
+    def self.string_constants(content : String) : Hash(String, String)
+      constants = Hash(String, String).new
+      content.scan(STRING_CONST_RE) { |m| constants[m[1]] = m[2]? || m[3]? || m[4] }
+      object_string_constants(content, constants)
+      constants
+    end
+
+    # A small object literal of string constants, as `NAME.key` entries:
+    # `${experienceRoutes.verification}/sso` is a path built from one. A
+    # template value counts only when every placeholder in it resolves.
+    private def self.object_string_constants(content : String, constants : Hash(String, String)) : Nil
+      content.scan(OBJECT_CONST_RE) do |m|
+        open = m.byte_end(0) - 1
+        # Matched within a bounded window: an unclosed `{` would otherwise
+        # walk to the end of the file once per declaration.
+        window = content.byte_slice(open, {MAX_OBJECT_CONST_BYTES + 2, content.bytesize - open}.min)
+        close = JSLiteralScanner.find_matching_brace_at_byte(window, 0) || next
+        object_entry_constants(window.byte_slice(1, close - 1), m[1]? || m[2], constants, 0)
+      end
+    end
+
+    private def self.object_entry_constants(body : String, name : String, constants : Hash(String, String), depth : Int32) : Nil
+      TopLevelSplit.split(body, ',', TopLevelSplit::Rules::JS_POSITIONAL_ARGS).each do |entry|
+        next if entry.blank?
+        if nested = entry.match(OBJECT_CONST_NESTED_RE)
+          next if depth >= MAX_OBJECT_CONST_DEPTH
+          open = nested.byte_end(0) - 1
+          close = JSLiteralScanner.find_matching_brace_at_byte(entry, open) || next
+          object_entry_constants(entry.byte_slice(open + 1, close - open - 1), "#{name}.#{nested[1]}", constants, depth + 1)
+          next
+        end
+        e = entry.match(OBJECT_CONST_ENTRY_RE) || next
+        value = if template = e[4]?
+                  resolve_template(template, constants)
+                else
+                  e[2]? || e[3]? || constants[e[5]? || e[1]]?
+                end
+        constants["#{name}.#{e[1]}"] = value if value && !value.includes?("${")
+      end
+    end
+
+    # The file's own string constants plus those it imports by name from a
+    # relative module (`import { BASE_URL } from './config'`); local wins.
+    def self.file_string_constants(file_path : String, content : String, mark_defaults : Bool = false) : Hash(String, String)
+      constants = Hash(String, String).new
+      if content.includes?('{') && (content.includes?("from") || content.includes?("require"))
+        content.scan(NAMED_RELATIVE_IMPORT_RE) do |m|
+          names = m[1]? || m[3]
+          target = Noir::ImportGraph.resolve_relative_import(file_path, m[2]? || m[4]) || next
+          exported = exported_string_constants(target, mark_defaults)
+          names.split(',').each do |item|
+            parts = item.strip.split(/\s*:\s*|\s+as\s+/)
+            if value = exported[parts.first]?
+              constants[parts.last] = value
+            end
+            # `NAME.key` members of an imported object constant.
+            member = "#{parts.first}."
+            exported.each do |key, member_value|
+              constants["#{parts.last}.#{key.lchop(member)}"] = member_value if key.starts_with?(member)
+            end
+          end
+        rescue File::Error | IO::Error
+        end
+      end
+      constants.merge!(string_constants(content))
+      if mark_defaults
+        JSMountPrefix.configured_prefix_constants(content, file_path, constants)
+        JSMountPrefix.environment_constants(content, file_path, constants)
+      end
+      constants
+    end
+
+    # `string_constants` of an imported module, once per module: a constants
+    # file is imported by hundreds of route files.
+    @@exported_constants = Hash(Tuple(String, Bool), Hash(String, String)).new
+    @@exported_constants_mutex = Mutex.new
+
+    private def self.exported_string_constants(path : String, mark_defaults : Bool) : Hash(String, String)
+      if hit = @@exported_constants_mutex.synchronize { @@exported_constants[{path, mark_defaults}]? }
+        return hit
+      end
+      source = stripped_source(path)
+      constants = string_constants(source)
+      if mark_defaults
+        JSMountPrefix.configured_prefix_constants(source, path, constants)
+        JSMountPrefix.environment_constants(source, path, constants)
+      end
+      @@exported_constants_mutex.synchronize { ExtractionResultCache.store_capped(@@exported_constants, {path, mark_defaults}, constants, 512) }
+    end
+
+    # Substitutes every `${NAME}` that `constants` knows; the rest stay.
+    def self.resolve_template(template : String, constants : Hash(String, String)) : String
+      return template unless template.includes?("${")
+      template.gsub(TEMPLATE_PLACEHOLDER_RE) { |whole, m| constants[m[1]]? || whole }
+    end
+
+    # `${NAME}` or `${NAME.key}`.
+    TEMPLATE_PLACEHOLDER_RE = /\$\{\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*\}/
+
+    # A template-literal mount path (`` `/${rootPath}` ``) as a rooted path.
+    def self.resolve_mount_template(template : String, file_path : String, content : String, mark_defaults : Bool = false) : String
+      return template unless template.includes?("${")
+      "/#{resolve_template(template, file_string_constants(file_path, content, mark_defaults))}".squeeze('/')
+    end
+
     # Pushes mount prefixes along `{parent, prefix, child}` edges into
     # `prefixes`, starting from each parent's existing prefixes (or
     # `fallback` when it has none, without recording that on the parent).
@@ -1509,7 +2083,7 @@ module Noir
       capped = false
       by_parent[node]?.try &.each do |_, edge_prefix, child|
         next if on_path.includes?(child)
-        combined = URLPath.join(prefix, edge_prefix)
+        combined = JSMountPrefix.join(prefix, edge_prefix)
         list = prefixes[child]? || (prefixes[child] = [] of String)
         next if list.includes?(combined)
         if list.size >= MAX_MOUNT_PREFIXES
@@ -1522,6 +2096,48 @@ module Noir
         on_path.delete(child)
       end
       capped
+    end
+
+    # A concise arrow has an expression body; the next `{` can belong to a
+    # different function or a registration's options. Typed block arrows can
+    # also have a `{...}` return type before their actual body.
+    private def self.arrow_function_ranges(content : String, file_path : String) : Array(Tuple(String, Int32, Int32))
+      ranges = [] of Tuple(String, Int32, Int32)
+      return ranges unless content.includes?("=>")
+      # Inline route-handler arrows need no named mount range. Keep the
+      # assignment positions so only unresolved shapes pay for an AST pass.
+      unresolved = Set(Int32).new
+      content.scan(/=\s*(?:async\s*)?(?:\(|<|[\w$]+\s*=>)/) { |match| unresolved << match.byte_begin(0) }
+      return ranges if unresolved.empty?
+
+      # Flat parameters followed immediately by `=> {` are unambiguous.
+      # Nested parameters, type annotations and expression bodies use AST.
+      content.scan(/\b(?:const|let|var)\s+([\w$]+)\s*(=\s*(?:async\s*)?(?:\([^()]*\)|[\w$]+)\s*=>\s*\{)/) do |match|
+        open = match.byte_end(0) - 1
+        close = JSLiteralScanner.find_matching_brace_at_byte(content, open) || next
+        ranges << {match[1], open, close}
+        unresolved.delete(match.byte_begin(2))
+      end
+      return ranges if unresolved.empty?
+
+      ast_ranges = [] of Tuple(String, Int32, Int32)
+      Noir::TreeSitter.parse_js_family(content, file_path) do |root|
+        Noir::TreeSitter.walk(root) do |node|
+          next unless Noir::TreeSitter.node_type(node) == "variable_declarator"
+          name = Noir::TreeSitter.field(node, "name") || next
+          next unless Noir::TreeSitter.node_type(name) == "identifier"
+          value = Noir::TreeSitter.field(node, "value").try { |v| Noir::TreeSitter.unwrap_expression(v) } || next
+          next unless Noir::TreeSitter.node_type(value) == "arrow_function"
+          body = Noir::TreeSitter.field(value, "body") || next
+          ast_ranges << {Noir::TreeSitter.node_text(name, content),
+                         LibTreeSitter.ts_node_start_byte(body).to_i,
+                         LibTreeSitter.ts_node_end_byte(body).to_i - 1}
+        end
+      end
+      ast_ranges
+    rescue
+      # A failed AST pass still keeps known block scopes and lexer routes.
+      ranges || [] of Tuple(String, Int32, Int32)
     end
 
     # Equivalent to matching /['"`]<literal>['"`]/ — the literal bracketed by
@@ -1551,7 +2167,7 @@ module Noir
 
     # Every offset here is a BYTE offset into `offsets.content` (see
     # ByteOffsets) so a route's cost is local to its own text.
-    def self.extract_params_from_context(offsets : ByteOffsets, pattern : JSRoutePattern, endpoint : Endpoint)
+    def self.extract_params_from_context(offsets : ByteOffsets, pattern : JSRoutePattern, endpoint : Endpoint, file_path : String? = nil)
       content = offsets.content
       # Extract additional parameters from the route handler content
       # Look for the route declaration and then analyze the handler function
@@ -1601,6 +2217,10 @@ module Noir
         # JSRoutePattern#start_pos), and its arguments carry no path.
         idx = start_byte
         found_declaration = "direct"
+      elsif start_byte && offsets.window(start_byte, 128).matches?(ON_ROUTE_AT_START_RE)
+        # Hono's `app.on('GET', '/x', handler)` names its verb in an argument.
+        idx = start_byte
+        found_declaration = "direct"
       elsif start_byte
         search_window = offsets.window(start_byte, 500)
         method_alternation = method_variations.map { |method| Regex.escape(method) }.join("|")
@@ -1608,14 +2228,20 @@ module Noir
         # interpolated regex literal would recompile (full PCRE2 compile)
         # once per endpoint.
         direct_call_pattern = @@direct_call_res.fetch(method_alternation) do
-          @@direct_call_res[method_alternation] = /(?:\.\s*(?:#{method_alternation})|\[\s*['"](?:#{method_alternation})['"]\s*\])\s*\(/i
+          # `app.get<{ Querystring: Q }>(…)`: a paren-free type-argument list may sit before `(`.
+          @@direct_call_res[method_alternation] = /(?:\.\s*(?:#{method_alternation})|\[\s*['"](?:#{method_alternation})['"]\s*\])\s*(?:<[^()]*?>\s*)?\(/i
         end
         if direct_match = search_window.match(direct_call_pattern)
           candidate_idx = start_byte + direct_match.byte_begin(0)
           open_paren = content.byte_index('(', candidate_idx)
           if open_paren
             arg_window = offsets.window(open_paren, 300)
-            if quoted_substring?(arg_window, lookup_path)
+            # `lookup_path` is the path JSParser resolved; a route declared on
+            # a const (`${BASE}/a`, `BASE + '/a'`) never spells it in the
+            # source. The call sitting right at the route's own receiver is
+            # that route's declaration whatever its path text.
+            own_call = search_window.byte_slice(0, direct_match.byte_begin(0)).matches?(/\A[A-Za-z_$][\w$]*\s*\z/)
+            if own_call || quoted_substring?(arg_window, lookup_path)
               idx = candidate_idx
               found_declaration = "direct"
             end
@@ -1717,6 +2343,10 @@ module Noir
         end
       end
 
+      middleware = handler ? args_slice.byte_slice(0, handler[0]) : args_slice
+      extract_multer_params(middleware, endpoint)
+      extract_zod_validator_params(middleware, content, endpoint)
+
       return unless handler
 
       handler_body = args_slice.byte_slice(handler[0], handler[1] - handler[0])
@@ -1727,7 +2357,12 @@ module Noir
       extract_header_params(handler_body, endpoint)
       extract_cookie_params(handler_body, endpoint)
       extract_path_params(handler_body, endpoint)
+      # An inline closure hands its request to helpers as a named one does
+      # (`setReturnToFromReferer(req)` reads the referer header).
+      request_callee_reads(handler_body, content, file_path, -1, endpoint) if file_path
     end
+
+    ON_ROUTE_AT_START_RE = /\A[A-Za-z_$][\w$]*\s*\.\s*on\s*\(/
 
     # True when `start` is a chained `.verb(` call's verb: one of `methods`
     # preceded by a `.` and followed by `(`.
@@ -1854,9 +2489,8 @@ module Noir
       routes.uniq
     end
 
-    # ponytail: one placeholder, bound by a destructuring for-of over a
-    # same-file array literal, values read as `key: 'literal'`; a general
-    # constant evaluator would cover `.map`/`forEach` and imported lists.
+    # Resolve one placeholder from destructuring `for...of` over a same-file array literal. Read
+    # values from `key: 'literal'` entries.
     private def self.finale_expand(content : String, call_start : Int32, template : String) : Array(String)
       return [template] unless template.includes?("${")
       vars = template.scan(/\$\{([^}]*)\}/).map(&.[1].strip).uniq!
@@ -1883,7 +2517,11 @@ module Noir
       endpoint.push_param(param)
     end
 
-    COMMENT_OPENER_RE = %r{/[/*]}
+    COMMENT_OPENER_RE           = %r{/[/*]}
+    private COMMENT_MASK_CACHE_ENTRIES  = 256
+    private COMMENT_MASK_CACHE_MAX_SIZE = 64 * 1024
+    @@comment_masks = Hash(String, String).new
+    @@comment_masks_mutex = Mutex.new
 
     # Replace JS/TS comments with whitespace of the same shape.
     # Preserves newlines and column offsets so downstream line/column
@@ -1904,6 +2542,20 @@ module Noir
       # Callers that hand already-blanked text on to `extract_routes` then
       # pay one scan instead of a second char-by-char rebuild.
       return content unless content.matches?(COMMENT_OPENER_RE)
+      return mask_js_comments(content) if content.bytesize > COMMENT_MASK_CACHE_MAX_SIZE
+
+      # Route, mount, helper and middleware passes reuse the same source.
+      # Match the complete input because callers also pass transformed text.
+      if masked = @@comment_masks_mutex.synchronize { @@comment_masks[content]? }
+        return masked
+      end
+      masked = mask_js_comments(content)
+      @@comment_masks_mutex.synchronize do
+        ExtractionResultCache.store_capped(@@comment_masks, content, masked, COMMENT_MASK_CACHE_ENTRIES)
+      end
+    end
+
+    private def self.mask_js_comments(content : String) : String
       builder = String::Builder.new(content.bytesize)
       state = :code
       escaped = false
@@ -2041,7 +2693,61 @@ module Noir
       JSLiteralScanner.regex_context?(prev_char, prev_word, last_sig > 0 ? chars[last_sig - 1] : nil)
     end
 
+    # `delete req.query.lang` drops an input and `req.body.sort = 'asc'` or
+    # `req.headers['x-tenant'] = 'default'` sets one; neither reads what the
+    # client sent. `req.query.page ||= '1'` does read it, and is kept.
+    REQUEST_WRITE_RE = /\bdelete\s+[\w$.?\[\]'"]+|(?<![\w$.])(?:req|request|ctx(?:\s*\.\s*request)?)\s*\??\.\s*(?:body|query|headers|cookies|params)\s*\??(?:\.\s*[\w$]+|\[[^\]]+\])\s*=(?![=>])/
+
+    private def self.strip_request_writes(text : String) : String
+      text.gsub(REQUEST_WRITE_RE, "")
+    end
+
+    # multer (and @koa/multer) middleware names the multipart file fields:
+    # `upload.single('avatar')`, `upload.array('photos', 3)`,
+    # `upload.fields([{ name: 'icon' }])`.
+    MULTER_FIELD_RE  = /\.(?:single|array)\s*\(\s*['"`]([^'"`]+)['"`]/
+    MULTER_FIELDS_RE = /\.fields\s*\(\s*\[([^\]]*)\]/
+    MULTER_NAME_RE   = /\bname\s*:\s*['"`]([^'"`]+)['"`]/
+
+    private def self.extract_multer_params(middleware : String, endpoint : Endpoint)
+      middleware.scan(MULTER_FIELD_RE) { |m| endpoint.push_param(Param.new(m[1], "", "file")) }
+      middleware.scan(MULTER_FIELDS_RE) do |m|
+        m[1].scan(MULTER_NAME_RE) { |field| endpoint.push_param(Param.new(field[1], "", "file")) }
+      end
+    end
+
+    # `@hono/zod-validator` middleware names the validated target and its
+    # schema: `zValidator('json', z.object({ title: z.string() }))`, or a
+    # same-file `const loginForm = z.object({...})`.
+    ZOD_VALIDATOR_RE    = /\bzValidator\s*\(\s*['"](json|form|query|header|cookie|param)['"]\s*,\s*(?:(z\s*\.\s*(?:object|strictObject|looseObject)\s*\(\s*\{)|([A-Za-z_$][\w$]*)\s*[,)])/
+    ZOD_VALIDATOR_TYPES = {"json" => "json", "form" => "form", "query" => "query", "header" => "header", "cookie" => "cookie", "param" => "path"}
+
+    private def self.extract_zod_validator_params(middleware : String, content : String, endpoint : Endpoint)
+      return unless middleware.includes?("zValidator")
+      middleware.scan(ZOD_VALIDATOR_RE) do |m|
+        fields = if m[2]?
+                   open = m.byte_end(0) - 1
+                   close = JSLiteralScanner.find_matching_brace_at_byte(middleware, open)
+                   close ? TsClassFields.members(middleware.byte_slice(open + 1, close - open - 1)) : [] of String
+                 else
+                   zod_object_fields(content, m[3])
+                 end
+        fields.each { |field| endpoint.push_param(Param.new(field, "", ZOD_VALIDATOR_TYPES[m[1]])) }
+      end
+    end
+
+    private def self.zod_object_fields(content : String, name : String) : Array(String)
+      content.scan(TsClassFields::ZOD_OBJECT_DECL) do |m|
+        next unless m[1] == name
+        open = m.byte_end(0) - 1
+        close = JSLiteralScanner.find_matching_brace_at_byte(content, open) || break
+        return TsClassFields.members(content.byte_slice(open + 1, close - open - 1))
+      end
+      [] of String
+    end
+
     def self.extract_body_params(handler_body : String, endpoint : Endpoint)
+      handler_body = strip_request_writes(handler_body)
       # Look for req.body.X or const/let/var { X } = req.body
       # First check the destructuring pattern
       handler_body.scan(/(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*(?:req|request)\??\.body/) do |match|
@@ -2060,10 +2766,14 @@ module Noir
         end
       end
 
-      # Check direct property access: req.body.X / req.body?.X
-      handler_body.scan(/(?:req|request)\??\.body\??\.(\w+)/) do |match|
+      # Check direct property access: req.body.X / req.body?.X. A text or
+      # array body's `length` and methods (`req.body.forEach(`) are not fields.
+      handler_body.scan(/(?:req|request)\??\.body\??\.(\w+)\b(?!\s*\()/) do |match|
+        next if match[1] == "length"
         endpoint.push_param(Param.new(match[1], "", "json"))
       end
+
+      extract_multipart_params(handler_body, endpoint)
 
       # Check array access: req.body['X'] or req.body["X"]
       handler_body.scan(/(?:req|request)\??\.body(?:\?\.)?\s*\[\s*['"]([^'"]+)['"]\s*\]/) do |match|
@@ -2072,23 +2782,7 @@ module Noir
 
       extract_destructured_prop_params(handler_body, "body", "json", endpoint)
 
-      # Hono-style: const { X } = await c.req.json()
-      handler_body.scan(/(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*await\s+\w+\.req\.json\s*\(/) do |match|
-        params = match[1].split(",").map(&.strip)
-        params.each do |param|
-          clean_param = clean_destructured_param(param)
-          endpoint.push_param(Param.new(clean_param, "", "json")) unless clean_param.empty?
-        end
-      end
-
-      # Hono-style: const { X } = await c.req.parseBody()
-      handler_body.scan(/(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*await\s+\w+\.req\.parseBody\s*\(/) do |match|
-        params = match[1].split(",").map(&.strip)
-        params.each do |param|
-          clean_param = clean_destructured_param(param)
-          endpoint.push_param(Param.new(clean_param, "", "form")) unless clean_param.empty?
-        end
-      end
+      extract_hono_request_reads(handler_body, endpoint, query: false)
 
       # Oak-style: const { X } = await ctx.request.body.json()
       handler_body.scan(/(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*await\s+ctx\.request\.body\.json\s*\(/) do |match|
@@ -2100,7 +2794,29 @@ module Noir
       end
     end
 
+    # formidable hands the parsed multipart body to a callback, `form.parse(req,
+    # (err, fields, files) => …)`, or resolves it, `const [fields, files] =
+    # await form.parse(req)`: `files.image` is an uploaded file, `fields.title`
+    # a form field.
+    MULTIPART_CALLBACK_RE = /\.parse\s*\(\s*(?:req|request)\s*,\s*(?:async\s+)?(?:function\s*[\w$]*\s*)?\(\s*[\w$]+\s*,\s*([\w$]+)\s*,\s*([\w$]+)\s*\)/
+    MULTIPART_AWAIT_RE    = /(?:const|let|var)\s*\[\s*([\w$]+)\s*,\s*([\w$]+)\s*\]\s*=\s*await\s+[\w$.]+\.parse\s*\(\s*(?:req|request)\s*\)/
+
+    private def self.extract_multipart_params(handler_body : String, endpoint : Endpoint)
+      return unless handler_body.includes?(".parse")
+      {MULTIPART_CALLBACK_RE, MULTIPART_AWAIT_RE}.each do |re|
+        handler_body.scan(re) do |m|
+          {m[1] => "form", m[2] => "file"}.each do |name, type|
+            handler_body.scan(/(?<![\w$.])#{Regex.escape(name)}\s*\??\.\s*([A-Za-z_$][\w$]*)\b(?!\s*\()|(?<![\w$.])#{Regex.escape(name)}\s*\[\s*['"]([^'"]+)['"]\s*\]/) do |field|
+              field_name = field[1]? || field[2]
+              endpoint.push_param(Param.new(field_name, "", type)) unless field_name == "length"
+            end
+          end
+        end
+      end
+    end
+
     def self.extract_query_params(handler_body : String, endpoint : Endpoint)
+      handler_body = strip_request_writes(handler_body)
       # Look for destructuring: const/let/var { X } = req.query
       handler_body.scan(/(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*(?:req|request)\??\.query/) do |match|
         params = match[1].split(",").map(&.strip)
@@ -2141,6 +2857,7 @@ module Noir
       handler_body.scan(/\w+\.req\.query\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |match|
         endpoint.push_param(Param.new(match[1], "", "query"))
       end
+      extract_hono_request_reads(handler_body, endpoint, query: true)
 
       # Hono-style: c.req.queries('param')
       handler_body.scan(/\w+\.req\.queries\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |match|
@@ -2154,6 +2871,7 @@ module Noir
     end
 
     def self.extract_header_params(handler_body : String, endpoint : Endpoint)
+      handler_body = strip_request_writes(handler_body)
       # Destructuring: const/let/var { authorization } = req.headers
       handler_body.scan(/(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*(?:req|request|ctx(?:\.request)?)\??\.headers/) do |match|
         match[1].split(",").each do |param|
@@ -2219,6 +2937,7 @@ module Noir
     end
 
     def self.extract_cookie_params(handler_body : String, endpoint : Endpoint)
+      handler_body = strip_request_writes(handler_body)
       # Destructuring: const/let/var { token } = req.cookies
       handler_body.scan(/(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*(?:req|request|ctx)\??\.cookies/) do |match|
         match[1].split(",").each do |param|
@@ -2261,6 +2980,7 @@ module Noir
     end
 
     def self.extract_path_params(handler_body : String, endpoint : Endpoint)
+      handler_body = strip_request_writes(handler_body)
       # Destructuring: const/let/var { id } = req.params
       handler_body.scan(/(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*(?:req|request|ctx)\??\.params/) do |match|
         match[1].split(",").each do |param|
@@ -2295,16 +3015,25 @@ module Noir
       end
     end
 
+    # `const body = req.body`, `const query = ctx.query || {}`: a local bound
+    # to the whole request property, read below like a destructured one.
+    # Koa's `ctx.body` is the response, so a body alias needs `ctx.request`.
+    REQUEST_ALIAS_RES = {"body", "query", "headers", "cookies", "params"}.to_h do |prop|
+      receiver = prop == "body" ? "req|request|ctx\\s*\\.\\s*request" : "req|request|ctx(?:\\s*\\.\\s*request)?"
+      {prop, /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=\s*(?:#{receiver})\s*\??\.\s*#{prop}\b(?:\s*(?:\|\||\?\?)\s*\{\s*\})?(?!\s*(?:[.\[(]|\?\.))/}
+    end
+
     # Extracts parameters when a request property (`body`, `query`, `params`,
     # `headers`, `cookies`) is destructured in a handler's parameter signature
-    # (`({ body: { name } }) => …`, `({ query, headers }) => { query.q }`) or
-    # from `req`/`request` (`const { body, query } = req`).
+    # (`({ body: { name } }) => …`, `({ query, headers }) => { query.q }`),
+    # from `req`/`request` (`const { body, query } = req`), or bound whole to
+    # a local (`const body = req.body`).
     private def self.extract_destructured_prop_params(handler_body : String, prop : String, param_type : String, endpoint : Endpoint)
-      return unless handler_body.includes?(prop) && handler_body.includes?('{')
-      clauses = request_destructured_clauses(handler_body)
-      return if clauses.empty?
-
+      return unless handler_body.includes?(prop)
       bound_vars = Set(String).new
+      handler_body.scan(REQUEST_ALIAS_RES[prop]) { |match| bound_vars << match[1] }
+
+      clauses = handler_body.includes?('{') ? request_destructured_clauses(handler_body) : [] of String
       clauses.each do |clause|
         next unless clause.includes?(prop)
         clause.scan(/\b#{prop}\s*:\s*\{\s*([^}]+)\s*\}/) do |match|
@@ -2319,19 +3048,44 @@ module Noir
         end
       end
 
-      bound_vars.each do |var_name|
-        escaped = Regex.escape(var_name)
-        handler_body.scan(/(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*#{escaped}\b(?!\s*\.)/) do |match|
-          match[1].split(",").each do |param|
+      bound_vars.each { |var_name| extract_bound_var_reads(handler_body, var_name, param_type, endpoint) }
+    end
+
+    # Reads of a local holding request data: `const { a } = v`, `v.a`, `v['a']`.
+    private def self.extract_bound_var_reads(handler_body : String, var_name : String, param_type : String, endpoint : Endpoint)
+      escaped = Regex.escape(var_name)
+      handler_body.scan(/(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*#{escaped}\b(?!\s*\.)/) do |match|
+        match[1].split(",").each do |param|
+          clean_param = clean_destructured_param(param.strip)
+          endpoint.push_param(Param.new(clean_param, "", param_type)) unless clean_param.empty?
+        end
+      end
+      # `headers['accept'] = …` writes through the alias; `==`, `=>` and `||=` still read.
+      handler_body.scan(/(?<![.\w$])#{escaped}\??\.(\w++)(?!\s*\()(?!\s*=(?![=>]))/) do |match|
+        endpoint.push_param(Param.new(match[1], "", param_type))
+      end
+      handler_body.scan(/(?<![.\w$])#{escaped}(?:\?\.)?\s*\[\s*['"]([^'"]+)['"]\s*\](?!\s*=(?![=>]))/) do |match|
+        endpoint.push_param(Param.new(match[1], "", param_type))
+      end
+    end
+
+    # Hono's request readers, destructured or bound to a local, with an
+    # optional type argument: `const { a } = await c.req.json<T>()`,
+    # `const body = await c.req.parseBody()`, `const q = c.req.query()`.
+    HONO_REQUEST_READ_RE = /\b(?:const|let|var)(?:\s*\{\s*([^}]+)\s*\}|\s+([A-Za-z_$][\w$]*))\s*(?::[^=;]+)?=\s*(?:await\s+)?\w+\.req\.(?:(json|parseBody)\s*(?:<[^()]*?>\s*)?\([^()]*\)|(query)\s*\(\s*\))/
+
+    private def self.extract_hono_request_reads(handler_body : String, endpoint : Endpoint, query : Bool)
+      return unless handler_body.includes?(".req.")
+      handler_body.scan(HONO_REQUEST_READ_RE) do |match|
+        next unless query == !match[4]?.nil?
+        param_type = query ? "query" : (match[3]? == "json" ? "json" : "form")
+        if names = match[1]?
+          names.split(",").each do |param|
             clean_param = clean_destructured_param(param.strip)
             endpoint.push_param(Param.new(clean_param, "", param_type)) unless clean_param.empty?
           end
-        end
-        handler_body.scan(/(?<![.\w$])#{escaped}\??\.(\w++)(?!\s*\()/) do |match|
-          endpoint.push_param(Param.new(match[1], "", param_type))
-        end
-        handler_body.scan(/(?<![.\w$])#{escaped}(?:\?\.)?\s*\[\s*['"]([^'"]+)['"]\s*\]/) do |match|
-          endpoint.push_param(Param.new(match[1], "", param_type))
+        elsif var_name = match[2]?
+          extract_bound_var_reads(handler_body, var_name, param_type, endpoint)
         end
       end
     end
@@ -2346,8 +3100,7 @@ module Noir
         open_brace = match.byte_end(0) - 1
         close_brace = JSLiteralScanner.find_matching_brace_at_byte(handler_body, open_brace) || next
         close_paren = JSLiteralScanner.find_matching_paren_at_byte(handler_body, open_paren) || next
-        after_len = [handler_body.bytesize - close_paren - 1, 120].min
-        after_paren = after_len > 0 ? handler_body.byte_slice(close_paren + 1, after_len) : ""
+        after_paren = Noir::TextFile.byte_window(handler_body, close_paren + 1, 120)
         before_paren = handler_body.byte_slice(0, open_paren)
         if after_paren.matches?(/\A(?:\s*:\s*[^{=;]+)?\s*=>/m) ||
            before_paren.matches?(/\bfunction(?:\s+[A-Za-z_$][\w$]*)?\s*\z/)
@@ -2357,9 +3110,7 @@ module Noir
       handler_body.scan(/(?:const|let|var)\s*\{/) do |match|
         open_brace = match.byte_end(0) - 1
         close_brace = JSLiteralScanner.find_matching_brace_at_byte(handler_body, open_brace) || next
-        after_len = [handler_body.bytesize - close_brace - 1, 120].min
-        next unless after_len > 0
-        after_brace = handler_body.byte_slice(close_brace + 1, after_len)
+        after_brace = Noir::TextFile.byte_window(handler_body, close_brace + 1, 120)
         if after_brace.matches?(/\A(?:\s*:\s*[^=;]+)?\s*=\s*(?:req|request|ctx(?:\.request)?)\b(?!\s*[\.\[])/)
           clauses << handler_body.byte_slice(open_brace + 1, close_brace - open_brace - 1)
         end
@@ -2378,6 +3129,13 @@ module Noir
     end
 
     # Extract static path declarations from JavaScript content
+    private def self.static_site(directory, content, match, prefixed)
+      offset = match.byte_begin(0)
+      directory["receiver"] = match[1]
+      directory["offset"] = offset.to_s
+      directory["handler"] = route_arguments(content, offset)[prefixed ? 1 : 0]? || ""
+    end
+
     # Returns array of hashes with static_path (URL prefix) and file_path (directory)
     # `framework` scopes the scan to one framework's static-mount idiom so a
     # framework analyzer running over a sibling project's file (every JS
@@ -2389,7 +3147,7 @@ module Noir
       "ServeStaticModule.forRoot", "serveStatic",
     )
 
-    def self.extract_static_paths(content : String, framework : Symbol? = nil) : Array(Hash(String, String))
+    def self.extract_static_paths(content : String, framework : Symbol? = nil, *, include_site : Bool = false) : Array(Hash(String, String))
       static_paths = [] of Hash(String, String)
 
       # Cheap pre-filter: static-mount shapes use Express/Koa
@@ -2418,23 +3176,17 @@ module Noir
         # app.use('/static', express.static('public'))
         # app.use(express.static('public'))
         # router.use('/static', express.static('public'))
-        content.scan(/(?:app|router|\w+)\.use\s*\(\s*['"]([^'"]+)['"]\s*,\s*(?:express\.)?static\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |match|
-          if match.size >= 2
-            static_paths << {
-              "static_path" => match[1],
-              "file_path"   => match[2],
-            }
-          end
+        content.scan(/(\w+)\.use\s*\(\s*['"]([^'"]+)['"]\s*,\s*(?:express\.)?static\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |match|
+          directory = {"static_path" => match[2], "file_path" => match[3]}
+          static_site(directory, content, match, true) if include_site
+          static_paths << directory
         end
 
         # app.use(express.static('public')) - no prefix, serves at root
-        content.scan(/(?:app|router|\w+)\.use\s*\(\s*(?:express\.)?static\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |match|
-          if match.size >= 1
-            static_paths << {
-              "static_path" => "/",
-              "file_path"   => match[1],
-            }
-          end
+        content.scan(/(\w+)\.use\s*\(\s*(?:express\.)?static\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |match|
+          directory = {"static_path" => "/", "file_path" => match[2]}
+          static_site(directory, content, match, false) if include_site
+          static_paths << directory
         end
       end
 
@@ -2443,23 +3195,19 @@ module Noir
         # app.use(serve('public'))
         # app.use(serve('./static'))
         content.scan(/(?:app|router|\w+)\.use\s*\(\s*serve\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |match|
-          if match.size >= 1
-            static_paths << {
-              "static_path" => "/",
-              "file_path"   => match[1],
-            }
-          end
+          static_paths << {
+            "static_path" => "/",
+            "file_path"   => match[1],
+          }
         end
 
         # Koa patterns with koa-mount + koa-static:
         # app.use(mount('/static', serve('public')))
         content.scan(/(?:app|router|\w+)\.use\s*\(\s*mount\s*\(\s*['"]([^'"]+)['"]\s*,\s*serve\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |match|
-          if match.size >= 2
-            static_paths << {
-              "static_path" => match[1],
-              "file_path"   => match[2],
-            }
-          end
+          static_paths << {
+            "static_path" => match[1],
+            "file_path"   => match[2],
+          }
         end
       end
 
@@ -2467,22 +3215,18 @@ module Noir
         # Fastify patterns:
         # fastify.register(require('@fastify/static'), { root: path.join(__dirname, 'public'), prefix: '/public/' })
         content.scan(/(?:fastify|app|server)\.register\s*\([^{]*\{[^}]*root\s*:\s*[^,}]*['"]([^'"]+)['"][^}]*prefix\s*:\s*['"]([^'"]+)['"]/) do |match|
-          if match.size >= 2
-            static_paths << {
-              "static_path" => match[2],
-              "file_path"   => match[1],
-            }
-          end
+          static_paths << {
+            "static_path" => match[2],
+            "file_path"   => match[1],
+          }
         end
 
         # Also try reverse order (prefix first, then root)
         content.scan(/(?:fastify|app|server)\.register\s*\([^{]*\{[^}]*prefix\s*:\s*['"]([^'"]+)['"][^}]*root\s*:\s*[^,}]*['"]([^'"]+)['"]/) do |match|
-          if match.size >= 2
-            static_paths << {
-              "static_path" => match[1],
-              "file_path"   => match[2],
-            }
-          end
+          static_paths << {
+            "static_path" => match[1],
+            "file_path"   => match[2],
+          }
         end
       end
 
@@ -2491,25 +3235,21 @@ module Noir
         # server.get(/\/public\/.*/, restify.plugins.serveStatic({directory: './public'}))
         # Try to extract the path from the regex pattern first
         content.scan(/(?:server|app)\.(?:get|use)\s*\(\s*\/\\?\/([^\/]+)\/[^,]*,\s*restify\.plugins\.serveStatic\s*\(\s*\{[^}]*directory\s*:\s*['"]([^'"]+)['"]/) do |match|
-          if match.size >= 2
-            static_paths << {
-              "static_path" => "/#{match[1]}",
-              "file_path"   => match[2],
-            }
-          end
+          static_paths << {
+            "static_path" => "/#{match[1]}",
+            "file_path"   => match[2],
+          }
         end
 
         # Fallback: If no path in regex, use directory name as path
         content.scan(/(?:server|app)\.(?:get|use)\s*\([^,]*,\s*restify\.plugins\.serveStatic\s*\(\s*\{[^}]*directory\s*:\s*['"]\.?\/?([\w-]+)['"]\s*\}/) do |match|
-          if match.size >= 1
-            dir_name = match[1]
-            # Check if this is already captured (exact match on directory name)
-            unless static_paths.any? { |s| s["file_path"] == dir_name || s["file_path"].ends_with?("/#{dir_name}") }
-              static_paths << {
-                "static_path" => "/#{dir_name}",
-                "file_path"   => match[1],
-              }
-            end
+          dir_name = match[1]
+          # Check if this is already captured (exact match on directory name)
+          unless static_paths.any? { |s| s["file_path"] == dir_name || s["file_path"].ends_with?("/#{dir_name}") }
+            static_paths << {
+              "static_path" => "/#{dir_name}",
+              "file_path"   => match[1],
+            }
           end
         end
       end
@@ -2518,22 +3258,18 @@ module Noir
         # NestJS patterns typically use ServeStaticModule in app.module.ts
         # ServeStaticModule.forRoot({ rootPath: join(__dirname, '..', 'public'), serveRoot: '/static' })
         content.scan(/ServeStaticModule\.forRoot\s*\(\s*\{[^}]*rootPath\s*:[^,}]*['"]([^'"]+)['"][^}]*serveRoot\s*:\s*['"]([^'"]+)['"]/) do |match|
-          if match.size >= 2
-            static_paths << {
-              "static_path" => match[2],
-              "file_path"   => match[1],
-            }
-          end
+          static_paths << {
+            "static_path" => match[2],
+            "file_path"   => match[1],
+          }
         end
 
         # Also try reverse order for NestJS
         content.scan(/ServeStaticModule\.forRoot\s*\(\s*\{[^}]*serveRoot\s*:\s*['"]([^'"]+)['"][^}]*rootPath\s*:[^,}]*['"]([^'"]+)['"]/) do |match|
-          if match.size >= 2
-            static_paths << {
-              "static_path" => match[1],
-              "file_path"   => match[2],
-            }
-          end
+          static_paths << {
+            "static_path" => match[1],
+            "file_path"   => match[2],
+          }
         end
       end
 

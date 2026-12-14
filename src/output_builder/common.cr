@@ -25,6 +25,10 @@ class OutputBuilderCommon < OutputBuilder
                           "read_permission", "write_permission", "grant_uri_permissions",
                           "path_permissions", "extras"]
 
+  # An MCP resource is read by its own URI, which the `mcp://` address does
+  # not show. The server and kind are already in that address.
+  MCP_METADATA_KEYS = ["uri"]
+
   # Parameter kinds drawn as an indented tree under a `○ <label>: ` header,
   # in emission order: `{param_type, label, name/value separator}`. Both are
   # green and both mark params the analyzer could not resolve; the separator
@@ -59,9 +63,9 @@ class OutputBuilderCommon < OutputBuilder
 
   # Protocols the rest of the line already tells the reader about, so a badge
   # would only repeat it: `http` is the default and says nothing, the mobile
-  # protocols drive the SCHEME/INTENT/UNIVERSAL/PROVIDER prefix, and `cli` is
-  # spelled out by the `cli://` URL.
-  SILENT_PROTOCOLS = Endpoint::MOBILE_PROTOCOLS | Endpoint::CLI_PROTOCOLS | Set{"http"}
+  # protocols drive the SCHEME/INTENT/UNIVERSAL/PROVIDER prefix, and `cli` and
+  # `mcp` are spelled out by the `cli://` / `mcp://` URL.
+  SILENT_PROTOCOLS = Endpoint::MOBILE_PROTOCOLS | Endpoint::CLI_PROTOCOLS | Endpoint::MCP_PROTOCOLS | Set{"http"}
 
   @ai_context_features : Set(String)? = nil
 
@@ -125,6 +129,8 @@ class OutputBuilderCommon < OutputBuilder
         r_buffer << "\n#{r_method} #{r_kind} #{r_name}"
       end
 
+      r_buffer << project_suffix(endpoint)
+
       # `[]?` throughout: `config_initializer` seeds every key for CLI runs,
       # but a builder constructed with a partial options hash (specs, library
       # use) raised KeyError on the first endpoint. `any_to_bool` is untyped
@@ -182,11 +188,15 @@ class OutputBuilderCommon < OutputBuilder
       end
 
       if endpoint_metadata = endpoint.metadata
-        MOBILE_METADATA_KEYS.each do |key|
+        (endpoint.mcp? ? MCP_METADATA_KEYS : MOBILE_METADATA_KEYS).each do |key|
           if value = endpoint_metadata[key]?
             append_field r_buffer, key, value, :cyan
           end
         end
+      end
+
+      if (marks = endpoint.resolution) && marks.present?
+        append_field r_buffer, "resolution", marks.join(", ") { |claim, how| "#{claim} #{how}" }, :cyan
       end
 
       PARAM_NAME_FIELDS.each do |param_type, label|

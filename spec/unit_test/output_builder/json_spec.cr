@@ -33,6 +33,22 @@ describe "OutputBuilderJson" do
     first_endpoint["url"].as_s.should eq("/test")
     first_endpoint["method"].as_s.should eq("GET")
     first_endpoint["params"].as_a.size.should eq(1)
+    first_endpoint["requires"]?.should be_nil
+  end
+
+  it "rolls up the access requirements from every guard" do
+    builder = OutputBuilderJson.new(create_test_options)
+    builder.io = IO::Memory.new
+    endpoint = Endpoint.new("/admin", "GET")
+    requirement = Access::Clause.new([Access::Atom.new(:role, "ADMIN")], "@RolesAllowed", "Admin.java", 5)
+    endpoint.add_tag(Tag.new("auth", "roles", "jaxrs_auth", requires: [requirement]))
+    endpoint.add_tag(Tag.new("authz", "custom guard", "custom_auth"))
+
+    builder.print([endpoint])
+    row = JSON.parse(builder.io.to_s)["endpoints"][0]
+    row["requires"][0].should eq(row["tags"][0]["requires"][0])
+    row["requires"][1]["any_of"][0]["kind"].as_s.should eq("unresolved")
+    Access.of(Endpoint.from_json(row.to_json)).should eq(Access.of(endpoint))
   end
 
   it "print with endpoints and passive results" do
@@ -88,6 +104,8 @@ describe "OutputBuilderJson" do
     passive_result = json["passive_results"][0]
     passive_result["file_path"].as_s.should eq("test.cr")
     passive_result["line_number"].as_i.should eq(10)
+    passive_result["extract"].as_s.should eq("[REDACTED]")
+    output.should_not contain("test finding")
   end
   it "omits empty ai_context buckets from endpoint JSON" do
     options = {

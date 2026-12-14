@@ -33,4 +33,20 @@ describe "HAProxy rule tags", tags: "functional" do
     tags.call("/api/").should contain({"haproxy-path-type", "prefix"})
     tags.call("/healthz").should contain({"haproxy-path-type", "exact"})
   end
+
+  it "keeps the case-insensitive flag on the patterns that declare it" do
+    insensitive = tester.endpoints.select { |endpoint| endpoint.tags.any?(&.name.==("haproxy-ignore-case")) }
+    insensitive.map(&.url).sort!.should eq(%w[/assets/ /static/])
+    insensitive.each do |endpoint|
+      endpoint.tags.find!(&.name.==("haproxy-ignore-case")).description.should eq("prefix")
+    end
+  end
+
+  it "preserves literal path fetches with their own flags for trace" do
+    raw_path = ->(url : String) { tester.endpoints.find!(&.url.==(url)).tags.select(&.name.==("haproxy-raw-path")).map(&.description) }
+    raw_path.call("/assets/").should eq(["prefix-i /assets/"])
+    raw_path.call("/healthz").should eq(["exact /healthz"])
+    raw_path.call("/api/admin").should eq(["prefix /api/admin"])
+    raw_path.call("/legacy/").should be_empty
+  end
 end

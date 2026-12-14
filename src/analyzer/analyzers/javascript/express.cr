@@ -1,5 +1,6 @@
 require "../../engines/javascript_engine"
 require "../../../miniparsers/js_route_extractor"
+require "../../../miniparsers/js_body_flow"
 require "../../../utils/url_path"
 require "../../../utils/js_literal_scanner"
 require "../../../utils/top_level_split"
@@ -17,7 +18,14 @@ module Analyzer::Javascript
     MAX_CHAIN_METHOD_DISTANCE = 1000
     MAX_CHAIN_SEARCH_DISTANCE = 5000
 
+    private getter middleware : Noir::ExpressMiddleware do
+      Noir::ExpressMiddleware.new do |file|
+        JsModuleResolver.normalize_computed_specifiers(read_file_content(file))
+      end
+    end
+
     def analyze
+      reset_route_recording_index
       result = [] of Endpoint
       static_dirs = [] of Hash(String, String)
       include_callee = callees_needed?
@@ -29,22 +37,52 @@ module Analyzer::Javascript
       # arguments to `router[verb](path, …)`. Must follow the mount scan:
       # the routes it recovers are prefixed from the same locator table.
       helper_scanner = scan_for_route_helpers
+      template_bodies = Hash(RouteHelperScanner::Site, Array(Endpoint)).new
+      template_calls = Hash(RouteHelperScanner::Site, Array(Endpoint)).new
 
       parallel_file_scan do |path|
         content = read_file_content(path)
+        # Helper calls and Finale resources can register routes without a verb.
+        # A comment between .use and its arguments can also hide a static mount.
+        next unless Noir::JSRouteExtractor.route_call_candidate?(content) || content.includes?(".use") ||
+                    content.includes?(".resource") || helper_scanner.helper_candidate?(path, content)
         next if Noir::JSRouteExtractor.other_shared_extractor_framework?(content, :express)
+        # ExpressAuthTagger reports a refusing wrapper (`withAuth(list)`) as
+        # the guard, so the handler may be the function it wraps.
+        local_mounts = {} of String => Array(String)
         parser_endpoints = Noir::JSRouteExtractor.extract_routes(path, content, @is_debug,
-          include_callees: include_callee)
+          include_callees: include_callee, unwrap_guards: true, resolve_mount_prefixes: true, local_mounts: local_mounts, middleware: middleware)
+        RouterMountScanner.store_local_mounts(path, local_mounts)
         # A forwarding helper's own body carries the *shape* of a route,
         # not a route: `router.get(`/api${name}`, …)` inside
         # `setupPageRoute` is a rewrite of the caller's path, and the
         # generic parser turns it into a phantom `/api{name}` endpoint.
         # The real registrations come from the call sites below.
         helper_forward_lines = helper_scanner.forward_lines(path)
+        template_sites = helper_scanner.template_sites(path)
+        chain_sites = helper_scanner.chain_sites(path)
+        # Parser output and helper sites share a source line. Index only when
+        # the file has enough route/site pairs to repay the allocation; most
+        # files have no helper sites and need no extra per-file maps.
+        index_template_sites = parser_endpoints.size.to_i64 * template_sites.size > 256
+        index_chain_sites = parser_endpoints.size.to_i64 * chain_sites.size > 256
+        template_sites_by_line = template_sites.group_by(&.line) if index_template_sites
+        chain_sites_by_line = chain_sites.group_by(&.line) if index_chain_sites
         parser_endpoints.each do |endpoint|
+          first_line = endpoint.details.code_paths.first?.try(&.line)
           unless helper_forward_lines.empty?
-            first_line = endpoint.details.code_paths.first?.try(&.line)
             next if first_line && helper_forward_lines.includes?(first_line)
+          end
+          if first_line
+            if index_chain_sites
+              if sites_by_line = chain_sites_by_line
+                next if sites_by_line[first_line]?.try { |sites| sites.any?(&.matches?(endpoint)) }
+              else
+                next if chain_sites.any?(&.matches?(endpoint))
+              end
+            else
+              next if chain_sites.any?(&.matches?(endpoint))
+            end
           end
 
           # Use the line number already set by the extractor; fall back to path-only if missing
@@ -53,14 +91,24 @@ module Analyzer::Javascript
           end
 
           # Parse path parameters from the URL path itself
-          if endpoint.url.includes?(":")
-            endpoint.url.scan(/:(\w+)/) do |m|
-              param = Param.new(m[1], "", "path")
-              endpoint.push_param(param)
-            end
-          end
+          Noir::URLPath.add_params(endpoint, endpoint.url, Noir::URLPath::COLON_WORD)
 
-          result << endpoint
+          template_site = if first_line
+                            if index_template_sites
+                              if sites_by_line = template_sites_by_line
+                                sites_by_line[first_line]?.try { |sites| sites.find(&.matches?(endpoint)) }
+                              else
+                                template_sites.find(&.matches?(endpoint))
+                              end
+                            else
+                              template_sites.find(&.matches?(endpoint))
+                            end
+                          end
+          if site = template_site
+            (template_bodies[site] ||= [] of Endpoint) << endpoint
+          else
+            result << endpoint
+          end
         end
 
         collect_express_static_paths(path, content, static_dirs)
@@ -76,7 +124,7 @@ module Analyzer::Javascript
 
         # Routes registered by calling a forwarding helper
         # (`setupApiRoute(router, 'get', '/:cid', …)`).
-        extract_route_helper_calls(helper_scanner, path, content, result, include_callee)
+        extract_route_helper_calls(helper_scanner, path, content, result, include_callee, template_calls)
 
         # `app.use('/ftp/:file', servePublicFiles())`: a path-mounted
         # handler that answers the request is a route for every method.
@@ -93,9 +141,75 @@ module Analyzer::Javascript
       end
 
       # Process static directories to create endpoints for static files
-      process_js_static_dirs(static_dirs, result)
+      process_js_static_dirs(static_dirs, result) do |dir, url, asset|
+        location = PathInfo.new(asset)
+        file = dir["source"]
+        key = ExpressConstants.file_key(Noir::PathScope.expand(file)).name
+        location.route_middleware = middleware.chain(file, dir["receiver"], dir["offset"].to_i, "", "", [key], url, [dir["handler"]])
+        location
+      end
+      template_bodies.each do |site, bodies|
+        bodies.each do |body|
+          defaults = helper_scanner.default_bodies(site, body)
+          result.concat(defaults)
+          result << body.mark_resolution("prefix") if defaults.empty? && !template_calls.has_key?(site)
+        end
+      end
+      template_calls.each do |site, calls|
+        calls.each do |endpoint|
+          template_bodies[site]?.try &.each do |body|
+            next unless body.method == endpoint.method
+            endpoint.handler ||= body.handler
+            body.params.each { |param| endpoint.push_param(param) unless site.replaced_param?(param, endpoint.url) }
+            body.callees.each { |callee| endpoint.push_callee(callee) }
+            body.details.code_paths.each { |cp| endpoint.details.add_path(cp) }
+          end
+          result << endpoint
+        end
+      end
+      body_flow = Noir::JSBodyFlow.new { |path| read_file_content(path) }
+      result.each { |endpoint| body_flow.apply(endpoint) }
+      result.map! { |endpoint| drop_undeclared_path_params(Noir::JSMountPrefix.finish(endpoint)) }
+      clear_ambiguous_template_handlers(result)
 
       result
+    ensure
+      @middleware = nil
+    end
+
+    # `req.params.X` reads a placeholder the final URL (mount prefix included)
+    # declares; any other name is always undefined. Rows keep what they read
+    # when the URL may be incomplete (unresolved mount prefix, `${...}` or
+    # `{name}` part) or the file builds a `mergeParams` router, whose parent
+    # params come from a mount this scan may not see.
+    private def drop_undeclared_path_params(endpoint : Endpoint) : Endpoint
+      return endpoint unless endpoint.params.any? { |param| param.param_type == "path" }
+      return endpoint if endpoint.resolution.try(&.has_key?("prefix")) || endpoint.url.matches?(/\$?\{[\w$.]+\}/)
+      file = endpoint.details.code_paths.first?.try(&.path)
+      return endpoint if file && read_file_content(file).includes?("mergeParams")
+      endpoint.params.reject! do |param|
+        # Numeric names are unnamed `*` / capture groups (`req.params[0]`).
+        param.param_type == "path" && !param.name.matches?(/\A\d+\z/) &&
+          !endpoint.url.matches?(/(?:[:*]|\(\?<)#{Regex.escape(param.name)}(?!\w)/)
+      end
+      endpoint
+    end
+
+    # `/${name}` registered by several modules whose `name` comes from their
+    # caller is one row once merged, with a different handler per module:
+    # none of them is that row's handler.
+    private def clear_ambiguous_template_handlers(result : Array(Endpoint)) : Nil
+      handlers = Hash(Tuple(String, String), Set(Tuple(String?, Int32?)?)).new
+      result.each do |endpoint|
+        next unless endpoint.url.includes?("${")
+        (handlers[{endpoint.method, endpoint.url}] ||= Set(Tuple(String?, Int32?)?).new) << endpoint.handler.try { |h| {h.path, h.line} }
+      end
+      # Endpoint is a struct: write the cleared copy back.
+      result.each_with_index do |endpoint, idx|
+        next unless endpoint.handler && (handlers[{endpoint.method, endpoint.url}]?.try(&.size) || 0) > 1
+        endpoint.handler = nil
+        result[idx] = endpoint
+      end
     end
 
     # Recognise the Parse Server `this.route(<method>, <path>, ...)`
@@ -115,6 +229,7 @@ module Analyzer::Javascript
       # regex across a multi-MB minified single line that merely packs a
       # `this.route(` substring from library code.
       return if Noir::JSRouteExtractor.minified_content?(content)
+      return if Noir::JSRouteExtractor.test_stub_only?(path, content)
       # `this.route(/* x */ 'GET', …)` and a commented-out call: blanked in
       # place, so offsets and lines stay put.
       content = Noir::JSRouteExtractor.strip_js_comments(content)
@@ -131,11 +246,10 @@ module Analyzer::Javascript
         match_start = m.begin(0) || m.begin || 0
         call_start = content.index("this.route", match_start) || match_start
         line = line_number_for_index(content, call_start)
-        details = Details.new(PathInfo.new(path, line))
+        args = Noir::JSRouteExtractor.route_arguments(content, m.byte_begin(0)).skip(2)
+        details = middleware_details(path, line, "this", m.byte_begin(0), "", url, args)
         endpoint = Endpoint.new(url, method, details)
-        url.scan(/:(\w+)/) do |pm|
-          endpoint.push_param(Param.new(pm[1], "", "path"))
-        end
+        Noir::URLPath.add_params(endpoint, url, Noir::URLPath::COLON_WORD)
         attach_js_callees(endpoint, parse_server_route_callees(content, path, call_start)) if include_callee
         result << endpoint
       end
@@ -158,7 +272,7 @@ module Analyzer::Javascript
       callees
     end
 
-    USE_PATH_RE = /\b[A-Za-z_$][\w$]*\.use\s*\(\s*['"]([^'"]+)['"]\s*,/
+    USE_PATH_RE = /\b([A-Za-z_$][\w$]*)\.use\s*\(\s*(?:['"]([^'"]+)['"]|`([^`]+)`)\s*,/
 
     # Deliberate exception to "no name lists": package-provided serving
     # factories (`swaggerUi.serve`, `express.static`, `serveIndex`, …) have no
@@ -180,11 +294,15 @@ module Analyzer::Javascript
     private def extract_use_handler_routes(path : String, content : String, result : Array(Endpoint), include_callee : Bool)
       return unless content.includes?(".use")
       return if Noir::JSRouteExtractor.minified_content?(content)
+      # A test's throwaway app (`session-timeout-middleware.test.ts`), the
+      # same files the shared extractor skips.
+      return if Noir::JSRouteExtractor.test_stub_only?(path, content)
       content = Noir::JSRouteExtractor.strip_js_comments(content)
       prefixes = CodeLocator.instance.all(ExpressConstants.file_key(Noir::PathScope.expand(path)))
       prefixes = [""] if prefixes.empty?
 
       content.scan(USE_PATH_RE) do |m|
+        raw_path = m[2]? || Noir::JSRouteExtractor.resolve_mount_template(m[3], path, content, mark_defaults: true)
         call_start = m.begin(0)
         paren_open = content.index('(', call_start) || next
         paren_close = Noir::JSRouteExtractor.find_matching_paren(content, paren_open) || next
@@ -194,15 +312,15 @@ module Analyzer::Javascript
         line = line_number_for_index(content, call_start)
         # `/ftp(?!/quarantine)/:file`: a lookaround only constrains the
         # segment, so `trace "GET /ftp/x"` should land on `/ftp/:file`.
-        mount_path = m[1].gsub(/\(\?[!=<][^)]*\)/, "")
+        mount_path = raw_path.gsub(/\(\?[!=<][^)]*\)/, "")
 
         if methods = package_serving_methods(args[1..])
           prefixes.each do |prefix|
-            url = prefix.empty? ? mount_path : Noir::URLPath.join(prefix, mount_path)
+            url = prefix.empty? ? mount_path : Noir::JSMountPrefix.join(prefix, mount_path)
             methods.each do |method|
               next if route_recorded_for_file?(result, path, url, method)
-              endpoint = Endpoint.new(url, method, Details.new(PathInfo.new(path, line)))
-              url.scan(/:(\w+)/) { |pm| endpoint.push_param(Param.new(pm[1], "", "path")) }
+              endpoint = Endpoint.new(url, method, middleware_details(path, line, m[1], m.byte_begin(0), prefix, url, args[1..].map(&.[0])))
+              Noir::URLPath.add_params(endpoint, url, Noir::URLPath::COLON_WORD)
               result << endpoint
             end
           end
@@ -221,10 +339,10 @@ module Analyzer::Javascript
         chain_callees = Noir::JSRouteExtractor.chain_step_callees(args[1...-1].map(&.[0]), content, path) if include_callee
 
         prefixes.each do |prefix|
-          url = prefix.empty? ? mount_path : Noir::URLPath.join(prefix, mount_path)
+          url = prefix.empty? ? mount_path : Noir::JSMountPrefix.join(prefix, mount_path)
           FILE_ROUTE_METHODS.each do |method|
-            endpoint = Endpoint.new(url, method, Details.new(PathInfo.new(path, line)))
-            url.scan(/:(\w+)/) { |pm| endpoint.push_param(Param.new(pm[1], "", "path")) }
+            endpoint = Endpoint.new(url, method, middleware_details(path, line, m[1], m.byte_begin(0), prefix, url, args[1..].map(&.[0])))
+            Noir::URLPath.add_params(endpoint, url, Noir::URLPath::COLON_WORD)
             Noir::JSRouteExtractor.apply_handler_facts(endpoint, facts)
             Noir::JSRouteExtractor.push_callees(endpoint, chain_callees)
             endpoint.handler = handler
@@ -244,10 +362,14 @@ module Analyzer::Javascript
     # is library code.
     private def extract_finale_resource_routes(path : String, content : String, result : Array(Endpoint))
       return unless content.includes?(".resource")
+      return if Noir::JSRouteExtractor.test_stub_only?(path, content)
       content = Noir::JSRouteExtractor.strip_js_comments(content)
+      offsets = Noir::JSRouteExtractor::ByteOffsets.new(content)
+      receiver = content.match(/\b(?:finale|epilogue)\.initialize\s*\(\s*\{[^}]*?\bapp\s*(?::\s*([\w$]+))?\s*[,}]/).try { |match| match[1]? || "app" } || ""
       Noir::JSRouteExtractor.finale_resource_routes(content).each do |method, url, call_start|
-        endpoint = Endpoint.new(url, method, Details.new(PathInfo.new(path, line_number_for_index(content, call_start))))
-        url.scan(/:(\w+)/) { |pm| endpoint.push_param(Param.new(pm[1], "", "path")) }
+        at = offsets.byte(call_start)
+        endpoint = Endpoint.new(url, method, middleware_details(path, offsets.line(at), receiver, at, "", url, [] of String))
+        Noir::URLPath.add_params(endpoint, url, Noir::URLPath::COLON_WORD)
         result << endpoint
       end
     rescue e
@@ -322,7 +444,10 @@ module Analyzer::Javascript
 
       # Now process the file line by line for endpoints
       current_router = ""
+      next_line_offset = 0
       lines.each_with_index do |line, index|
+        line_offset = next_line_offset
+        next_line_offset += line.bytesize + 1
         # Detect current router - support case variations of HTTP methods
         if line =~ /(\w+)\.(get|Get|GET|post|Post|POST|put|Put|PUT|delete|Delete|DELETE|Del|patch|Patch|PATCH|options|Options|OPTIONS|head|Head|HEAD|all|All|ALL|query|Query|QUERY)/
           current_router = $1
@@ -343,6 +468,10 @@ module Analyzer::Javascript
         end
 
         unless endpoint.method.empty?
+          raw = endpoint.url
+          call = line.match(/\b[\w$]+\s*\.\s*[\w$]+\s*\(/)
+          at = line_offset + (call.try(&.byte_begin(0)) || 0)
+          args = Noir::JSRouteExtractor.route_arguments(file_content, at).skip(1)
           # Handle router.all by expanding to all HTTP methods
           if endpoint.method == "ALL"
             all_methods = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
@@ -360,8 +489,7 @@ module Analyzer::Javascript
                 expanded_endpoint.url = "#{current_router_base}#{expanded_endpoint.url}"
               end
 
-              details = Details.new(PathInfo.new(path, index + 1))
-              expanded_endpoint.details = details
+              expanded_endpoint.details = middleware_details(path, index + 1, current_router, at, expanded_endpoint.url.rchop(raw), expanded_endpoint.url, args)
               file_endpoints << expanded_endpoint
             end
           else
@@ -376,14 +504,12 @@ module Analyzer::Javascript
               endpoint.url = "#{current_router_base}#{endpoint.url}"
             end
 
-            details = Details.new(PathInfo.new(path, index + 1))
-            endpoint.details = details
+            endpoint.details = middleware_details(path, index + 1, current_router, at, endpoint.url.rchop(raw), endpoint.url, args)
             file_endpoints << endpoint
             last_endpoint = endpoint
           end
         end
 
-        # Get parameters from line
         param = line_to_param(line)
         unless param.name.empty?
           unless last_endpoint.method.empty?
@@ -423,13 +549,11 @@ module Analyzer::Javascript
                 handler_body = em[2]
                 method_upper = http_method.upcase
 
-                # Combine the prefix with the path
                 full_path = Noir::URLPath.join(prefix, route_path)
 
                 # Create the endpoint with prefixed path
                 endpoint = Endpoint.new(full_path, method_upper)
-                details = Details.new(PathInfo.new(path, 1))
-                endpoint.details = details
+                endpoint.details = fallback_details(path, content, em.byte_begin(0), router_var, prefix, full_path)
 
                 # Extract parameters
                 # Query parameters
@@ -550,21 +674,12 @@ module Analyzer::Javascript
             route_path = m[1]
             method_upper = method.upcase
 
-            # Combine the prefix with the path
             full_path = Noir::URLPath.join(router_prefix, route_path)
 
-            # Create endpoint and add to results
             endpoint = Endpoint.new(full_path, method_upper)
-            details = Details.new(PathInfo.new(path, 1)) # Line number is approximate
-            endpoint.details = details
+            endpoint.details = fallback_details(path, content, m.byte_begin(0), router_prefix_router_name, router_prefix, full_path)
 
-            # Extract path parameters
-            if full_path.includes?(":")
-              full_path.scan(/:(\w+)/) do |param_m|
-                param = Param.new(param_m[1], "", "path")
-                endpoint.push_param(param)
-              end
-            end
+            Noir::URLPath.add_params(endpoint, full_path, Noir::URLPath::COLON_WORD)
 
             # Extract params from handler body
             extract_handler_params_from_content(content, router_prefix_router_name, method, route_path, endpoint)
@@ -593,21 +708,12 @@ module Analyzer::Javascript
             handler_body = m[2]
             method_upper = method.upcase
 
-            # Combine the prefix with the path
             full_path = Noir::URLPath.join(prefix, route_path)
 
-            # Create endpoint and add to results
             endpoint = Endpoint.new(full_path, method_upper)
-            details = Details.new(PathInfo.new(path, 1)) # Line number is approximate
-            endpoint.details = details
+            endpoint.details = fallback_details(path, content, m.byte_begin(0), router_name, prefix, full_path)
 
-            # Extract path parameters
-            if full_path.includes?(":")
-              full_path.scan(/:(\w+)/) do |param_m|
-                param = Param.new(param_m[1], "", "path")
-                endpoint.push_param(param)
-              end
-            end
+            Noir::URLPath.add_params(endpoint, full_path, Noir::URLPath::COLON_WORD)
 
             # Extract parameters from handler body
             # Query parameters
@@ -864,11 +970,10 @@ module Analyzer::Javascript
           settings_route = /#{router_name}\.put\s*\(\s*['"]\/settings['"]\s*,.*?\{\s*theme,\s*notifications\s*\}\s*=\s*req\.body.*?userKey\s*=\s*req\.cookies\.userKey/m
 
           # Add the status endpoint with correct prefix
-          if content.match(status_route)
+          if site = content.match(status_route)
             # Create a new endpoint with the correct prefix
             endpoint = Endpoint.new("#{prefix}/status", "GET")
-            details = Details.new(PathInfo.new(path, 1))
-            endpoint.details = details
+            endpoint.details = fallback_details(path, content, site.byte_begin(0), router_name, prefix, endpoint.url)
 
             # Add parameters
             endpoint.push_param(Param.new("format", "", "query"))
@@ -878,11 +983,10 @@ module Analyzer::Javascript
           end
 
           # Add the settings endpoint with correct prefix
-          if content.match(settings_route)
+          if site = content.match(settings_route)
             # Create a new endpoint with the correct prefix
             endpoint = Endpoint.new("#{prefix}/settings", "PUT")
-            details = Details.new(PathInfo.new(path, 1))
-            endpoint.details = details
+            endpoint.details = fallback_details(path, content, site.byte_begin(0), router_name, prefix, endpoint.url)
 
             # Add parameters
             endpoint.push_param(Param.new("theme", "", "json"))
@@ -900,10 +1004,8 @@ module Analyzer::Javascript
       # Find all app.route() declarations
       route_starts = [] of Tuple(Int32, String)
       content.scan(/(?:app|router)\.route\s*\(\s*['"]([^'"]+)['"]/) do |match|
-        if match.size >= 1
-          if start = match.begin(0)
-            route_starts << {start, match[1]}
-          end
+        if start = match.begin(0)
+          route_starts << {start, match[1]}
         end
       end
 
@@ -951,8 +1053,10 @@ module Analyzer::Javascript
 
           # Create endpoint for this method
           endpoint = Endpoint.new(route_path, method)
-          details = Details.new(PathInfo.new(path, 1))
-          endpoint.details = details
+          offset = content[0...method_pos].bytesize
+          receiver = content[start_pos..].starts_with?("app.") ? "app" : "router"
+          steps = Noir::JSRouteExtractor.route_arguments(content, offset)
+          endpoint.details = middleware_details(path, 1, receiver, offset, "", route_path, steps)
 
           # Try to extract the function body for this specific method
           # Find the function body following this method position
@@ -963,7 +1067,6 @@ module Analyzer::Javascript
             if func_end
               handler_body = content[func_start..func_end]
 
-              # Extract parameters from handler body
               extract_params_from_handler(handler_body, endpoint)
             end
           end
@@ -986,7 +1089,7 @@ module Analyzer::Javascript
     private def collect_express_static_paths(path : String, content : String, static_dirs : Array(Hash(String, String))) : Nil
       return unless express_source?(content)
 
-      collect_static_paths(path, content, static_dirs, :express)
+      collect_static_paths(path, content, static_dirs, :express, include_site: true)
     end
 
     # Precompiled once — a single PCRE2-JIT scan replaces six naive
@@ -1006,7 +1109,7 @@ module Analyzer::Javascript
     # Scan for router mount patterns and store them in CodeLocator
     # This enables cross-file router prefix tracking
     private def scan_for_router_mounts
-      scanner = RouterMountScanner.new(all_files, @base_paths, base_path, logger, :express)
+      scanner = RouterMountScanner.new(all_files, @base_paths, base_path, logger, :express, middleware: middleware)
       scanner.scan
     end
 
@@ -1016,19 +1119,47 @@ module Analyzer::Javascript
       scanner
     end
 
+    private def fallback_details(path, content, offset, receiver, prefix, url)
+      args = Noir::JSRouteExtractor.route_arguments(content, offset).skip(1)
+      middleware_details(path, 1, receiver, offset, prefix, url, args)
+    end
+
+    private def middleware_details(path, line, receiver, offset, prefix, url, args, *, forwarded_steps = nil)
+      location = PathInfo.new(path, line)
+      key = ExpressConstants.file_key(Noir::PathScope.expand(path)).name
+      location.route_middleware = middleware.chain(path, receiver, offset, prefix, prefix, [key], url, args, forwarded_steps: forwarded_steps)
+      Details.new(location)
+    end
+
     # Emit one endpoint per route recovered from a forwarding-helper call.
     private def extract_route_helper_calls(scanner : RouteHelperScanner, path : String, content : String,
-                                           result : Array(Endpoint), include_callee : Bool)
+                                           result : Array(Endpoint), include_callee : Bool, template_calls : Hash(RouteHelperScanner::Site, Array(Endpoint)))
       return unless scanner.any_helpers?
 
       scanner.routes_for(path, content).each do |route|
-        details = Details.new(PathInfo.new(path, route.line))
+        details = middleware_details(path, route.line, route.receiver, route.offset, route.prefix, route.url, [] of String, forwarded_steps: route.steps)
         endpoint = Endpoint.new(route.url, route.method, details)
-        route.url.scan(/:(\w+)/) do |pm|
-          endpoint.push_param(Param.new(pm[1], "", "path"))
+        Noir::URLPath.add_params(endpoint, route.url, Noir::URLPath::COLON_WORD)
+        if handler_idx = route.handler_arg
+          source, start = route.args[handler_idx]
+          step = source.strip
+          handler = Noir::JSRouteExtractor.named_handler(step, content, path, true)
+          facts = handler ? Noir::JSRouteExtractor.handler_definition_facts(handler, false) : nil
+          handler = nil unless Noir::JSRouteExtractor.serves?(facts)
+          handler ||= Noir::JSRouteExtractor.inline_handler(step, line_number_for_index(content, start + source.size - source.lstrip.size), content, path, true)
+          endpoint.handler = handler
+          Noir::JSRouteExtractor.apply_handler_facts(endpoint, facts)
         end
         attach_js_callees(endpoint, helper_call_callees(route, content, path)) if include_callee
-        result << endpoint
+        endpoint.prefix_template = route.prefix_template
+        if resolution = route.path_resolution
+          endpoint.mark_resolution("prefix", resolution)
+        end
+        if site = route.site
+          (template_calls[site] ||= [] of Endpoint) << endpoint
+        else
+          result << endpoint
+        end
       end
     end
 

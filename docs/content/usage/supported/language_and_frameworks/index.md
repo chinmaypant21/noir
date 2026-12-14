@@ -232,7 +232,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">ASP.NET Core MVC</h3>
+    <h3 class="tech-card-title">ASP.NET Core MVC <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -259,7 +259,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">ASP.NET Core Minimal API</h3>
+    <h3 class="tech-card-title">ASP.NET Core Minimal API <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -305,7 +305,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     <div class="tech-card-row">
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
-        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
         <span class="tech-chip on">signals</span>
@@ -359,7 +359,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     <div class="tech-card-row">
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
-        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
         <span class="tech-chip on">signals</span>
@@ -461,6 +461,33 @@ This is the map: every framework Noir can read, and how much of each one it unde
         <span class="tech-chip off">cookie</span>
         <span class="tech-chip off">static</span>
         <span class="tech-chip on">websocket</span>
+        <span class="tech-chip off">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">Model Context Protocol (C# SDK)</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip off">method</span>
+        <span class="tech-chip on">query</span>
+        <span class="tech-chip on">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip off">header</span>
+        <span class="tech-chip off">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
         <span class="tech-chip off">callee</span>
       </div>
     </div>
@@ -1504,7 +1531,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Phoenix</h3>
+    <h3 class="tech-card-title">Phoenix <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -1767,7 +1794,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Chi</h3>
+    <h3 class="tech-card-title">Chi <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -1813,7 +1840,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     <div class="tech-card-row">
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
-        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
         <span class="tech-chip on">signals</span>
@@ -1821,7 +1848,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Echo</h3>
+    <h3 class="tech-card-title">Echo <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -1902,7 +1929,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Gin</h3>
+    <h3 class="tech-card-title">Gin <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -1956,7 +1983,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Gorilla Mux</h3>
+    <h3 class="tech-card-title">Gorilla Mux <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -2110,6 +2137,60 @@ This is the map: every framework Noir can read, and how much of each one it unde
     <div class="tech-card-row">
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
+        <span class="tech-chip on">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">Model Context Protocol (Go SDK)</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip off">method</span>
+        <span class="tech-chip on">query</span>
+        <span class="tech-chip on">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip off">header</span>
+        <span class="tech-chip off">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip off">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">NATS and Google Cloud Pub/Sub (Go)</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip off">method</span>
+        <span class="tech-chip off">query</span>
+        <span class="tech-chip off">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip off">header</span>
+        <span class="tech-chip off">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip off">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
         <span class="tech-chip off">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
@@ -2137,7 +2218,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     <div class="tech-card-row">
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
-        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
         <span class="tech-chip on">signals</span>
@@ -2719,7 +2800,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     <div class="tech-card-row">
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
-        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
         <span class="tech-chip on">signals</span>
@@ -2827,6 +2908,33 @@ This is the map: every framework Noir can read, and how much of each one it unde
     <div class="tech-card-row">
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
+        <span class="tech-chip on">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">Model Context Protocol (Java SDK)</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip off">method</span>
+        <span class="tech-chip on">query</span>
+        <span class="tech-chip on">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip off">header</span>
+        <span class="tech-chip off">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip off">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
         <span class="tech-chip off">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
@@ -2881,7 +2989,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     <div class="tech-card-row">
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
-        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
         <span class="tech-chip on">signals</span>
@@ -2916,7 +3024,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Spring</h3>
+    <h3 class="tech-card-title">Spring <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -2951,6 +3059,33 @@ This is the map: every framework Noir can read, and how much of each one it unde
         <span class="tech-chip on">method</span>
         <span class="tech-chip on">query</span>
         <span class="tech-chip on">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip off">header</span>
+        <span class="tech-chip off">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip off">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">Spring Message Listeners (Kafka, RabbitMQ, SQS)</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip off">method</span>
+        <span class="tech-chip off">query</span>
+        <span class="tech-chip off">path</span>
         <span class="tech-chip on">body</span>
         <span class="tech-chip off">header</span>
         <span class="tech-chip off">cookie</span>
@@ -3048,7 +3183,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     <div class="tech-card-row">
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
-        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
         <span class="tech-chip on">signals</span>
@@ -3097,6 +3232,33 @@ This is the map: every framework Noir can read, and how much of each one it unde
         <span class="tech-chip off">static</span>
         <span class="tech-chip off">websocket</span>
         <span class="tech-chip on">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">BullMQ</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip off">method</span>
+        <span class="tech-chip off">query</span>
+        <span class="tech-chip off">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip off">header</span>
+        <span class="tech-chip off">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip off">callee</span>
       </div>
     </div>
     <div class="tech-card-row">
@@ -3326,7 +3488,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Express</h3>
+    <h3 class="tech-card-title">Express <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -3353,7 +3515,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Fastify</h3>
+    <h3 class="tech-card-title">Fastify <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -3583,6 +3745,60 @@ This is the map: every framework Noir can read, and how much of each one it unde
         <span class="tech-chip on">static</span>
         <span class="tech-chip off">websocket</span>
         <span class="tech-chip on">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">MCP SDK</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip on">method</span>
+        <span class="tech-chip on">query</span>
+        <span class="tech-chip on">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip off">header</span>
+        <span class="tech-chip off">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip on">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">Medusa</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip on">method</span>
+        <span class="tech-chip on">query</span>
+        <span class="tech-chip on">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip on">header</span>
+        <span class="tech-chip on">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip off">callee</span>
       </div>
     </div>
     <div class="tech-card-row">
@@ -3966,7 +4182,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     <div class="tech-card-row">
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
-        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
         <span class="tech-chip on">signals</span>
@@ -4087,7 +4303,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Ktor</h3>
+    <h3 class="tech-card-title">Ktor <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -4114,7 +4330,34 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Spring</h3>
+    <h3 class="tech-card-title">Model Context Protocol (Kotlin SDK)</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip off">method</span>
+        <span class="tech-chip on">query</span>
+        <span class="tech-chip on">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip off">header</span>
+        <span class="tech-chip off">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip off">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">Spring <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -4448,7 +4691,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Laravel</h3>
+    <h3 class="tech-card-title">Laravel <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -4610,7 +4853,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Nextcloud</h3>
+    <h3 class="tech-card-title">Nextcloud <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -4619,7 +4862,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
         <span class="tech-chip on">query</span>
         <span class="tech-chip on">path</span>
         <span class="tech-chip on">body</span>
-        <span class="tech-chip off">header</span>
+        <span class="tech-chip on">header</span>
         <span class="tech-chip off">cookie</span>
         <span class="tech-chip off">static</span>
         <span class="tech-chip off">websocket</span>
@@ -5025,6 +5268,33 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
+    <h3 class="tech-card-title">Celery</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip off">method</span>
+        <span class="tech-chip off">query</span>
+        <span class="tech-chip off">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip off">header</span>
+        <span class="tech-chip off">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip off">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
     <h3 class="tech-card-title">Chalice</h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
@@ -5079,7 +5349,34 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Django</h3>
+    <h3 class="tech-card-title">Connexion</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip on">method</span>
+        <span class="tech-chip on">query</span>
+        <span class="tech-chip on">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip on">header</span>
+        <span class="tech-chip on">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip on">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">Django <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -5160,7 +5457,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">FastAPI</h3>
+    <h3 class="tech-card-title">FastAPI <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -5214,7 +5511,34 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Flask</h3>
+    <h3 class="tech-card-title">FastMCP</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip on">method</span>
+        <span class="tech-chip on">query</span>
+        <span class="tech-chip on">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip on">header</span>
+        <span class="tech-chip on">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip on">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">Flask <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -5314,7 +5638,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     <div class="tech-card-row">
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
-        <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
         <span class="tech-chip on">signals</span>
@@ -5342,6 +5666,33 @@ This is the map: every framework Noir can read, and how much of each one it unde
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
         <span class="tech-chip on">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">Model Context Protocol Python SDK</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip on">method</span>
+        <span class="tech-chip on">query</span>
+        <span class="tech-chip on">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip off">header</span>
+        <span class="tech-chip off">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip on">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip off">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
         <span class="tech-chip on">signals</span>
@@ -5818,7 +6169,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Rails</h3>
+    <h3 class="tech-card-title">Rails <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -5865,6 +6216,33 @@ This is the map: every framework Noir can read, and how much of each one it unde
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
         <span class="tech-chip on">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">Sidekiq</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip off">method</span>
+        <span class="tech-chip off">query</span>
+        <span class="tech-chip off">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip off">header</span>
+        <span class="tech-chip off">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip off">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip off">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
         <span class="tech-chip on">signals</span>
@@ -5931,7 +6309,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
 
 <div class="tech-grid">
   <article class="tech-card">
-    <h3 class="tech-card-title">Actix Web</h3>
+    <h3 class="tech-card-title">Actix Web <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -5958,7 +6336,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">Axum</h3>
+    <h3 class="tech-card-title">Axum <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -6113,6 +6491,33 @@ This is the map: every framework Noir can read, and how much of each one it unde
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
         <span class="tech-chip on">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">Model Context Protocol (Rust SDK)</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip off">method</span>
+        <span class="tech-chip on">query</span>
+        <span class="tech-chip on">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip off">header</span>
+        <span class="tech-chip off">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip off">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip off">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
         <span class="tech-chip on">signals</span>
@@ -6756,7 +7161,7 @@ This is the map: every framework Noir can read, and how much of each one it unde
     </div>
   </article>
   <article class="tech-card">
-    <h3 class="tech-card-title">NestJS</h3>
+    <h3 class="tech-card-title">NestJS <span class="tech-chip">core</span></h3>
     <div class="tech-card-row">
       <span class="tech-card-label">Route</span>
       <div class="tech-card-chips">
@@ -6884,6 +7289,33 @@ This is the map: every framework Noir can read, and how much of each one it unde
       <span class="tech-card-label">AI Context</span>
       <div class="tech-card-chips">
         <span class="tech-chip off">guards</span>
+        <span class="tech-chip on">sinks</span>
+        <span class="tech-chip on">validators</span>
+        <span class="tech-chip on">signals</span>
+      </div>
+    </div>
+  </article>
+  <article class="tech-card">
+    <h3 class="tech-card-title">n8n</h3>
+    <div class="tech-card-row">
+      <span class="tech-card-label">Route</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">endpoint</span>
+        <span class="tech-chip on">method</span>
+        <span class="tech-chip on">query</span>
+        <span class="tech-chip on">path</span>
+        <span class="tech-chip on">body</span>
+        <span class="tech-chip off">header</span>
+        <span class="tech-chip off">cookie</span>
+        <span class="tech-chip off">static</span>
+        <span class="tech-chip off">websocket</span>
+        <span class="tech-chip on">callee</span>
+      </div>
+    </div>
+    <div class="tech-card-row">
+      <span class="tech-card-label">AI Context</span>
+      <div class="tech-card-chips">
+        <span class="tech-chip on">guards</span>
         <span class="tech-chip on">sinks</span>
         <span class="tech-chip on">validators</span>
         <span class="tech-chip on">signals</span>

@@ -348,6 +348,7 @@ class ConfigInitializer
       "tls_skip_verify"              => YAML::Any.new(false),
       "all_taggers"                  => YAML::Any.new(false),
       "use_taggers"                  => YAML::Any.new(""),
+      "tagger_rules_path"            => YAML::Any.new([] of YAML::Any),
       "diff"                         => YAML::Any.new(""),
       "diff_ref"                     => YAML::Any.new(""),
       "fail_on"                      => YAML::Any.new(""),
@@ -510,6 +511,10 @@ class ConfigInitializer
       # To see the list of all taggers, run: noir list taggers
       use_taggers: "#{options["use_taggers"]}"
 
+      # Custom YAML tag rules (files or directories); they always run
+      # Format: https://github.com/owasp-noir/noir/blob/main/src/tagger/rules/README.md
+      tagger_rules_path: []
+
       # The diff file to use
       diff: "#{options["diff"]}"
 
@@ -518,7 +523,7 @@ class ConfigInitializer
       diff_ref: "#{options["diff_ref"]}"
 
       # Exit 3 when the diff has any of these (--fail-on)
-      # e.g "added,auth-removed" (added, removed, changed, auth-removed)
+      # e.g "added,auth-removed" (added, removed, changed, auth-removed, access-widened)
       fail_on: "#{options["fail_on"]}"
 
       # The passive rules to use

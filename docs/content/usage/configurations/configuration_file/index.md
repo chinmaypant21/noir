@@ -6,7 +6,9 @@ sort_by = "weight"
 
 +++
 
+{% mascot(mood="fix") %}
 Put the options you use on every scan in a `config.yaml` file, so you don't have to retype them.
+{% end %}
 
 ## File Location
 
@@ -24,7 +26,7 @@ Settings in the config file are defaults; command-line flags override them. Use 
 noir scan . --config-file ./ci/noir.yaml
 ```
 
-You can also manage the config file directly through `noir config`:
+Manage the config file with `noir config`:
 
 ```bash
 noir config init   # create the default config (idempotent)
@@ -102,7 +104,7 @@ noir scan /path/to/my/project -f json -u https://api.example.com --exclude-codes
 
 ## Key reference
 
-`noir config init` writes a fully commented file with every supported key. The example above shows only some of them; CLI flags always override the file. Keys below match the generated file (legacy v0 names such as `send_es` / `send_proxy` still load, but migrate to the v1 names).
+`noir config init` writes a fully commented file with every supported key. The example above shows only some of them. The keys below match the generated file. Legacy v0 names such as `send_es` / `send_proxy` still load, but migrate to the v1 names.
 
 ### Scan paths and scope
 
@@ -114,7 +116,7 @@ noir scan /path/to/my/project -f json -u https://api.example.com --exclude-codes
 | `techs` | CSV | `-t` / `--techs` | Add techs to the analyzer set (on top of auto-detect) |
 | `only_techs` | CSV | `--only-techs` | Restrict which tech detectors run |
 | `exclude_techs` | CSV | `--exclude-techs` | Drop techs from the final set after detection |
-| `concurrency` | int | `--concurrency` / `NOIR_CONCURRENCY` | Worker count (default: CPU count clamped to 4–32). Precedence: flag > `NOIR_CONCURRENCY` > config > default |
+| `concurrency` | int | `--concurrency` / `NOIR_CONCURRENCY` | Worker count (default: CPU count clamped to 4-32). Precedence: flag > `NOIR_CONCURRENCY` > config > default |
 
 ### Output
 
@@ -157,6 +159,7 @@ noir scan /path/to/my/project -f json -u https://api.example.com --exclude-codes
 | `passive_scan_no_update_check` | bool | `--passive-scan-no-update-check` | Skip update check |
 | `all_taggers` | bool | `-T` / `--use-all-taggers` | Enable every tagger |
 | `use_taggers` | CSV | `--use-taggers` | Enable selected taggers |
+| `tagger_rules_path` | list | `--tagger-rules` | Custom YAML tag rule files or directories (always run) |
 
 ### Probe and export
 

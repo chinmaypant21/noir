@@ -6,7 +6,11 @@ sort_by = "weight"
 
 +++
 
-Noir reports the entry points of an Android or iOS app as endpoints. These are the deep links and exported components the app exposes to the outside world. Noir also links each one to the source code that handles it.
+Noir reports the entry points of an Android or iOS app as endpoints. These are the deep links and exported components the app exposes to the outside world.
+
+{% mascot(mood="call") %}
+Noir also links each one to the source code that handles it.
+{% end %}
 
 Deep links are a classic mobile attack surface. An externally supplied URL or intent flows into the app and can reach a WebView, an SQL query, or another component.
 
@@ -88,11 +92,12 @@ With `--ai-context`, the handler body feeds Noir's source / sink / guard inferen
 
 **General**
 
-* Source code must be present for handler linkage. A manifest- or plist-only scan still yields the endpoints, just without callees, params, or AI context.
+* Source code must be present for handler linkage. A manifest- or plist-only scan still yields the endpoints, but without callees, params, or AI context.
 
 **Android**
 
 * **gradle placeholders**: Noir reads the nearest `build.gradle(.kts)` above the manifest. When the same placeholder is declared more than once (e.g. a `buildTypes` override), the first declaration (by convention `defaultConfig`) wins. Variant-specific values are not modeled. A placeholder with no gradle value stays verbatim in the URL, and the endpoint is tagged `unresolved`.
+* **Library modules**: a module whose build script has no `applicationId` (and applies no application plugin) is merged into the application that consumes it: the only application module `settings.gradle(.kts)` includes, or else the only one whose build script names the module. Its components are reported in that application's package, `${applicationId}` resolves to that application's id, and relative class names (`.Foo`) expand against the library namespace.
 * **Jetpack Navigation**: scheme-less URIs (which match both http and https at runtime) are emitted once under `https`. `{arg}` segments become `:arg` path params, `?key={arg}` query placeholders become `query` params, and a trailing `.*` wildcard keeps the literal prefix.
 * **Components without an intent-filter**: an `android:exported="true"` component with no intent-filter is reported as an explicit-intent surface (`android-intent`, with `explicit`/`exported`/`component_type` in metadata). An explicit intent naming the component still reaches it, even with no action, category, or data URI.
   * A filter-less component that is not exported, or is `android:enabled="false"`, is not reported.

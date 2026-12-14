@@ -1,4 +1,5 @@
 require "../../engines/elixir_engine"
+require "../../../miniparsers/elixir_plug_json_body"
 require "../../../utils/call_fold"
 
 module Analyzer::Elixir
@@ -31,7 +32,7 @@ module Analyzer::Elixir
       rerooted = [] of Endpoint
       @result.each do |endpoint|
         location = endpoint.details.code_paths.first?
-        next if endpoint.method == "FORWARD" && location && forwarded_at.includes?({location.path, location.line || 0})
+        next if endpoint.method == "ANY" && location && forwarded_at.includes?({location.path, location.line || 0})
 
         mod = location.try { |loc| module_by_path[loc.path]? }
         prefixes = mod ? forward_prefixes(mod, forwards, module_by_path, prefix_cache, Set(String).new) : [] of String
@@ -165,6 +166,10 @@ module Analyzer::Elixir
       return endpoints unless content.matches?(PLUG_ROUTE_EVIDENCE_RE)
 
       include_callee = callees_needed?
+      # `mix format` writes `get("/x") do`; read the parenthesised macro as
+      # `get "/x"`, only in a real Plug.Router so HTTP-client `get("/x")`
+      # calls stay out.
+      plug_router = content.matches?(PLUG_ROUTER_USE_RE)
 
       # Find all route blocks and extract params
       lines = content.lines
@@ -192,6 +197,7 @@ module Analyzer::Elixir
         code = strip_trailing_comment(line).strip
         next if code.empty?
 
+        code = code.sub(PLUG_PAREN_MACRO_RE, "\\1 ") if plug_router
         line_endpoints = line_to_endpoint(code)
         line_endpoints.each do |endpoint|
           unless endpoint.method.empty?
@@ -220,10 +226,11 @@ module Analyzer::Elixir
       # Find the end of the current route block (find matching "end")
       end_index = block_end || find_block_end(lines, start_index)
       return params if end_index == -1
+      block_lines = lines[start_index..end_index]
 
       # Extract parameters from the block content, with a wrapped read
       # (`get_req_header(` / `conn,` / `"x-key"` / `)`) folded.
-      Noir::CallFold.fold(lines[start_index..end_index]) { |l| strip_trailing_comment(l) }.each do |line|
+      Noir::CallFold.fold(block_lines) { |l| strip_trailing_comment(l) }.each do |line|
         has_conn = line.includes?("conn.")
         has_header = line.includes?("get_req_header")
         next unless has_conn || has_header
@@ -292,6 +299,10 @@ module Analyzer::Elixir
         end
       end
 
+      Noir::ElixirPlugJsonBody.keys(block_lines) { |line| elixir_block_depth_delta(line) }.each do |key|
+        params << Param.new(key, "", "json")
+      end
+
       params
     end
 
@@ -348,7 +359,7 @@ module Analyzer::Elixir
       "delete"  => "DELETE",
       "head"    => "HEAD",
       "options" => "OPTIONS",
-      "forward" => "FORWARD",
+      "forward" => "ANY", # The mount delegates every method to the target plug.
       # RFC 10008, shipped in elixir-plug/plug#1319 (merged 2026-06-25).
       "query" => "QUERY",
     }
@@ -360,6 +371,8 @@ module Analyzer::Elixir
     PLUG_ROUTE_PATTERNS = PLUG_ROUTE_MACROS.keys.to_h do |verb|
       {verb, Regex.new("(?:^|[^.\\w])#{verb}\\s+[\"']([^\"']+)[\"']")}
     end
+
+    PLUG_PAREN_MACRO_RE = /\A(get|post|put|patch|delete|head|options|query|match|forward)\s*\(\s*/
 
     def line_to_endpoint(line : String) : Array(Endpoint)
       endpoints = Array(Endpoint).new
@@ -399,6 +412,8 @@ module Analyzer::Elixir
         end
       end
 
+      # A `forward` mount (ANY) is a prefix, not a route with params.
+      endpoints.each { |endpoint| add_plug_path_params(endpoint) unless endpoint.method == "ANY" }
       endpoints
     end
 

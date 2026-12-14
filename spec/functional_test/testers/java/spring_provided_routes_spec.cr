@@ -30,8 +30,9 @@ expected_endpoints = [
     Param.new("secret", "", "form"),
   ]),
   Endpoint.new("/signout", "POST"),
-  Endpoint.new("/oauth2/authorization/{registrationId}", "GET"),
+  Endpoint.new("/oauth2/authorization/{registrationId}", "GET", [Param.new("registrationId", "", "path")]),
   Endpoint.new("/sso/callback/{registrationId}", "GET", [
+    Param.new("registrationId", "", "path"),
     Param.new("code", "", "query"),
     Param.new("state", "", "query"),
   ]),
@@ -52,5 +53,12 @@ describe "Spring framework-provided routes", tags: "functional" do
       "/oauth2/authorization/{registrationId}", "/signin/do", "/signout",
       "/sso/callback/{registrationId}",
     ])
+  end
+
+  it "points the logout route at its LogoutSuccessHandler" do
+    handler = tester.endpoints.find!(&.url.==("/signout")).handler.not_nil!
+    handler.name.should eq("SignoutHandler.onLogoutSuccess")
+    handler.path.not_nil!.should end_with("com/example/SignoutHandler.java")
+    handler.line.should eq(10)
   end
 end

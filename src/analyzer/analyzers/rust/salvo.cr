@@ -1,4 +1,5 @@
 require "../../engines/rust_engine"
+require "../../../miniparsers/rust_expression_context"
 require "../../../ext/tree_sitter/tree_sitter"
 require "../../../miniparsers/rust_callee_extractor_ts"
 
@@ -27,6 +28,8 @@ module Analyzer::Rust
   # body as an expression fragment and mapping line numbers back.
   class Salvo < RustEngine
     analyzer_for "rust_salvo"
+
+    PATH_SLOTS = {Noir::URLPath::ANGLE_WORD, Noir::URLPath::BRACE_REST_PIPE}
 
     # Only files inside a crate that depends on `salvo`. See
     # `RustEngine#crate_dependencies` — without this every Rust analyzer
@@ -82,9 +85,7 @@ module Analyzer::Rust
     # files that actually carry a `#[handler]` so plain modules cost nothing.
     private def build_global_handler_info : Hash(ScopedNameKey, HandlerInfo)
       info = {} of ScopedNameKey => HandlerInfo
-      all_files.each do |fpath|
-        next unless File.exists?(fpath) && File.extname(fpath) == ".rs"
-        next if RustEngine.test_path?(base_relative_path(fpath))
+      accepted_rust_files.each do |fpath|
         base = crate_scope_for(fpath)
         src = read_file_content(fpath)
         next unless src.includes?("#[handler]")
@@ -142,7 +143,8 @@ module Analyzer::Rust
 
           details = Details.new(PathInfo.new(path, attr_row))
           endpoint = Endpoint.new(route_path, method, details)
-          extract_path_params(route_path, endpoint)
+          Noir::URLPath.add_params(endpoint, route_path, *PATH_SLOTS)
+          endpoint.handler = rust_handler(function, source, path)
           extract_function_params(function, source, endpoint)
           attach_handler_callees(function, source, path, endpoint) if include_callee
 
@@ -205,11 +207,12 @@ module Analyzer::Rust
           full_path = ext.empty? ? route_path : join_router_path(ext, route_path)
           details = Details.new(PathInfo.new(path, row))
           endpoint = Endpoint.new("/#{canonicalize_salvo_path(full_path).lstrip('/')}", method, details)
-          extract_path_params(full_path, endpoint)
+          Noir::URLPath.add_params(endpoint, full_path, *PATH_SLOTS)
 
           if handler_name
             leaf = handler_name.split("::").last
             if handler_function = function_index[leaf]?
+              endpoint.handler = local_handler(handler_name, function_index, original_source, path)
               extract_function_params(handler_function, original_source, endpoint)
               attach_handler_callees(handler_function, original_source, path, endpoint) if include_callee
             elsif info = @global_handler_info.try(&.[{crate_scope_for(path), leaf}]?)
@@ -248,7 +251,7 @@ module Analyzer::Rust
       route_path = find_chain_path(fn_node, source, router_prefixes, crate_scope_for(file_path))
       return unless route_path
 
-      handler_name = first_handler_argument(call, source)
+      handler_name = first_identifier_argument(call, source)
       {route_path, verb.upcase, handler_name}
     end
 
@@ -449,19 +452,6 @@ module Analyzer::Rust
       {route_path, method, Noir::TreeSitter.node_start_row(attr_item) + 1}
     end
 
-    # Salvo path params come in two flavours: the legacy angle form
-    # (`<id>`) and the modern brace form (`{id}`, `{*rest}`, `{**path}`,
-    # and regex-constrained `{id|[0-9]+}`). Strip capture markers and any
-    # inline regex constraint so the param name stays clean.
-    private def extract_path_params(route : String, endpoint : Endpoint)
-      route.scan(/<(\w+)>/) do |match|
-        push_path_param(endpoint, match[1])
-      end
-      route.scan(/\{\**(\w+)(?:\|[^}]*)?\}/) do |match|
-        push_path_param(endpoint, match[1])
-      end
-    end
-
     # Strip the constraint from salvo brace params for the emitted URL,
     # keeping the bare name: `{id|[0-9]+}` / `{id:guid}` -> `{id}`,
     # `{**rest}` and `<id>` untouched. Uses balanced-brace matching so a
@@ -504,11 +494,6 @@ module Analyzer::Rust
       end
     end
 
-    private def push_path_param(endpoint : Endpoint, name : String)
-      return if endpoint.params.any? { |p| p.name == name && p.param_type == "path" }
-      endpoint.push_param(Param.new(name, "", "path"))
-    end
-
     # Walk parameters + body looking for QueryParam / JsonBody /
     # FormBody / req.header / req.cookie shapes. Bounded to the
     # function so unrelated calls in the file don't bleed in.
@@ -546,8 +531,13 @@ module Analyzer::Rust
             endpoint.push_param(Param.new(name, "", type)) unless endpoint.params.any? { |p| p.name == name && p.param_type == type }
           end
           # Salvo's request-side body extractors: `req.parse_json::<T>()` /
-          # `req.extract::<T>()` (JSON) and `req.parse_form::<T>()` (form).
-          if (base.ends_with?(".parse_json") || base.ends_with?(".extract")) && !endpoint.params.any? { |p| p.name == "body" && p.param_type == "json" }
+          # `req.parse_form::<T>()`. Untyped extract() keeps the JSON fallback.
+          if base.ends_with?(".parse_json") || base.ends_with?(".extract")
+            if base.ends_with?(".extract")
+              binding = Noir::RustExpressionContext.bound_type(node, source)
+              next if binding.try(&.matches?(/\A(?:\w+::)*(?:QueryParam|FormBody)(?:\s*<|\z)/))
+            end
+            next if endpoint.params.any? { |p| p.name == "body" && p.param_type == "json" }
             endpoint.push_param(Param.new("body", "", "json"))
           end
           if base.ends_with?(".parse_form") && !endpoint.params.any? { |p| p.name == "form" && p.param_type == "form" }
@@ -565,21 +555,6 @@ module Analyzer::Rust
           end
         end
       end
-    end
-
-    # First identifier / scoped-path argument of a call, used as the
-    # handler name. `get(create_user)` → `create_user`,
-    # `get(html::pages::login)` → `html::pages::login`.
-    private def first_handler_argument(call : LibTreeSitter::TSNode, source : String) : String?
-      args = Noir::TreeSitter.field(call, "arguments")
-      return unless args
-      Noir::TreeSitter.each_named_arg(args) do |child|
-        case Noir::TreeSitter.node_type(child)
-        when "identifier", "scoped_identifier"
-          return Noir::TreeSitter.node_text(child, source)
-        end
-      end
-      nil
     end
 
     # Collect re-parseable expression fragments for every macro body that
@@ -636,9 +611,7 @@ module Analyzer::Rust
     private def build_fn_external_prefixes : Hash(ScopedNameKey, Array(String))
       edges = Hash(ScopedNameKey, Array(PrefixEdge)).new
       pushed = Set(ScopedNameKey).new
-      all_files.each do |fpath|
-        next unless File.exists?(fpath) && File.extname(fpath) == ".rs"
-        next if RustEngine.test_path?(base_relative_path(fpath))
+      accepted_rust_files.each do |fpath|
         base = crate_scope_for(fpath)
         src = read_file_content(fpath)
         next unless src.matches?(FN_EDGE_EVIDENCE_RE)

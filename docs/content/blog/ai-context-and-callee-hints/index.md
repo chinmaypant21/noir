@@ -5,20 +5,21 @@ date = "2026-05-24"
 tags = ["v1", "ai-context", "callee", "design"]
 authors = ["hahwul"]
 template = "blog_post"
+cover = "cover.webp"
 +++
 
-Around November 2025, AI changed how software gets built, and source-code vulnerability analysis has been moving in the same direction ever since.
+Since late 2025 or so, AI has changed how a lot of software gets built, and source-code vulnerability analysis has been heading the same way.
 
-A lot of AI-based source-code analysis tools and approaches follow the same shape: feed code in, ask an LLM, get a report back. To actually work well, the LLM needs to know *what to look at*. Drop the whole codebase on it and you burn tokens while still missing the spots that need attention.
+Many AI-based source-code analysis tools and approaches follow the same shape: feed code in, ask an LLM, get a report back. To work well, the LLM needs to know *what to look at*. Drop the whole codebase on it and you burn tokens while still missing the spots that need attention.
 
 Noir v1 ships two flags that extract that "what to look at" upfront and pack it into the output.
 
-- `--include-callee`: adds a 1-hop callee graph to each endpoint as a `callees` array
+- `--include callee`: adds a 1-hop callee graph to each endpoint as a `callees` array
 - `--ai-context`: includes the same callee data and sorts it into five security categories under `ai_context`
 
 ## --include-callee: who calls whom
 
-The simpler of the two. Parses each endpoint handler body with tree-sitter and pulls out 1-hop callees as `{name, path, line}`.
+The simpler of the two. It parses each endpoint handler body with tree-sitter and pulls out 1-hop callees as `{name, path, line}`.
 
 ```bash
 $ noir -b ./flask_app --include callee -f json
@@ -46,7 +47,7 @@ To an LLM this reads as "to review this endpoint, also look at `utils.py:3` and 
 
 - **guards**: auth middleware / decorators / access-control checks
 - **callees**: same as above but enriched with a code snippet and a confidence score
-- **sinks**: potential SQL / command-exec / file-I/O / redirect / template-render endpoints
+- **sinks**: potential SQL / command-exec / file-I/O / redirect / template-render calls
 - **validators**: input-validation calls
 - **signals**: heuristic flags like `state_change`, `credential_input`, `guard_absence`
 
@@ -87,7 +88,7 @@ What the LLM gets from this single endpoint
 3. There's a `guard_absence`: no auth decorator detected
 4. There's a `sql` sink: `User.query.filter`
 
-For a human reviewer and an LLM alike, four signals stacked on one handler send a clear message: review this first. A credential-handling endpoint with no auth on top is priority 1, no further reasoning needed.
+For a human reviewer and an LLM alike, four signals stacked on one handler send a clear message: review this first. A credential-handling endpoint with no auth on top is priority one; there isn't much to debate.
 
 For contrast, here's a case where `--ai-context` did pick up auth (flask_auth fixture)
 
@@ -111,7 +112,7 @@ The `@login_required` decorator landed in `guards`. To an LLM that's a negative 
 
 ## Hint and sink at the same time
 
-The interesting bit is that these flags work as both hint and sink at once.
+These flags work as both hint and sink at once.
 
 - As a **hint**: pre-curated per-endpoint context narrows the LLM's attention. Instead of "review the entire codebase", it's "this handler plus these files".
 - As a **sink** (the source-to-sink kind): the `sinks` bucket lists framework-aware candidates for where data might land. A generic LLM *can* reason that `User.query.filter` is SQL, but it burns tokens doing so every time. Noir pre-labels them so the LLM can skip that reasoning step.

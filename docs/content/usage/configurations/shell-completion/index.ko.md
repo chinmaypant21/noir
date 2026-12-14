@@ -6,7 +6,9 @@ sort_by = "weight"
 
 +++
 
-`Tab` 키로 Noir의 명령어, 플래그, 옵션을 자동완성할 수 있습니다. Noir는 네 가지 셸용 완성 스크립트를 만들어 줍니다.
+{% mascot(mood="good", side="right") %}
+명령어나 플래그, 옵션이 가물가물할 땐 `Tab`을 눌러 봐. 네 가지 셸에서 자동완성을 설정하는 법을 알려 줄게.
+{% end %}
 
 ## Zsh
 
@@ -74,4 +76,4 @@ echo 'use noir' >> ~/.config/elvish/rc.elv
 
 ## Homebrew 사용자
 
-Homebrew로 설치했다면 셸 자동완성이 이미 설정되어 있어 별도 작업이 필요 없습니다.
+Homebrew로 설치했다면 셸 자동완성이 이미 설정되어 있습니다.

@@ -92,8 +92,12 @@ PATCH /items/:id  src/handlers.go:18  go_gin  handler=updateItem@src/items.go:40
   recorded at all. Callee paths are the call site, so `reach` on a file that
   only *defines* called functions is empty, and stderr says so.
 - `trace` prints `matched_by` (in text too): `exact`, `pattern` (one
-  placeholder per segment: `{id}`, `:id`, `<int:pk>`, `[id]`, `$id`, `*`) or
-  `wildcard` (`**`, `*path`, `{path*}`, `[...slug]`). Every matching route is
+  placeholder per segment: `{id}`, `:id`, `<int:pk>`, `[id]`, `$id`, `*`),
+  `wildcard` (`**`, `*path`, `{path*}`, `{*path}`, `{path...}`, `[...slug]`)
+  or `prefix` (an nginx/Ingress prefix location, a Go ServeMux `/x/`
+  subtree). `exact_ci` / `pattern_ci` / `wildcard_ci` differ from the route
+  only in letter case (routers that ignore case: ASP.NET, Express, Koa) and are
+  ranked after case-exact matches. A `cli://` or `mcp://` row is traced by its own URL. Every matching route is
   printed, most specific first; which one the framework dispatches to is its
   rule, so take the first. A HEAD request traces to the GET route. On a miss
   it prints `candidates` (the closest routes by shared segments, case and
@@ -109,16 +113,35 @@ Filters AND together; a comma list inside one filter is OR.
 --method GET,POST        --url <glob|substr>      --path <glob|substr>
 --handler <glob|substr>  --tech go_gin,python_django   --tag auth,admin
 --param <name,..>        --param-type query,json,form,header,cookie,path
---protocol http,ws,cli   --guard | --no-guard
+--protocol http,ws,cli,mcp   --guard | --no-guard
 --sink <kind,..|any>     --source <kind,..|any>   --signal <kind,..|any>
---validator <kind,..|any>
+--validator <kind,..|any> --seen-in <view,..>   --not-seen-in <view,..>
 ```
+
+`--seen-in` / `--not-seen-in` compare the sources that report a route: views
+are `code`, `spec` (OAS, gRPC, ...), `gateway` (nginx, Ingress, Kong, ...) and
+`traffic` (HAR, Postman, ...). Unlike every other filter, repeating
+`--seen-in` ANDs. `--seen-in code --not-seen-in spec` is served but
+undocumented; `--seen-in spec --not-seen-in code` is in the spec, served by
+nothing found. The match is the scan's own exact `(method, url)` merge. A
+gateway rule joins a route only on an exact method and path; a prefix or
+catch-all rule (`location /api`, an Ingress `/`) does not cover the routes
+under it yet, so an empty code+gateway result or a full "not behind a
+gateway" list is not a finding (stderr says so). `--seen-in gateway` alone
+lists the rules.
 
 A glob is one when it contains `*`, `?` or `[`: `*` crosses `/` (`'*users*'`
 finds `/accounts/users/`), `{id}` is literal (`'/owners/{ownerId}/*'` works as
 written), and a relative `--path` glob matches from any `/`. Without glob
 characters the value is a substring. `--param` with `--param-type` must be
-satisfied by the same parameter.
+satisfied by the same parameter. `--method POST` also lists `ANY` rows, which
+serve every method; `--method ANY` lists only those.
+
+`--exclude <filter>=<value>` (repeatable) drops what that filter would match,
+with the same names and value rules: `--exclude protocol=cli`,
+`--exclude path='tests/**'`, `--exclude sink=any`. It works with `--from`;
+the scan flags `--exclude-path` / `--exclude-techs` do not, because they
+only keep files or techs out of a live scan.
 
 A value that no endpoint in the report carries (a method, tech, tag, param,
 type, protocol or kind) is reported on stderr together with the values the
@@ -131,6 +154,7 @@ all, and the verb says so.
 ```bash
 for f in $(git diff --name-only main...HEAD); do noir reach "$f" --from report.json -f text; done
 noir scan ./app --diff-ref main -f json        # added / removed / changed endpoints, with auth changes
+noir query ./app --diff-ref main --no-guard --sink any   # filters over the added + changed endpoints only
 ```
 
 `reach` lists endpoints whose recorded evidence is in that file. It does not

@@ -1,0 +1,65 @@
+# Identity verification (bon-in-injeung): a Korean flow where a carrier or
+# credit bureau confirms who the user is, and the service receives the result.
+# Password reset belongs to the account_recovery tagger.
+key: identity_verification
+name: Identity Verification Tagger
+summary: Identifies identity verification endpoints
+order: 250
+tag:
+  tagger: IdentityVerification
+  description: Identity verification endpoint; check that the result is confirmed server-side with the provider instead of trusted from the client, that a verification cannot be replayed or reused by another account, and that CI/DI values are not exposed.
+match:
+  not:
+    path_extension: [css, js, mjs, map, png, jpg, jpeg, gif, svg, ico, webp,
+                     woff, woff2, ttf, otf, eot]
+  any:
+    # PortOne V2 looks a verification up at /identity-verifications/{id}.
+    - url_contains: [identity-verification, identity_verification, identityverification]
+    # The id the browser hands back after the PortOne V2 verification window.
+    - param: { name: identity_verification_id }
+    # KG Inicis unified auth posts authRequestUrl back to the merchant's successUrl.
+    - param: { name: authRequestUrl }
+    # KCB OkName, as gnuboard5 ships it under /plugin/okname/
+    # (hpcert*.php for mobile phone, ipin*.php for i-PIN).
+    - url_contains: [/plugin/okname/]
+    # Values KCB posts back with the result: the mobile transaction number
+    # and the encrypted i-PIN personal info.
+    - param: { name: [hs_cert_svc_tx_seqno, encPsnlInfo] }
+    # NHN KCP mobile identity verification, as gnuboard5 ships it under
+    # /plugin/kcpcert/ and /plugin/kcpcert_v2/. `kcp_cert_lib_ver` (v1) and
+    # `reg_cert_key` / `kcp_page_submit_yn` (v2) are KCP-specific fields, so
+    # they also catch a copy of the plugin served from another path.
+    - url_contains: [/plugin/kcpcert]
+    - param: { name: [kcp_cert_lib_ver, reg_cert_key, kcp_page_submit_yn] }
+    # CI (connecting information) and DI (duplication information) identify
+    # a verified person. Each name is short and common, so take both.
+    - all:
+        - param: { name: ci }
+        - param: { name: di }
+examples:
+  match:
+    - { url: "/identity-verifications/{identityVerificationId}" }
+    - { method: POST, url: /api/identity-verification/complete }
+    - { method: POST, url: /api/signup/verify, params: [{ name: identityVerificationId, type: json }] }
+    - { method: POST, url: /api/members, params: [{ name: ci, type: json }, { name: di, type: json }] }
+    - { method: POST, url: /member/inicis/success, params: [{ name: authRequestUrl }, { name: txId }] }
+    - { url: /plugin/okname/hpcert1.php }
+    - { method: POST, url: /plugin/okname/ipin2.php, params: [{ name: encPsnlInfo, type: form }] }
+    - { method: POST, url: /bbs/cert_result.php, params: [{ name: hs_cert_svc_tx_seqno, type: form }] }
+    - { url: /plugin/okname/ipin1.php }
+    - { url: /plugin/kcpcert/kcpcert_form.php }
+    - { method: POST, url: /plugin/kcpcert/kcpcert_result.php, params: [{ name: enc_cert_data, type: form }] }
+    - { url: /plugin/kcpcert_v2/kcpcert_form.php }
+    - { method: POST, url: /member/cert/result, params: [{ name: reg_cert_key, type: form }] }
+    - { method: POST, url: /bbs/cert_result.php, params: [{ name: kcp_cert_lib_ver, type: form }] }
+  no_match:
+    - { method: POST, url: /api/builds, params: [{ name: ci, type: json }] }
+    - { method: POST, url: /api/password/reset }
+    - { url: /api/identity }
+    - { method: POST, url: /email/verify, params: [{ name: token }] }
+    - { method: POST, url: /order/inicis/return, params: [{ name: authUrl }, { name: authToken }] }
+    - { url: /plugin/editor/cheditor5/upload.php }
+    - { url: /plugin/okname/assets/certification.js }
+    - { url: /plugin/kcpcert/lib/kcpcert.js }
+    - { method: POST, url: /api/certificates, params: [{ name: cert_no, type: json }] }
+    - { method: POST, url: /api/orders, params: [{ name: site_cd, type: json }] }

@@ -1,5 +1,6 @@
 require "../../engines/php_engine"
 require "../../../miniparsers/php_class_members"
+require "../../../tagger/framework_taggers/php/php_access"
 
 module Analyzer::Php
   # Nextcloud apps declare routes in `appinfo/routes.php`:
@@ -90,7 +91,7 @@ module Analyzer::Php
           controller, _, action = (fields["name"]? || "").partition('#')
           method = find_method(controllers, root, controller, action)
           details = Details.new(PathInfo.new(path, line_number_for_index(content, entry_open)))
-          endpoints << endpoint(route_url(id, ocs, fields["root"]?, url), (fields["verb"]? || "GET").upcase, details, method)
+          endpoints << endpoint(route_url(id, ocs, fields["root"]?, url), (fields["verb"]? || "GET").upcase, details, method, ocs)
         end
       end
 
@@ -104,7 +105,7 @@ module Analyzer::Php
           RESOURCE_ACTIONS.each do |action, verb, member|
             method = find_method(controllers, root, resource, action)
             details = Details.new(PathInfo.new(path, line))
-            endpoints << endpoint(member ? "#{base.rstrip('/')}/{id}" : base, verb, details, method)
+            endpoints << endpoint(member ? "#{base.rstrip('/')}/{id}" : base, verb, details, method, ocs)
           end
         end
       end
@@ -118,8 +119,9 @@ module Analyzer::Php
           verb = named["verb"]? || positional[0]?
           url = named["url"]? || positional[1]?
           next unless verb && url
-          url = route_url(id, attr[1] == "ApiRoute", named["root"]?, url)
-          endpoints << endpoint(url, verb.upcase, Details.new(PathInfo.new(path, method.line)), {path, method})
+          ocs = attr[1] == "ApiRoute"
+          url = route_url(id, ocs, named["root"]?, url)
+          endpoints << endpoint(url, verb.upcase, Details.new(PathInfo.new(path, method.line)), {path, method}, ocs)
         end
       end
     end
@@ -127,10 +129,12 @@ module Analyzer::Php
     # `route_url` with `{id}`-style params, plus the handler's other
     # arguments (Nextcloud fills them from the query string / body) and its
     # security attributes.
-    private def endpoint(route_url : String, verb : String, details : Details,
-                         method : {String, Noir::PhpClassMembers::Member}?) : Endpoint
+    private def endpoint(route_url : String, verb : String, details : Details, method : Resolved, ocs : Bool) : Endpoint
       params = extract_brace_path_params(route_url)
-      if method
+      # Every Nextcloud OCS API operation requires this framework-level
+      # header, even when the handler does not declare it as an argument.
+      params << Param.new("OCS-APIRequest", "", "header") if ocs
+      if method.is_a?(Tuple)
         controller_path, member = method
         details.add_path(PathInfo.new(controller_path, member.line)) unless details.code_paths.first?.try(&.path) == controller_path
         arg_type = verb == "GET" || verb == "DELETE" ? "query" : "form"
@@ -139,7 +143,10 @@ module Analyzer::Php
         end
       end
       endpoint = Endpoint.new(route_url, verb, params, details)
-      tag(endpoint, method[1].prelude) if method
+      case method
+      when Tuple  then tag(endpoint, method[1].prelude)
+      when String then tag(endpoint, method)
+      end
       endpoint
     end
 
@@ -154,7 +161,8 @@ module Analyzer::Php
                 else
                   "login + admin (default)"
                 end
-        endpoint.add_tag(Tag.new("auth", "Protected by Nextcloud #{guard}", TAGGER))
+        requires = Access.clauses(PhpAccess.nextcloud(prelude), "Nextcloud #{guard}")
+        endpoint.add_tag(Tag.new("auth", "Protected by Nextcloud #{guard}", TAGGER, requires: requires))
       end
       if prelude.matches?(/\bNoCSRFRequired\b/)
         endpoint.add_tag(Tag.new("nextcloud-no-csrf", "Nextcloud NoCSRFRequired: CSRF check disabled", TAGGER))
@@ -193,11 +201,36 @@ module Analyzer::Php
       fields
     end
 
-    # `note_api` + `get_all` → `NoteApiController::getAll` in the app.
-    private def find_method(cache : Hash(String, Methods), root : String, controller : String, action : String)
+    # How a route's action resolved: `{controller file, method}` in the app;
+    # the security attributes it has where the class chain ends at an OCP
+    # base (`""` for a method no attribute relaxes, which Nextcloud serves
+    # behind its default login + admin check); nil when the chain leaves
+    # what the scan can follow (a trait, another app, a subdirectory).
+    alias Resolved = ({String, Noir::PhpClassMembers::Member} | String)?
+
+    # `OCP\AppFramework` base controllers, and the attributes of the actions
+    # they give their subclasses.
+    OCP_BASE_ACTIONS = {
+      "Controller"                => {} of String => String,
+      "OCSController"             => {"preflightedcors" => "#[PublicPage] #[NoCSRFRequired] #[NoAdminRequired]"},
+      "ApiController"             => {"preflightedcors" => "#[PublicPage] #[NoCSRFRequired] #[NoAdminRequired]"},
+      "PublicShareController"     => {} of String => String,
+      "AuthPublicShareController" => {"showauthenticate" => "#[PublicPage]", "authenticate" => "#[PublicPage]"},
+    }
+
+    # `note_api` + `get_all` → `NoteApiController::getAll` in the app, or
+    # the action it inherits from a parent controller.
+    private def find_method(cache : Hash(String, Methods), root : String, controller : String, action : String) : Resolved
       return if controller.empty? || action.empty?
       name = camel(controller)
-      file = "#{name[0].upcase}#{name[1..]}Controller.php"
+      class_method(cache, root, "#{name[0].upcase}#{name[1..]}Controller", camel(action).downcase)
+    end
+
+    PARENT_CLASS_RE = /\bclass\s+\w+\s+extends\s+(\\?[\w\\]+)/
+    NAMESPACE_DECL  = /\bnamespace\s+([\w\\]+)\s*;/
+
+    private def class_method(cache : Hash(String, Methods), root : String, class_name : String, action : String, depth : Int32 = 0) : Resolved
+      file = "#{class_name}.php"
       # `OCA\<App>\Controller\<Name>Controller` autoloads from `lib/Controller/`.
       expected = File.join(root, "lib", "Controller", file)
       path = get_files_by_basename(file).find(&.==(expected)) || return
@@ -206,15 +239,25 @@ module Analyzer::Php
         each_method(read_file_content(path)) { |member| found[member.name.downcase] = member }
         found
       end
-      member = methods[camel(action).downcase]? || return
-      {path, member}
+      if member = methods[action]?
+        return {path, member}
+      end
+      return if depth >= 3
+      content = read_file_content(path)
+      parent = content.match(PARENT_CLASS_RE).try(&.[1]) || return
+      fqcn = qualify_class(parent, parse_use_imports(content), content.match(NAMESPACE_DECL).try(&.[1])).lchop('\\')
+      short = fqcn.split('\\').last
+      if fqcn.starts_with?("OCP\\")
+        OCP_BASE_ACTIONS[short]?.try { |actions| actions[action]? || "" }
+      elsif short != class_name
+        class_method(cache, root, short, action, depth + 1)
+      end
     end
 
     private def each_method(content : String, &)
-      lexer = Noir::PhpLexer.new(content)
-      masked = lexer.masked.join
-      Noir::PhpClassMembers.class_bodies(lexer, masked).each do |open, close|
-        Noir::PhpClassMembers.each(lexer, masked, open, close) do |member|
+      parser = Noir::PhpBlockParser.new(content)
+      parser.declarations.each do |klass|
+        Noir::PhpClassMembers.each(parser, klass) do |member|
           yield member if member.method && !member.static
         end
       end

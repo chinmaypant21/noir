@@ -1,8 +1,11 @@
+require "../utils/top_level_split"
+require "../utils/jvm_delimiter"
 require "../utils/url_path"
 require "../ext/tree_sitter/tree_sitter"
 require "../utils/c_comments"
 require "./extraction_result_cache"
 require "../models/endpoint"
+require "./jvm_ts_helpers"
 
 module Noir
   # Tree-sitter-backed Java route extractor.
@@ -36,6 +39,9 @@ module Noir
   # of this once the Spring port is validated.
   module TreeSitterJavaRouteExtractor
     extend self
+    extend JvmTsHelpers::JavaStringLiterals
+    extend JvmTsHelpers::JavaSupertypes
+    extend JvmTsHelpers::Modifiers
 
     # Spring mapping annotation names mapped to the HTTP verb they imply.
     # `nil` means "look at the annotation's `method =` argument".
@@ -61,9 +67,12 @@ module Noir
       getter method_name : String # Java method name, or "" when class-level only
       getter line : Int32         # 0-based line of the method annotation
       getter params : Array(Param)
+      getter? prefix_unresolved : Bool
       getter signature_line : Int32? # 0-based line of the method name (the handler), nil for class-level routes
 
-      def initialize(@verb, @path, @class_name, @method_name, @line, @params = [] of Param, @signature_line = nil)
+      getter declaration_byte : UInt32?
+
+      def initialize(@verb, @path, @class_name, @method_name, @line, @params = [] of Param, @signature_line = nil, @prefix_unresolved = false, @declaration_byte = nil)
       end
     end
 
@@ -72,7 +81,9 @@ module Noir
       getter verbs : Array(String)
       getter params : Array(Param)
 
-      def initialize(@paths, @verbs, @params = [] of Param)
+      getter? prefix_unresolved : Bool
+
+      def initialize(@paths, @verbs, @params = [] of Param, @prefix_unresolved = false)
       end
     end
 
@@ -90,8 +101,10 @@ module Noir
       # concrete override once it supplies its own mapping.
       getter annotated_method_names : Set(String)
 
+      getter? prefix_unresolved : Bool
+
       def initialize(@class_name, @interface_names, @paths, @verbs, @params, @line,
-                     @annotated_method_names = Set(String).new)
+                     @annotated_method_names = Set(String).new, @prefix_unresolved = false)
       end
     end
 
@@ -142,6 +155,69 @@ module Noir
       end
     end
 
+    # The file's String constants plus its `String[]` constants
+    # (`String[] OPEN = {"/a/**", BASE + "/b"}` / `new String[]{...}`), both
+    # keyed bare, `Class.NAME` and `pkg.Class.NAME` like
+    # `extract_string_constants`. `project_constants` seeds other classes'
+    # qualified names (see `extract_string_constants_from`). An element that
+    # does not resolve to a String is left out; the rest of the array stays.
+    def extract_string_and_array_constants(source : String,
+                                           project_constants : Hash(String, String)? = nil) : {Hash(String, String), Hash(String, Array(String))}
+      strings = Hash(String, String).new
+      arrays = Hash(String, Array(String)).new
+      Noir::TreeSitter.parse_java(source) do |root|
+        strings = extract_string_constants_from(root, source, project_constants)
+        collect_string_array_constants(root, source, package_name(root, source), [] of String, strings, arrays)
+      end
+      {strings, arrays}
+    end
+
+    private def collect_string_array_constants(node : LibTreeSitter::TSNode,
+                                               source : String,
+                                               package_name : String,
+                                               class_stack : Array(String),
+                                               constants : Hash(String, String),
+                                               arrays : Hash(String, Array(String)),
+                                               depth : Int32 = 0)
+      return if depth > Noir::TreeSitter::MAX_AST_DEPTH
+
+      ty = Noir::TreeSitter.node_type(node)
+      if ty == "class_declaration" || ty == "interface_declaration" || ty == "enum_declaration"
+        name = class_simple_name(node, source)
+        class_stack = class_stack + [name] unless name.empty?
+      elsif ty == "field_declaration" || ty == "constant_declaration"
+        type_text = Noir::TreeSitter.field(node, "type").try { |type| Noir::TreeSitter.node_text(type, source).gsub(/\s+/, "") }
+        if type_text == "String[]" || type_text == "java.lang.String[]"
+          current_class = class_stack.join(".")
+          Noir::TreeSitter.each_named_child(node) do |child|
+            next unless Noir::TreeSitter.node_type(child) == "variable_declarator"
+            name = Noir::TreeSitter.field(child, "name")
+            value = Noir::TreeSitter.field(child, "value")
+            next unless name && value
+            value = Noir::TreeSitter.field(value, "value") || value if Noir::TreeSitter.node_type(value) == "array_creation_expression"
+            next unless Noir::TreeSitter.node_type(value) == "array_initializer"
+            elements = [] of String
+            Noir::TreeSitter.each_named_child(value) do |element|
+              if resolved = resolve_string_value(element, source, constants, current_class)
+                elements << resolved
+              end
+            end
+            const_name = Noir::TreeSitter.node_text(name, source)
+            arrays[const_name] ||= elements
+            unless current_class.empty?
+              arrays["#{current_class}.#{const_name}"] = elements
+              arrays["#{package_name}.#{current_class}.#{const_name}"] = elements unless package_name.empty?
+            end
+          end
+        end
+        return
+      end
+
+      Noir::TreeSitter.each_named_child(node) do |child|
+        collect_string_array_constants(child, source, package_name, class_stack, constants, arrays, depth + 1)
+      end
+    end
+
     # `_from` variant — accept a pre-parsed `root` so the Spring
     # analyzer can amortise tree-sitter parses across multiple
     # extractions on the same file. Tree lifetime is the caller's
@@ -149,12 +225,13 @@ module Noir
     def extract_routes_from(root : LibTreeSitter::TSNode,
                             source : String,
                             external_meta_mappings = Hash(String, ClassMapping).new,
-                            constants : Hash(String, String)? = nil) : Array(Route)
+                            constants : Hash(String, String)? = nil,
+                            inert_annotations : Set(String)? = nil) : Array(Route)
       routes = [] of Route
       constants ||= extract_string_constants_from(root, source)
       meta_mappings = external_meta_mappings.dup
       collect_meta_mappings(root, source, constants, meta_mappings)
-      walk_classes(root, source, [""], [] of String, [] of Param, routes, constants, meta_mappings)
+      walk_classes(root, source, [""], [] of String, [] of Param, routes, constants, meta_mappings, inert_annotations)
       collect_gateway_routes(source, constants, routes)
       routes
     end
@@ -359,7 +436,9 @@ module Noir
                              outer_params : Array(Param),
                              routes : Array(Route),
                              constants : Hash(String, String),
-                             meta_mappings : Hash(String, ClassMapping))
+                             meta_mappings : Hash(String, ClassMapping),
+                             inert_annotations : Set(String)?,
+                             outer_unresolved : Bool = false)
       ty = Noir::TreeSitter.node_type(node)
       if ty == "class_declaration" || ty == "interface_declaration"
         if ty == "interface_declaration" && !endpoint_interface?(node, source)
@@ -374,10 +453,13 @@ module Noir
         #
         # Likewise Spring registers handlers only on controller types: a
         # `@Service` with a stray `@PostMapping` is not a route.
-        skip_methods = ty == "class_declaration" && (abstract_class?(node, source) || non_controller_bean?(node, source))
+        skip_methods = ty == "class_declaration" &&
+                       (abstract_class?(node, source) || non_controller_bean?(node, source) ||
+                        spring6_non_controller?(node, source, inert_annotations))
 
         class_name = class_simple_name(node, source)
         mapping = class_mapping(node, source, constants, class_name, meta_mappings)
+        unresolved = outer_unresolved || mapping.prefix_unresolved?
         class_prefixes = mapping.paths
         class_prefixes = [""] if class_prefixes.empty?
         prefixes = [] of String
@@ -393,9 +475,9 @@ module Noir
           Noir::TreeSitter.each_named_child(body) do |member|
             case Noir::TreeSitter.node_type(member)
             when "method_declaration"
-              collect_method_routes(member, source, class_name, prefixes, verbs, params, routes, constants, meta_mappings) unless skip_methods
+              collect_method_routes(member, source, class_name, prefixes, verbs, params, routes, constants, meta_mappings, unresolved) unless skip_methods
             when "class_declaration", "interface_declaration"
-              walk_classes(member, source, prefixes, verbs, params, routes, constants, meta_mappings)
+              walk_classes(member, source, prefixes, verbs, params, routes, constants, meta_mappings, inert_annotations, unresolved)
             end
           end
         end
@@ -403,7 +485,7 @@ module Noir
       end
 
       Noir::TreeSitter.each_named_child(node) do |child|
-        walk_classes(child, source, outer_prefixes, outer_verbs, outer_params, routes, constants, meta_mappings)
+        walk_classes(child, source, outer_prefixes, outer_verbs, outer_params, routes, constants, meta_mappings, inert_annotations, outer_unresolved)
       end
     end
 
@@ -429,7 +511,7 @@ module Noir
         if body = Noir::TreeSitter.field(node, "body")
           Noir::TreeSitter.each_named_child(body) do |member|
             next unless Noir::TreeSitter.node_type(member) == "method_declaration"
-            collect_method_routes(member, source, type_name, prefixes, mapping.verbs, mapping.params, routes[type_name], constants, meta_mappings)
+            collect_method_routes(member, source, type_name, prefixes, mapping.verbs, mapping.params, routes[type_name], constants, meta_mappings, mapping.prefix_unresolved?)
           end
         end
         # Interfaces never enclose a controller; an abstract class might
@@ -467,7 +549,7 @@ module Noir
           implementations << ControllerInterfaceImplementation.new(
             class_name, interface_names, paths, mapping.verbs, mapping.params,
             Noir::TreeSitter.node_start_row(node),
-            spring_mapping_method_names(node, source, meta_mappings)
+            spring_mapping_method_names(node, source, meta_mappings), mapping.prefix_unresolved?
           )
         end
       end
@@ -529,6 +611,19 @@ module Noir
         !annotated_with_any?(decl, source, Set{"Controller", "RestController", "RequestMapping"})
     end
 
+    # Spring 6 maps only `@Controller` beans: directly, through a
+    # meta-annotation, or up the type hierarchy. A class is surely not one
+    # when every annotation on it is in `inert` (nil when the build is not
+    # known to be Spring 6, which keeps the Spring 5 rule above).
+    #
+    # Every declared superclass or interface is treated as a possible controller supertype.
+    private def spring6_non_controller?(decl : LibTreeSitter::TSNode, source : String, inert : Set(String)?) : Bool
+      return false unless inert
+      return false if Noir::TreeSitter.field(decl, "superclass") || Noir::TreeSitter.field(decl, "interfaces")
+      each_annotation(decl, source) { |name, _args, _line| return false unless inert.includes?(name) }
+      true
+    end
+
     private def annotated_with_any?(decl : LibTreeSitter::TSNode, source : String, names : Set(String)) : Bool
       each_annotation(decl, source) do |name, _args, _line|
         return true if names.includes?(name)
@@ -551,47 +646,6 @@ module Noir
 
     private def exchange_mapping_annotation?(name : String) : Bool
       name == "HttpExchange" || name.ends_with?("Exchange")
-    end
-
-    # Simple names of the `implements` interfaces, read straight from the
-    # tree-sitter `interfaces` field (a `super_interfaces` node wrapping a
-    # `type_list`).
-    #
-    # Reading the field rather than slicing the class node's text at the
-    # first `{` matters: the node text starts at the `modifiers` child, so
-    # a class-level annotation whose arguments contain a brace —
-    # `@Produces({MediaType.APPLICATION_JSON})`, `@RequestMapping({"/api"})`,
-    # `@CrossOrigin(origins = {...})` — was mistaken for the class body and
-    # cut the header off before `implements` was ever reached, silently
-    # killing interface route inheritance. `superclass_name` below already
-    # reads its field; this is the same idea for the interface list.
-    private def implemented_interface_names(class_decl : LibTreeSitter::TSNode, source : String) : Array(String)
-      names = [] of String
-      return names unless interfaces = Noir::TreeSitter.field(class_decl, "interfaces")
-
-      Noir::TreeSitter.each_named_child(interfaces) do |child|
-        if Noir::TreeSitter.node_type(child) == "type_list"
-          Noir::TreeSitter.each_named_child(child) do |type_node|
-            append_simple_type_name(type_node, source, names)
-          end
-        else
-          append_simple_type_name(child, source, names)
-        end
-      end
-      names
-    end
-
-    # Appends the simple name of a type node — generics dropped, package
-    # qualifier dropped, any leading `@Annotation` on an `annotated_type`
-    # discarded — skipping empties and duplicates.
-    private def append_simple_type_name(type_node : LibTreeSitter::TSNode, source : String, names : Array(String))
-      name = strip_generic_arguments(Noir::TreeSitter.node_text(type_node, source))
-      name = name.split(/\s+/).last? || name
-      return if name.empty?
-      if idx = name.rindex('.')
-        name = name[(idx + 1)..]
-      end
-      names << name unless name.empty? || names.includes?(name)
     end
 
     # An `abstract class` is never instantiated as a controller, so its
@@ -623,22 +677,6 @@ module Noir
       end
     end
 
-    private def strip_generic_arguments(text : String) : String
-      String.build do |io|
-        depth = 0
-        text.each_char do |char|
-          case char
-          when '<'
-            depth += 1
-          when '>'
-            depth -= 1 if depth > 0
-          else
-            io << char if depth == 0
-          end
-        end
-      end.strip
-    end
-
     # Pull class-level `@RequestMapping(...)` / `@GetMapping(...)`
     # path contributions. Spring treats `value` / `path` as `String[]`,
     # so class-level arrays fan out across every method-level mapping.
@@ -665,7 +703,8 @@ module Noir
                                       class_params : Array(Param),
                                       routes : Array(Route),
                                       constants : Hash(String, String),
-                                      meta_mappings : Hash(String, ClassMapping))
+                                      meta_mappings : Hash(String, ClassMapping),
+                                      prefix_unresolved : Bool = false)
       method_name = ""
       signature_line = nil
       if name_node = Noir::TreeSitter.field(method, "name")
@@ -682,7 +721,11 @@ module Noir
         route_params = class_params + mapping_condition_params(args_node, source, constants, class_name)
         route_params = route_params + meta_mapping.params if meta_mapping
         paths = annotation_paths(args_node, source, constants, class_name)
-        paths = meta_mapping.paths if paths.empty? && meta_mapping
+        unresolved = prefix_unresolved || (paths.empty? && annotation_has_path_argument?(args_node, source, for_resolution: true))
+        if paths.empty? && meta_mapping
+          unresolved ||= meta_mapping.prefix_unresolved?
+          paths = meta_mapping.paths
+        end
         next if paths.empty? && annotation_has_path_argument?(args_node, source)
         paths = [""] if paths.empty?
 
@@ -707,7 +750,7 @@ module Noir
           class_prefixes.each do |class_prefix|
             full = Noir::URLPath.join_absorbing(class_prefix, path)
             verbs.each do |verb|
-              routes << Route.new(verb, full, class_name, method_name, ann_line, route_params, signature_line)
+              routes << Route.new(verb, full, class_name, method_name, ann_line, route_params, signature_line, unresolved, LibTreeSitter.ts_node_start_byte(method))
             end
           end
         end
@@ -760,7 +803,7 @@ module Noir
       usage_paths = annotation_paths(args_node, source, constants, class_name)
       paths = usage_paths.empty? ? meta_mapping.paths : usage_paths
       params = meta_mapping.params + mapping_condition_params(args_node, source, constants, class_name)
-      ClassMapping.new(paths, meta_mapping.verbs, params)
+      ClassMapping.new(paths, meta_mapping.verbs, params, usage_paths.empty? && (meta_mapping.prefix_unresolved? || annotation_has_path_argument?(args_node, source, for_resolution: true)))
     end
 
     private def direct_mapping_from_annotation(name : String,
@@ -777,7 +820,7 @@ module Noir
               end
       params = mapping_condition_params(args_node, source, constants, class_name)
 
-      ClassMapping.new(paths, verbs, params)
+      ClassMapping.new(paths, verbs, params, paths.empty? && annotation_has_path_argument?(args_node, source, for_resolution: true))
     end
 
     private def collect_gateway_routes(source : String,
@@ -787,7 +830,7 @@ module Noir
                     source.includes?("PredicateSpec") ||
                     source.includes?("org.springframework.cloud.gateway")
 
-      visible_source = visible_java_code(source)
+      visible_source = CComments.strip(source, mask_literals: true)
       # Slices of this are what get parsed, so a comment inside `.path(...)`
       # must not read as an argument. Char-aligned with `visible_source`.
       source = Noir::CComments.strip(source)
@@ -810,7 +853,7 @@ module Noir
       while found = visible_source.index(".route", offset)
         open_idx = visible_source.index('(', found)
         break unless open_idx
-        close_idx = find_matching_delimiter(visible_source, open_idx, '(', ')')
+        close_idx = JvmDelimiter.find_matching_delimiter(visible_source, open_idx, '(', ')')
         if close_idx
           expr = source[open_idx..close_idx]
           # open_idx is a CHAR index; char-slice for the line count too.
@@ -834,7 +877,7 @@ module Noir
         name = match[1]
         open_idx = visible_source.index('{', match.begin(0))
         break unless open_idx
-        close_idx = find_matching_delimiter(visible_source, open_idx, '{', '}')
+        close_idx = JvmDelimiter.find_matching_delimiter(visible_source, open_idx, '{', '}')
         if close_idx
           body = source[open_idx..close_idx]
           if route = gateway_routes_from_expression(body, constants).first?
@@ -883,10 +926,10 @@ module Noir
       while found = expr.index(".path", offset)
         open_idx = expr.index('(', found)
         break unless open_idx
-        close_idx = find_matching_delimiter(expr, open_idx, '(', ')')
+        close_idx = JvmDelimiter.find_matching_delimiter(expr, open_idx, '(', ')')
         if close_idx
           args = expr[(open_idx + 1)...close_idx]
-          split_gateway_args(args).each do |raw|
+          TopLevelSplit.split(args, ',', TopLevelSplit::Rules::JVM_STRINGS).reject(&.empty?).each do |raw|
             path = resolve_gateway_path(raw, constants)
             paths << path unless path.empty?
           end
@@ -896,43 +939,6 @@ module Noir
         end
       end
       paths.uniq
-    end
-
-    private def split_gateway_args(args : String) : Array(String)
-      # Char-indexed: `args` may contain multi-byte path literals, so a byte loop
-      # with char slices (`args[start...i]`) mis-slices and can raise IndexError.
-      parts = [] of String
-      start = 0
-      depth = 0
-      in_string = false
-      escape = false
-      args.each_char_with_index do |char, i|
-        if in_string
-          if escape
-            escape = false
-          elsif char == '\\'
-            escape = true
-          elsif char == '"'
-            in_string = false
-          end
-        else
-          case char
-          when '"'
-            in_string = true
-          when '(', '[', '{'
-            depth += 1
-          when ')', ']', '}'
-            depth -= 1 if depth > 0
-          when ','
-            if depth == 0
-              parts << args[start...i].strip
-              start = i + 1
-            end
-          end
-        end
-      end
-      parts << args[start..].strip
-      parts.reject(&.empty?)
     end
 
     private def resolve_gateway_path(raw : String, constants : Hash(String, String)) : String
@@ -955,125 +961,6 @@ module Noir
       ""
     end
 
-    private def visible_java_code(source : String) : String
-      # Blank out comments and string/char literals (so their contents can't be
-      # mistaken for code), emitting exactly ONE output char per input char so
-      # char positions stay aligned with `source` — the gateway scan derives
-      # char indices here and char-slices `source` with them.
-      chars = source.chars
-      mode = :code
-      quote = '\0'
-      escaped = false
-      i = 0
-
-      String.build(source.bytesize) do |io|
-        while i < chars.size
-          char = chars[i]
-
-          case mode
-          when :line_comment
-            if char == '\n'
-              io << char
-              mode = :code
-            else
-              io << ' '
-            end
-            i += 1
-          when :block_comment
-            if char == '\n'
-              io << char
-              i += 1
-            elsif char == '*' && chars[i + 1]? == '/'
-              io << ' '
-              io << ' '
-              i += 2
-              mode = :code
-            else
-              io << ' '
-              i += 1
-            end
-          when :string
-            if char == quote && !escaped
-              io << ' '
-              i += 1
-              mode = :code
-            else
-              io << (char == '\n' ? '\n' : ' ')
-              if escaped
-                escaped = false
-              else
-                escaped = char == '\\'
-              end
-              i += 1
-            end
-          else
-            if char == '/' && chars[i + 1]? == '/'
-              io << ' '
-              io << ' '
-              i += 2
-              mode = :line_comment
-            elsif char == '/' && chars[i + 1]? == '*'
-              io << ' '
-              io << ' '
-              i += 2
-              mode = :block_comment
-            elsif char == '"' || char == '\''
-              io << ' '
-              quote = char
-              escaped = false
-              i += 1
-              mode = :string
-            else
-              io << char
-              i += 1
-            end
-          end
-        end
-      end
-    end
-
-    private def find_matching_delimiter(code : String,
-                                        open_idx : Int32,
-                                        open_char : Char,
-                                        close_char : Char) : Int32?
-      # Char-indexed (open_idx comes from char-based String#index and the result
-      # is char-sliced by callers). visible_java_code preserves char positions,
-      # so char index N in visible_source == char index N in source. ASCII-identical.
-      depth = 1
-      in_string = false
-      quote = '\0'
-      escape = false
-      result = nil
-
-      code.each_char_with_index do |char, i|
-        next if i <= open_idx
-        if in_string
-          if escape
-            escape = false
-          elsif char == '\\'
-            escape = true
-          elsif char == quote
-            in_string = false
-          end
-        else
-          if char == '"' || char == '\''
-            in_string = true
-            quote = char
-          elsif char == open_char
-            depth += 1
-          elsif char == close_char
-            depth -= 1
-          end
-        end
-        if depth == 0
-          result = i
-          break
-        end
-      end
-
-      result
-    end
-
     # Iterate annotations attached to a declaration. Yields
     # `(name, args_node_or_nil, line)` for each annotation.
     # Supports `marker_annotation` (no args) and `annotation` (with args).
@@ -1090,17 +977,8 @@ module Noir
         # last segment so the mapping-annotation lookup matches.
         name = simple_annotation_name(name_node, source)
         args = Noir::TreeSitter.field(ann, "arguments")
-        yield name, args, Noir::TreeSitter.node_start_row(ann)
+        yield name, args, Noir::TreeSitter.node_start_row(ann), Noir::TreeSitter.node_text(name_node, source)
       end
-    end
-
-    private def find_modifiers(decl : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
-      count = LibTreeSitter.ts_node_named_child_count(decl)
-      count.times do |i|
-        child = LibTreeSitter.ts_node_named_child(decl, i.to_u32)
-        return child if Noir::TreeSitter.node_type(child) == "modifiers"
-      end
-      nil
     end
 
     private def simple_annotation_name(name_node : LibTreeSitter::TSNode, source : String) : String
@@ -1156,20 +1034,28 @@ module Noir
       keyword.empty? ? positional : keyword
     end
 
-    private def annotation_has_path_argument?(args_node : LibTreeSitter::TSNode?, source : String) : Bool
+    private def annotation_has_path_argument?(args_node : LibTreeSitter::TSNode?, source : String, for_resolution : Bool = false) : Bool
       return false unless args_node
       return false unless Noir::TreeSitter.node_type(args_node) == "annotation_argument_list"
 
       Noir::TreeSitter.each_named_child(args_node) do |arg|
         case Noir::TreeSitter.node_type(arg)
         when "string_literal", "identifier", "field_access", "binary_expression", "parenthesized_expression",
-             "element_value_array_initializer", "ERROR"
+             "ERROR"
           return true
+        when "element_value_array_initializer"
+          return true unless for_resolution && LibTreeSitter.ts_node_named_child_count(arg) == 0
         when "element_value_pair"
           key = Noir::TreeSitter.field(arg, "key")
           next unless key
           k = Noir::TreeSitter.node_text(key, source)
-          return true if k == "value" || k == "path" || k == "url"
+          if k.in?("value", "path", "url")
+            val = Noir::TreeSitter.field(arg, "value")
+            next if for_resolution && val && Noir::TreeSitter.node_type(val) == "element_value_array_initializer" && LibTreeSitter.ts_node_named_child_count(val) == 0
+            return true
+          end
+        when "ternary_expression", "cast_expression", "method_invocation", "array_access", "unary_expression"
+          return true if for_resolution
         end
       end
 
@@ -1214,24 +1100,30 @@ module Noir
       values
     end
 
+    # A `params=` / `headers=` condition as Spring keys it. `!name`, `name=`
+    # (present and empty) and `name!=value` stay as written, apart from
+    # `name` (present); `request_params` folds them into what a request sends.
     private def condition_param(expr : String, param_type : String) : Param?
       condition = expr.strip
-      return if condition.empty? || condition.starts_with?("!")
+      name = condition_name(condition)
+      return if name.empty?
+      return Param.new(condition, "", param_type) if condition.starts_with?('!') || condition.ends_with?('=') || condition.includes?("!=")
+      Param.new(name, condition.partition('=')[2].strip, param_type)
+    end
 
-      if idx = condition.index("!=")
-        name = condition[...idx].strip
-        return if name.empty?
-        return Param.new(name, "", param_type)
+    # Route conditions → the params a request sends. A negated `!name`
+    # demands the input's absence, so it names nothing to send; `name=` and
+    # `name!=value` send just `name`.
+    def request_params(conditions : Array(Param)) : Array(Param)
+      conditions.compact_map do |condition|
+        next if condition.name.starts_with?('!')
+        name = condition_name(condition.name)
+        name == condition.name ? condition : Param.new(name, "", condition.param_type)
       end
+    end
 
-      if idx = condition.index('=')
-        name = condition[...idx].strip
-        value = condition[(idx + 1)..].strip
-        return if name.empty?
-        return Param.new(name, value, param_type)
-      end
-
-      Param.new(condition, "", param_type)
+    private def condition_name(condition : String) : String
+      condition.lchop('!').split(/!?=/, 2)[0].strip
     end
 
     # Known HTTP-verb identifiers we consider valid `method = ...` values.
@@ -1300,20 +1192,6 @@ module Noir
       end
 
       methods.uniq
-    end
-
-    private def decode_string_literal(node : LibTreeSitter::TSNode, source : String) : String
-      buf = String.build do |io|
-        Noir::TreeSitter.each_named_child(node) do |child|
-          case Noir::TreeSitter.node_type(child)
-          when "string_fragment"
-            io << Noir::TreeSitter.node_text(child, source)
-          when "escape_sequence"
-            io << Noir::TreeSitter.unescape(Noir::TreeSitter.node_text(child, source))
-          end
-        end
-      end
-      buf
     end
 
     private def package_name(root : LibTreeSitter::TSNode, source : String) : String

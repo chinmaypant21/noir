@@ -1,0 +1,14 @@
+# Specs/Suites under `src/test/`, sbt integration/scripted projects under
+# `src/it/` and `src/sbt-test/`, and Tapir-style test modules under `tests/src/`
+# or `testserver/src/` build routes nothing serves.
+fixture: fixtures/scala/engine_source_sets/
+counts: {techs: 4, endpoints: 4}
+endpoints:
+  - url: "/akka-live"
+    method: "GET"
+  - url: "/http4s-live"
+    method: "GET"
+  - url: "/tapir-live"
+    method: "GET"
+  - url: "/zio-live"
+    method: "GET"

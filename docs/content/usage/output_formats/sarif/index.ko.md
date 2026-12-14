@@ -6,7 +6,11 @@ sort_by = "weight"
 
 +++
 
-결과를 SARIF v2.1.0(Static Analysis Results Interchange Format)으로 출력합니다. GitHub Code Scanning, GitLab, Azure DevOps가 읽을 수 있는 OASIS 표준입니다. 결과마다 심각도와 파일 위치가 들어 있어 파이프라인에서 게이트 조건으로 쓸 수 있습니다.
+결과를 SARIF v2.1.0(Static Analysis Results Interchange Format)으로 출력합니다. GitHub Code Scanning, GitLab, Azure DevOps가 읽을 수 있는 OASIS 표준입니다.
+
+{% mascot(mood="alert") %}
+SARIF에는 항목마다 심각도와 파일 위치가 담겨 있어. CI에서 어떤 결과가 나오면 빌드를 멈출지 정할 때 참고해 봐.
+{% end %}
 
 ## 사용법
 
@@ -35,7 +39,7 @@ SARIF 파일은 `runs` 배열로 구성됩니다. 각 run에는 도구 정보(`d
       "tool": {
         "driver": {
           "name": "OWASP Noir",
-          "version": "1.4.0",
+          "version": "1.6.0",
           "informationUri": "https://github.com/owasp-noir/noir",
           "rules": [
             {
@@ -118,7 +122,7 @@ SARIF 파일은 `runs` 배열로 구성됩니다. 각 run에는 도구 정보(`d
 
 ### 엔드포인트 발견
 
-각 엔드포인트는 아래 정보와 함께 SARIF result로 보고됩니다.
+각 엔드포인트는 아래 정보를 담은 SARIF result로 보고됩니다.
 
 *   Rule ID: `endpoint-discovery`
 *   Level: `note` (정보성)
@@ -144,13 +148,13 @@ SARIF 파일은 `runs` 배열로 구성됩니다. 각 run에는 도구 정보(`d
 
 ### Diff 모드
 
-`--diff-path`나 `--diff-ref`와 함께 쓰면 `-f sarif`는 새로 생긴 공격 표면만 보고합니다. 규칙은 `diff-endpoint-added`, `diff-params-added`, `diff-auth-removed`입니다. 삭제된 라우트는 새 코드에 표시할 줄이 없어서 빠집니다. 자세한 내용은 [Diff](@/usage/more_features/diff/index.ko.md)를 참고하세요.
+`--diff-path`나 `--diff-ref`와 함께 쓰면 `-f sarif`는 새로 생긴 공격 표면만 보고합니다. 규칙은 `diff-endpoint-added`, `diff-params-added`, `diff-auth-removed`, `diff-access-widened`, `diff-access-unverified`입니다. 접근 규칙 두 개는 해당 결과가 있을 때만 목록에 들어갑니다. 삭제된 라우트는 새 코드에 표시할 줄이 없어서 빠집니다. 자세한 내용은 [Diff](@/usage/more_features/diff/index.ko.md)를 참고하세요.
 
 ## 통합 예제
 
 ### GitHub Code Scanning
 
-SARIF 결과를 [GitHub Code Scanning](https://docs.github.com/en/code-security/code-scanning)에 업로드하면 저장소 Security 탭에서 바로 확인할 수 있습니다.
+SARIF 결과를 [GitHub Code Scanning](https://docs.github.com/en/code-security/code-scanning)에 업로드하면 발견 사항이 저장소 Security 탭에 표시됩니다.
 
 ```bash
 # SARIF 출력 생성

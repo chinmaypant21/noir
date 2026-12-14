@@ -25,8 +25,10 @@ module Analyzer::Specification
       end
 
       if props = schema["properties"]?.try(&.as_h?)
-        props.each do |name, _|
-          add_param(params, name.to_s, param_type)
+        props.each do |name, prop|
+          next if read_only_property?(prop)
+          add_param(params, name.to_s, param_type, schema: request_schema(doc, prop, param_type),
+            required: schema["required"]?.try(&.as_a?).try(&.any? { |entry| entry.as_s? == name.to_s }) || false)
         end
       end
 
@@ -62,8 +64,10 @@ module Analyzer::Specification
 
       if props_node = schema[YAML::Any.new("properties")]?
         if props = props_node.as_h?
-          props.each do |name, _|
-            add_param(params, name.to_s, param_type)
+          props.each do |name, prop|
+            next if read_only_property?(prop)
+            add_param(params, name.to_s, param_type, schema: request_schema(doc, prop, param_type),
+              required: schema["required"]?.try(&.as_a?).try(&.any? { |entry| entry.as_s? == name.to_s }) || false)
           end
         end
       end
@@ -124,11 +128,11 @@ module Analyzer::Specification
         return if name.empty?
         case location
         when "query"
-          add_param(params, name, "query")
+          add_param(params, name, "query", schema: request_schema(doc, param_obj, "query"), required: param_obj["required"]?.try(&.as_bool?) || false)
         when "header"
-          add_param(params, name, "header")
+          add_param(params, name, "header", schema: request_schema(doc, param_obj, "header"), required: param_obj["required"]?.try(&.as_bool?) || false)
         when "form", "formData"
-          add_param(params, name, "form")
+          add_param(params, name, "form", schema: request_schema(doc, param_obj, "form"), required: param_obj["required"]?.try(&.as_bool?) || false)
         end
       end
     end
@@ -157,11 +161,11 @@ module Analyzer::Specification
         return if name.empty?
         case location
         when "query"
-          add_param(params, name, "query")
+          add_param(params, name, "query", schema: request_schema(doc, param_obj, "query"), required: param_obj["required"]?.try(&.as_bool?) || false)
         when "header"
-          add_param(params, name, "header")
+          add_param(params, name, "header", schema: request_schema(doc, param_obj, "header"), required: param_obj["required"]?.try(&.as_bool?) || false)
         when "form", "formData"
-          add_param(params, name, "form")
+          add_param(params, name, "form", schema: request_schema(doc, param_obj, "form"), required: param_obj["required"]?.try(&.as_bool?) || false)
         end
       end
     end
@@ -259,7 +263,6 @@ module Analyzer::Specification
     end
 
     private def process_json(swagger_json : String)
-      return unless File.exists?(swagger_json)
       details = Details.new(PathInfo.new(swagger_json))
       content = read_file_content(swagger_json)
       json_obj = parse_json_lenient(content)
@@ -280,9 +283,10 @@ module Analyzer::Specification
       # own. Only the path items and what hangs off them travel.
       doc = SpecDoc.new(json_obj, swagger_json)
       schemes = security_schemes_json(json_obj)
+      defined_schemes = defined_security_schemes(json_obj["securityDefinitions"]?)
       global_security = json_obj["security"]?
       begin
-        paths = json_obj["paths"].as_h
+        paths = openapi_paths(doc)
         paths.each do |path, path_obj|
           path_item, item_doc = resolve_path_item_json(doc, path_obj)
           # A Path Item that did not resolve to a mapping costs itself and
@@ -297,6 +301,8 @@ module Analyzer::Specification
 
           path_item_h.each do |method, method_obj|
             next unless HTTP_METHODS.includes?(method.to_s.downcase)
+            # The operation's own params live in the file a `$ref` names.
+            method_obj, op_doc = resolve_path_item_json(item_doc, method_obj)
             # `get: null` declares no operation; it was always dropped, and
             # recording it as a skip would fail `--strict` for nothing.
             next unless method_obj.as_h?
@@ -308,7 +314,7 @@ module Analyzer::Specification
 
             if method_params = method_obj["parameters"]?.try(&.as_a?)
               method_params.each do |param_obj|
-                extract_param_json(item_doc, param_obj, consumes, params)
+                extract_param_json(op_doc, param_obj, consumes, params)
               end
             end
 
@@ -319,11 +325,8 @@ module Analyzer::Specification
             apply_security(effective_security, schemes, params)
 
             op_details = operation_details(details, line_index, ["paths", path, method])
-            if params.size > 0
-              @result << Endpoint.new(base_path + path, method.upcase, params, op_details)
-            else
-              @result << Endpoint.new(base_path + path, method.upcase, op_details)
-            end
+            push_operation(base_path + path, method.upcase, params, op_details, effective_security,
+              !declares_security?(method_obj), defined_schemes)
           rescue e
             record_skipped_entry(swagger_json, "#{method.to_s.upcase} #{path}", e)
           end
@@ -331,16 +334,14 @@ module Analyzer::Specification
           record_skipped_entry(swagger_json, "path item #{path}", e)
         end
       rescue e
-        @logger.debug "Exception of #{swagger_json}/paths"
-        @logger.debug_sub e
+        record_skipped_entry(doc.path, "paths", e)
       end
     end
 
     private def process_yaml(swagger_yaml : String)
-      return unless File.exists?(swagger_yaml)
       details = Details.new(PathInfo.new(swagger_yaml))
       content = read_file_content(swagger_yaml)
-      yaml_obj = parse_yaml(content)
+      yaml_obj = parse_spec_yaml(content)
       line_index = Noir::SpecLineIndex.yaml(content, "paths")
       base_path = ""
       begin
@@ -356,9 +357,10 @@ module Analyzer::Specification
       # from the entry document.
       doc = SpecDoc.new(yaml_obj, swagger_yaml)
       schemes = security_schemes_yaml(yaml_obj)
+      defined_schemes = defined_security_schemes(yaml_obj[YAML::Any.new("securityDefinitions")]?)
       global_security = yaml_obj[YAML::Any.new("security")]?
       begin
-        paths = yaml_obj["paths"].as_h
+        paths = openapi_paths(doc)
         paths.each do |path, path_obj|
           path_item, item_doc = resolve_path_item_yaml(doc, path_obj)
           # See `process_json`: a Path Item that is not a mapping must not
@@ -374,6 +376,8 @@ module Analyzer::Specification
 
           path_item_h.each do |method, method_obj|
             next unless HTTP_METHODS.includes?(method.to_s.downcase)
+            # The operation's own params live in the file a `$ref` names.
+            method_obj, op_doc = resolve_path_item_yaml(item_doc, method_obj)
             # `get: null` declares no operation; it was always dropped, and
             # recording it as a skip would fail `--strict` for nothing.
             next unless method_obj.as_h?
@@ -386,7 +390,7 @@ module Analyzer::Specification
             if method_params_node = method_obj[YAML::Any.new("parameters")]?
               if method_params = method_params_node.as_a?
                 method_params.each do |param_obj|
-                  extract_param_yaml(item_doc, param_obj, consumes, params)
+                  extract_param_yaml(op_doc, param_obj, consumes, params)
                 end
               end
             end
@@ -398,11 +402,8 @@ module Analyzer::Specification
             apply_security(effective_security, schemes, params)
 
             op_details = operation_details(details, line_index, ["paths", path.to_s, method.to_s])
-            if params.size > 0
-              @result << Endpoint.new(base_path + path.to_s, method.to_s.upcase, params, op_details)
-            else
-              @result << Endpoint.new(base_path + path.to_s, method.to_s.upcase, op_details)
-            end
+            push_operation(base_path + path.to_s, method.to_s.upcase, params, op_details, effective_security,
+              !declares_security?(method_obj), defined_schemes)
           rescue e
             record_skipped_entry(swagger_yaml, "#{method.to_s.upcase} #{path}", e)
           end
@@ -410,8 +411,7 @@ module Analyzer::Specification
           record_skipped_entry(swagger_yaml, "path item #{path}", e)
         end
       rescue e
-        @logger.debug "Exception of #{swagger_yaml}/paths"
-        @logger.debug_sub e
+        record_skipped_entry(doc.path, "paths", e)
       end
     end
   end

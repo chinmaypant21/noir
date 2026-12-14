@@ -1,6 +1,8 @@
 require "../../models/analyzer"
 require "../../models/code_locator"
 require "../../models/skipped_files"
+require "../../models/openapi_coverage"
+require "../../utils/control_chars"
 require "uri"
 require "../../utils/json"
 require "yaml"
@@ -9,6 +11,8 @@ require "../../models/locator_keys"
 require "../../utils/media_filter"
 require "../../utils/spec_line_index"
 require "../../utils/yaml"
+require "./oas_security_access"
+require "./spec_server_paths"
 
 module Analyzer::Specification
   # A parsed specification document together with the path it was read from.
@@ -56,6 +60,18 @@ module Analyzer::Specification
   # the log wording differed everywhere. `each_spec_file` is that drain,
   # once.
   abstract class SpecificationEngine < Analyzer
+    include ServerPaths
+
+    setter openapi_coverage : Noir::OpenAPICoverage?
+
+    # Only entry documents contribute to coverage. Fragments resolved through
+    # $ref never pass here. An empty paths map is still a successful read.
+    protected def openapi_paths(doc : SpecDoc)
+      paths = doc.root["paths"].as_h
+      @openapi_coverage.try(&.record_document(doc.path))
+      paths
+    end
+
     # `scheme://host/…` and protocol-relative `//host/…` ref targets.
     REMOTE_REF = /\A(?:[A-Za-z][A-Za-z0-9+.\-]*:)?\/\//
 
@@ -69,6 +85,7 @@ module Analyzer::Specification
     @external_json_docs = {} of String => SpecDoc(JSON::Any)?
     @external_yaml_docs = {} of String => SpecDoc(YAML::Any)?
     @reported_refs = Set(String).new
+    @real_ref_bases : Array(String)? = nil
 
     # A spec or config document inside a test tree is test input, a golden
     # output or a generated client proxy: it describes something the project
@@ -172,9 +189,12 @@ module Analyzer::Specification
       paths = paths.sort if sorted
 
       paths.each do |path|
-        next unless File.exists?(path)
         # Silent, like the language engines' test-tree gates: nothing was lost.
         next if test_tree?(key, path) || generated_client_spec?(key, path)
+        unless File.exists?(path)
+          Noir::SkippedFiles.record(tech, path, "document disappeared after detection") if OAS_KEYS.includes?(key.name)
+          next
+        end
 
         begin
           block.call(path)
@@ -219,8 +239,8 @@ module Analyzer::Specification
       dir = File.dirname(path)
       while Noir::PathScope.under_root?(dir, base)
         manifest = File.join(dir, ".openapi-generator", "FILES")
-        if File.file?(manifest)
-          lines = File.read_lines(manifest, chomp: true)
+        if File.file?(manifest) && (content = CodeLocator.instance.read_source(manifest))
+          lines = content.lines.map(&.strip)
           return lines.includes?(path[(dir.size + 1)..]) &&
             lines.any?(&.matches?(GENERATED_CLIENT_FILE)) &&
             lines.none?(&.matches?(GENERATED_SERVER_FILE)) &&
@@ -240,7 +260,10 @@ module Analyzer::Specification
     # Any one of several is enough: keeping a document is the safe direction.
     private def server_generator_configured?(dir : String) : Bool
       config = File.join(dir, "openapitools.json")
-      File.file?(config) && File.read(config).scan(GENERATOR_NAME).any?(&.[1].matches?(SERVER_GENERATOR))
+      content = CodeLocator.instance.read_source(config)
+      content ? content.scan(GENERATOR_NAME).any?(&.[1].matches?(SERVER_GENERATOR)) : false
+    rescue File::NotFoundError
+      false
     end
 
     # `each_spec_file` plus the `Details` almost every caller builds from
@@ -269,26 +292,6 @@ module Analyzer::Specification
       line = index.line(keys)
       return details unless line
       Details.new(PathInfo.new(path_info.path, line))
-    end
-
-    # `scheme://` prefix of an absolute URL. `//host/path` is deliberately not
-    # matched here — it is protocol-relative and handled separately.
-    ABSOLUTE_SERVER_URL = /\A[A-Za-z][A-Za-z0-9+.\-]*:\/\//
-
-    # Parse an absolute URL only when it has a usable authority. Crystal's
-    # URI parser accepts malformed URLs such as `https:///users` and
-    # `https://:443/users`, returning a path with an empty host. Specification
-    # analyzers must not turn those paths into endpoints or server base paths.
-    protected def parse_absolute_url(raw_url : String) : URI?
-      return unless raw_url.matches?(ABSOLUTE_SERVER_URL)
-
-      uri = URI.parse(raw_url)
-      host = uri.host
-      return if host.nil? || host.empty?
-
-      uri
-    rescue
-      nil
     end
 
     # The path of a request URL as written in a `.http` or Insomnia file —
@@ -337,18 +340,9 @@ module Analyzer::Specification
     # value still carrying `{{...}}`, which is a placeholder the caller's
     # environment never resolved and is left empty.
     protected def request_query_pairs(url_string : String) : Array(Tuple(String, String))
-      query = ""
-      begin
-        query = URI.parse(url_string).query || ""
-      rescue
-        # Templated URLs often fail to parse; fall back to the raw split.
-      end
-
-      if query.empty?
-        if idx = url_string.index('?')
-          query = url_string[(idx + 1)..].split("#", 2)[0]
-        end
-      end
+      # The first `#` ends the request URL even when the authority contains
+      # an unresolved template and cannot be parsed as a URI.
+      query = url_string.partition('#')[0].partition('?')[2]
 
       pairs = [] of Tuple(String, String)
       query.split('&').each do |pair|
@@ -356,26 +350,45 @@ module Analyzer::Specification
         name, _, raw_value = pair.partition('=')
         name = name.strip
         next if name.empty?
+        name = decode_form_value(name)
         value = raw_value.strip
         value = "" if value.includes?("{{")
-        value = URI.decode_www_form(value) rescue value
+        value = decode_form_value(value)
         pairs << {name, value}
       end
       pairs
     end
 
+    protected def decode_form_value(value : String) : String
+      decoded = URI.decode_www_form(value)
+      decoded.valid_encoding? ? decoded : value
+    end
+
     # Top-level keys (and stringified values) of a JSON object request body.
     # API clients allow an unquoted placeholder as a JSON value (`"n":
-    # {{count}}`), which is invalid JSON, so a failed parse is retried with
-    # every `placeholder` in value position nulled out. A quoted one
-    # (`"{{name}}"`) follows a `"`, so it keeps its text.
+    # {{count}}`, `{{$randomInt 5 200}}`), which is invalid JSON, so a failed
+    # parse is retried with every `placeholder` or `{{...}}` in value position
+    # nulled out. Match complete JSON strings first so recovery leaves their
+    # contents intact, including placeholder-like text after a colon.
     protected def json_body_pairs(text : String, placeholder : Regex) : Array(Tuple(String, String))
       stripped = text.strip
       return [] of Tuple(String, String) unless stripped.starts_with?('{')
-      parsed = json_any?(stripped) || json_any?(stripped.gsub(/([:\[,]\s*)(?:#{placeholder})/) { "#{$1}null" })
+      parsed = json_any?(stripped) || begin
+        recovered = stripped.gsub(/"(?:[^"\\]|\\.)*"|([:\[,]\s*)(?:#{placeholder}|\{\{[^{}]*\}\})/m) do |match, data|
+          prefix = data[1]?
+          prefix ? "#{prefix}null" : match
+        end
+        json_any?(recovered)
+      end
       hash = parsed.try(&.as_h?)
       return [] of Tuple(String, String) unless hash
-      hash.map { |k, v| {k, v.to_s} }
+      hash.map { |k, v| {k, json_value_text(v)} }
+    end
+
+    # A JSON value as request text: nested objects and arrays as JSON, not
+    # `JSON::Any#to_s`'s Crystal inspect form.
+    protected def json_value_text(value : JSON::Any) : String
+      value.raw.is_a?(Hash) || value.raw.is_a?(Array) ? value.to_json : value.to_s
     end
 
     # `:name` and `{name}` placeholders in a request path.
@@ -412,105 +425,6 @@ module Analyzer::Specification
       normalized.empty? ? "param" : normalized
     end
 
-    # Turns an OpenAPI-style `servers[].url` list into the base path every
-    # endpoint in the document hangs off. Shared by OAS3 and OpenRPC, which
-    # use the same `servers` object.
-    #
-    # The first entry that yields a usable path wins, mirroring how OAS2's
-    # single `basePath` and RAML's single `baseUri` behave.
-    protected def server_base_path(server_urls : Array(String)) : String
-      server_urls.each do |server_url|
-        path = server_url_path(server_url)
-        next if path.nil?
-        return combine_base_url(path)
-      rescue
-        next
-      end
-
-      @url
-    end
-
-    # A JSON `servers[]` entry's `url` with each `variables.*.default`
-    # substituted. Shared by OAS3 and OpenRPC, which use the same object.
-    protected def server_url_json(server_obj : JSON::Any) : String
-      url = server_obj["url"]?.try(&.as_s?) || ""
-      if variables = server_obj["variables"]?.try(&.as_h?)
-        variables.each do |name, variable_obj|
-          default = variable_obj.as_h?.try(&.["default"]?).try(&.as_s?)
-          url = url.gsub("{#{name}}", default) if default
-        end
-      end
-      url
-    end
-
-    # The path a single `servers[].url` contributes, or nil when the entry
-    # contributes nothing (unusable, or a host the user did not ask about).
-    protected def server_url_path(server_url : String) : String?
-      return if server_url.empty?
-
-      # Absolute (`https://host/v1`) and protocol-relative (`//host/v1`) URLs
-      # both carry an authority; only the path part belongs in the endpoint
-      # URL. Treating the whole thing as a path is what produced base paths
-      # like `/api.openapi-generator.tech`.
-      absolute = server_url.matches?(ABSOLUTE_SERVER_URL)
-      if absolute || server_url.starts_with?("//")
-        uri = parse_absolute_url(absolute ? server_url : "http:#{server_url}")
-        return unless uri
-        # With `--url` supplied, a multi-host document should only contribute
-        # the server the user actually pointed at.
-        unless @url.empty?
-          return unless URI.parse(@url).host == uri.host
-        end
-        return uri.path
-      end
-
-      return server_url if server_url.starts_with?('/')
-
-      # An unrooted relative reference such as `api/v1` is a legal server URL,
-      # but a bare host (`api.example.com/v1`) or an unresolved placeholder
-      # (`<local-terminal-IP-address>`) is not a path — rooting either invents
-      # a leading segment no request ever carries.
-      return unless relative_server_path?(server_url)
-      "/#{server_url}"
-    end
-
-    # True when an unrooted `servers[].url` reads as a path rather than as a
-    # host or a placeholder. `.` and `:` in the first segment mean a hostname
-    # or a `host:port`; anything outside the unreserved URL characters (plus
-    # the `{}` of a server variable) means the document left a placeholder in.
-    # A variable left unsubstituted at the very start (`{endpoint}`) stands in
-    # for the host or the whole base URL, not for a path segment.
-    private def relative_server_path?(server_url : String) : Bool
-      first = server_url.split('/', 2).first
-      return false if first.empty? || first.starts_with?('{')
-      return false if first.includes?('.') || first.includes?(':')
-      first.each_char.all? do |char|
-        char.ascii_alphanumeric? || "-_~%{}".includes?(char)
-      end
-    end
-
-    # Joins the user-supplied `--url` with a document-declared base path
-    # without doubling or dropping the separator.
-    protected def combine_base_url(path : String) : String
-      return @url if path.empty?
-      return path if @url.empty?
-      if @url.ends_with?("/") && path.starts_with?("/")
-        @url + path[1..]
-      elsif !@url.ends_with?("/") && !path.starts_with?("/")
-        "#{@url}/#{path}"
-      else
-        @url + path
-      end
-    end
-
-    # A spec path appended to its base with one `/` at the seam. The base is
-    # `-u` itself when a document has no usable `servers` entry, so plain
-    # concatenation turned `-u http://h/` + `/x` into `http://h//x`, an
-    # absolute URL the optimizer passes through untouched.
-    protected def join_base_path(base : String, path : String) : String
-      base.ends_with?('/') && path.starts_with?('/') ? base + path[1..] : base + path
-    end
-
     # Same-document `$ref` resolution, for the analyzers that have only a
     # document root to resolve against.
     #
@@ -518,8 +432,9 @@ module Analyzer::Specification
     # *which* file wrote the ref before a relative path means anything, and
     # that is the `SpecDoc` overload below.
     protected def resolve_ref_json(root : JSON::Any, ref : String) : JSON::Any?
-      return unless ref.starts_with?("#/")
-      resolve_pointer_json(root, ref[1..])
+      return unless ref.starts_with?('#')
+      pointer = URI.decode(ref[1..])
+      resolve_pointer_json(root, pointer) if pointer.starts_with?('/')
     end
 
     # `resolve_ref_json` for the YAML parse of the same formats. Kept
@@ -527,8 +442,9 @@ module Analyzer::Specification
     # unrelated and their hashes are keyed differently — YAML mappings are
     # keyed by `YAML::Any`, not by `String`.
     protected def resolve_ref_yaml(root : YAML::Any, ref : String) : YAML::Any?
-      return unless ref.starts_with?("#/")
-      resolve_pointer_yaml(root, ref[1..])
+      return unless ref.starts_with?('#')
+      pointer = URI.decode(ref[1..])
+      resolve_pointer_yaml(root, pointer) if pointer.starts_with?('/')
     end
 
     # Walks a JSON Pointer (RFC 6901) from a document root — OAS2's
@@ -541,16 +457,20 @@ module Analyzer::Specification
     #
     # An empty pointer is the whole document, which is what a bare
     # `./paths/pets.yaml` ref resolves to. Returns nil at the first segment
-    # that is not a mapping or is absent, which is what lets callers treat a
+    # that does not address an object member or array element, so callers treat a
     # dangling ref as "no schema" instead of raising mid-walk.
     protected def resolve_pointer_json(root : JSON::Any, pointer : String) : JSON::Any?
       return root if pointer.empty?
-      return unless pointer.starts_with?('/')
+      return unless pointer.starts_with?('/') && pointer.valid_encoding?
       node = root
       pointer[1..].split('/').each do |segment|
         decoded = segment.gsub("~1", "/").gsub("~0", "~")
-        return unless hash = node.as_h?
-        return unless next_node = hash[decoded]?
+        next_node = if hash = node.as_h?
+                      hash[decoded]?
+                    elsif (array = node.as_a?) && (index = pointer_array_index(decoded))
+                      array[index]?
+                    end
+        return unless next_node
         node = next_node
       end
       node
@@ -558,15 +478,24 @@ module Analyzer::Specification
 
     protected def resolve_pointer_yaml(root : YAML::Any, pointer : String) : YAML::Any?
       return root if pointer.empty?
-      return unless pointer.starts_with?('/')
+      return unless pointer.starts_with?('/') && pointer.valid_encoding?
       node = root
       pointer[1..].split('/').each do |segment|
         decoded = segment.gsub("~1", "/").gsub("~0", "~")
-        return unless hash = node.as_h?
-        return unless next_node = hash[YAML::Any.new(decoded)]?
+        next_node = if hash = node.as_h?
+                      hash[YAML::Any.new(decoded)]?
+                    elsif (array = node.as_a?) && (index = pointer_array_index(decoded))
+                      array[index]?
+                    end
+        return unless next_node
         node = next_node
       end
       node
+    end
+
+    # RFC 6901 array indexes use unsigned decimal with no leading zeroes.
+    private def pointer_array_index(segment : String) : Int32?
+      segment.to_i? if segment.matches?(/\A(?:0|[1-9][0-9]*)\z/)
     end
 
     # Follows a `$ref` written in `doc`, across a local file boundary when it
@@ -588,27 +517,25 @@ module Analyzer::Specification
     protected def resolve_ref_json(doc : SpecDoc(JSON::Any), ref : String) : Tuple(JSON::Any, SpecDoc(JSON::Any))?
       file, pointer = split_ref(ref)
 
-      if file.empty?
-        node = resolve_pointer_json(doc.root, pointer)
-        return node.nil? ? nil : {node, doc}
+      target = file.empty? ? doc : external_json_doc(doc.path, file)
+      return unless target
+      if node = resolve_pointer_json(target.root, pointer)
+        {node, target}
+      else
+        record_ref_gap(doc.path, ref, "fragment not resolved")
       end
-
-      return unless target = external_json_doc(doc.path, file)
-      node = resolve_pointer_json(target.root, pointer)
-      node.nil? ? nil : {node, target}
     end
 
     protected def resolve_ref_yaml(doc : SpecDoc(YAML::Any), ref : String) : Tuple(YAML::Any, SpecDoc(YAML::Any))?
       file, pointer = split_ref(ref)
 
-      if file.empty?
-        node = resolve_pointer_yaml(doc.root, pointer)
-        return node.nil? ? nil : {node, doc}
+      target = file.empty? ? doc : external_yaml_doc(doc.path, file)
+      return unless target
+      if node = resolve_pointer_yaml(target.root, pointer)
+        {node, target}
+      else
+        record_ref_gap(doc.path, ref, "fragment not resolved")
       end
-
-      return unless target = external_yaml_doc(doc.path, file)
-      node = resolve_pointer_yaml(target.root, pointer)
-      node.nil? ? nil : {node, target}
     end
 
     # Splits and URI-decodes a `$ref`'s file part and JSON Pointer fragment;
@@ -651,13 +578,23 @@ module Analyzer::Specification
       end
     end
 
+    # YAML 1.1 boolean spellings that Crystal's core schema resolves to Bool,
+    # as a mapping key or a `name:` value. OpenAPI is YAML 1.2, where
+    # `on`/`off`/`yes`/`no` are strings, so they are quoted before parsing.
+    YAML11_BOOL_KEY  = /^([ \t]*(?:-[ \t]+)*)(yes|Yes|YES|no|No|NO|on|On|ON|off|Off|OFF)([ \t]*:(?:[ \t\r]|$))/m
+    YAML11_BOOL_NAME = /^([ \t]*(?:-[ \t]+)*name[ \t]*:[ \t]+)(yes|Yes|YES|no|No|NO|on|On|ON|off|Off|OFF)([ \t\r]*(?:#[^\n]*)?)$/m
+
+    protected def parse_spec_yaml(content : String) : YAML::Any
+      parse_yaml(content.gsub(YAML11_BOOL_KEY, %(\\1"\\2"\\3)).gsub(YAML11_BOOL_NAME, %(\\1"\\2"\\3)))
+    end
+
     private def external_yaml_doc(from_path : String, file_ref : String) : SpecDoc(YAML::Any)?
       return unless path = external_ref_path(from_path, file_ref)
       return @external_yaml_docs[path] if @external_yaml_docs.has_key?(path)
 
       @external_yaml_docs[path] = begin
         if content = read_ref_file(from_path, path, file_ref)
-          SpecDoc.new(parse_yaml(content), path)
+          SpecDoc.new(parse_spec_yaml(content), path)
         end
       rescue e
         record_ref_gap(from_path, file_ref, e.message.presence || e.class.name)
@@ -698,9 +635,8 @@ module Analyzer::Specification
       # blanket "no parent segments" rule would decline the very layout this
       # exists to read.
       #
-      # Expansion is textual, which leaves one way out of the tree that this
-      # check cannot see: a link inside it. `read_ref_file` closes that by
-      # refusing to follow symlinks at all, as the detector walk does.
+      # Expansion is textual. `read_ref_file` also checks the resolved path
+      # before reading, including links in intermediate directories.
       unless within_scan_base?(target)
         return record_ref_gap(from_path, file_ref, "target is outside the scan base")
       end
@@ -714,11 +650,9 @@ module Analyzer::Specification
 
     # Reads a ref target, or records why it could not be read.
     private def read_ref_file(from_path : String, target : String, file_ref : String) : String?
-      # `follow_symlinks: false`, the same stat the detector walk makes: it
-      # skips symlinked and non-regular entries outright, so following one
-      # here would diverge from the rest of the scan *and* hand a document a
-      # way around containment, since a link inside the tree can point
-      # anywhere. A FIFO is the sharper case — reading one never returns.
+      # A symlinked final entry is skipped like the detector walk. On Windows,
+      # follow_symlinks: false still follows an intermediate junction, so the
+      # resolved target needs a separate containment check below.
       info = File.info?(target, follow_symlinks: false)
       return record_ref_gap(from_path, file_ref, "target not found") unless info
       unless info.file?
@@ -726,14 +660,27 @@ module Analyzer::Specification
         return record_ref_gap(from_path, file_ref, reason)
       end
 
+      unless @base_paths.empty?
+        resolved_target = File.realpath(target) rescue nil
+        real_bases = @real_ref_bases ||= @base_paths.compact_map { |base| Noir::PathScope.normalize_root(File.realpath(base)) rescue nil }
+        unless resolved_target && real_bases.any? { |base| Noir::PathScope.under_resolved_root?(resolved_target, base) }
+          return record_ref_gap(from_path, file_ref, "target resolves outside the scan base")
+        end
+      end
+
       # The size and binary budget the detector walk applies to a document it
       # finds itself. A ref is a second way into the file tree, not a way
       # around that budget.
-      if reason = MediaFilter.skip_check(target, info: info)
+      if reason = MediaFilter.skip_check(target, info: info, sniff_binary: false)
         return record_ref_gap(from_path, file_ref, reason)
       end
 
-      read_file_content(target)
+      locator = CodeLocator.instance
+      if locator.scan_files_active? && !locator.source_path?(target)
+        return record_ref_gap(from_path, file_ref, "target is not in the scan file set")
+      end
+
+      locator.read_source(target) || record_ref_gap(from_path, file_ref, "target is not text")
     end
 
     # Reports a ref that was declined or could not be read, once per distinct
@@ -755,7 +702,7 @@ module Analyzer::Specification
     private def record_ref_gap(from_path : String, file_ref : String, reason : String) : Nil
       message = "unresolved $ref '#{file_ref}': #{reason}"
       return unless @reported_refs.add?("#{from_path}\u0000#{message}")
-      logger.debug "#{from_path}: #{message}"
+      logger.debug { ControlChars.escape("#{from_path}: #{message}") }
       Noir::SkippedFiles.record(tech, from_path, message, noun: "referenced file")
     end
 
@@ -763,8 +710,8 @@ module Analyzer::Specification
     # rest of the document is still read, but the loss belongs in `errors` —
     # and `--strict` — like any other skipped document.
     protected def record_skipped_entry(doc_path : String, entry : String, e : Exception) : Nil
-      logger.debug "#{doc_path}: skipped #{entry}"
-      logger.debug_sub e
+      logger.debug { ControlChars.escape("#{doc_path}: skipped #{entry}") }
+      logger.debug_sub ControlChars.escape(e.to_s)
       Noir::SkippedFiles.record(tech, doc_path, "#{entry}: #{e.message.presence || e.class.name}", noun: "spec entry")
     end
 
@@ -786,16 +733,89 @@ module Analyzer::Specification
       end
     end
 
+    # The guard a declaration states for its own route; see
+    # `Tag.declared_access_tagger` for why the tagger names the technology.
+    protected def declared_access_tag(description : String, path : String? = nil, line : Int32? = nil,
+                                      requires : Array(Access::Clause)? = nil) : Tag
+      Tag.new("auth", description, Tag.declared_access_tagger(tech), path, line, requires)
+    end
+
+    # OAS2/OAS3: what the effective `security` says about anonymous callers.
+    # The requirements are alternatives and each one's schemes are all
+    # needed, so the operation refuses anonymous callers only when every
+    # alternative names a scheme. `[]` and an empty `{}` alternative (the
+    # spelling for optional auth) admit them. No `security` at all says
+    # nothing, so it adds no tag.
+    #
+    # An alternative naming a scheme the document does not define
+    # (`defined_schemes`, nil when it defines none) cannot be checked by
+    # anyone, so it is not evidence of a guard. `inherited`: the operation
+    # took the root `security` rather than stating its own, which the
+    # description says, since generators set that default for every route.
+    protected def security_access_tag(effective, inherited : Bool, defined_schemes : Hash(String, String?)?) : Tag?
+      return unless nodes = effective.try(&.as_a?)
+
+      requirements = nodes.map { |node| OasSecurityAccess.requirement(node) }
+      alternatives = requirements.compact_map { |requirement| requirement.keys if requirement.is_a?(Hash) }
+      if defined_schemes
+        alternatives.select!(&.all? { |scheme| defined_schemes.has_key?(scheme) })
+      end
+      return if alternatives.empty? && !requirements.empty?
+      if alternatives.empty? || alternatives.any?(&.empty?)
+        description = "OAS security admits anonymous callers"
+        return Tag.new("anonymous", description, Tag.declared_access_tagger(tech),
+          requires: [Access::Clause.new([Access::Atom.new(:anonymous)], description)])
+      end
+
+      origin = " (inherited from the spec's root security)" if inherited
+      description = "Protected by OAS security #{alternatives.map(&.join(" + ")).join(" or ")}#{origin}"
+      # The description names the alternatives a server can check; the
+      # requirement keeps the others as unread alternatives.
+      declared_access_tag(description, requires: Access.clauses(OasSecurityAccess.cnf(requirements, defined_schemes, description), description))
+    end
+
+    # OAS2/OAS3: each scheme a `securitySchemes` / `securityDefinitions`
+    # mapping defines, with its `type`, or nil when the document has none.
+    protected def defined_security_schemes(registry) : Hash(String, String?)?
+      registry.try(&.as_h?).try &.to_h { |name, scheme| {name.to_s, scheme.as_h?.try(&.["type"]?).try(&.as_s?)} }
+    end
+
+    # OAS2/OAS3: whether the operation states its own `security`.
+    protected def declares_security?(operation : JSON::Any) : Bool
+      operation.as_h?.try(&.has_key?("security")) || false
+    end
+
+    protected def declares_security?(operation : YAML::Any) : Bool
+      operation.as_h?.try(&.has_key?(YAML::Any.new("security"))) || false
+    end
+
+    # OAS2/OAS3: records one operation, with what its effective `security`
+    # says about anonymous callers.
+    protected def push_operation(url : String, method : String, params : Array(Param), details : Details,
+                                 effective_security, inherited : Bool, defined_schemes : Hash(String, String?)?) : Nil
+      endpoint = params.empty? ? Endpoint.new(url, method, details) : Endpoint.new(url, method, params, details)
+      security_access_tag(effective_security, inherited, defined_schemes).try { |tag| endpoint.add_tag(tag) }
+      @result << endpoint
+    end
+
     # OAS2/OAS3: resolves the `$ref` a Path Item may stand in for, and
     # reports which document the result came from: with the operations in
     # `./paths/activity/activities.yaml`, every ref inside them resolves from
     # that file, not from the entry document that named it.
+    #
+    # Operations go through it too: OAS allows `$ref` only on a Path Item,
+    # but split specs write `get: {$ref: ./ops/list.yaml}` and JSON
+    # Reference resolvers inline it.
     protected def resolve_path_item_json(doc : SpecDoc(JSON::Any), path_obj : JSON::Any, seen : Set(String) = Set(String).new) : Tuple(JSON::Any, SpecDoc(JSON::Any))
       return {path_obj, doc} unless path_obj_h = path_obj.as_h?
       return {path_obj, doc} unless ref = path_obj_h["$ref"]?.try(&.as_s?)
-      return {path_obj, doc} unless seen.add?(ref_key(doc, ref))
+      unless seen.add?(ref_key(doc, ref))
+        record_ref_gap(doc.path, ref, "cyclic path item or operation reference")
+        return {path_obj, doc}
+      end
       if resolved = resolve_ref_json(doc, ref)
         node, ref_doc = resolved
+        record_ref_gap(doc.path, ref, "path item or operation target is not a mapping") unless node.as_h?
         resolve_path_item_json(ref_doc, node, seen)
       else
         {path_obj, doc}
@@ -806,9 +826,13 @@ module Analyzer::Specification
       return {path_obj, doc} unless path_obj_h = path_obj.as_h?
       return {path_obj, doc} unless ref_node = path_obj_h[YAML::Any.new("$ref")]?
       return {path_obj, doc} unless ref = ref_node.as_s?
-      return {path_obj, doc} unless seen.add?(ref_key(doc, ref))
+      unless seen.add?(ref_key(doc, ref))
+        record_ref_gap(doc.path, ref, "cyclic path item or operation reference")
+        return {path_obj, doc}
+      end
       if resolved = resolve_ref_yaml(doc, ref)
         node, ref_doc = resolved
+        record_ref_gap(doc.path, ref, "path item or operation target is not a mapping") unless node.as_h?
         resolve_path_item_yaml(ref_doc, node, seen)
       else
         {path_obj, doc}
@@ -892,10 +916,68 @@ module Analyzer::Specification
     # dedupe is load-bearing, not defensive. Equality is full `Param`
     # equality; the value is always `""` here, so it reduces to name +
     # param_type.
-    protected def add_param(params : Array(Param), name : String, param_type : String)
+    protected def add_param(params : Array(Param), name : String, param_type : String, *, schema : ParamSchema? = nil, required : Bool? = nil)
       return if name.empty?
       param = Param.new(name, "", param_type)
-      params << param unless params.includes?(param)
+      param.schema = schema
+      param.required = required
+      if index = params.index(param)
+        existing = params[index]
+        existing.schema ||= schema
+        existing.required = required if existing.required.nil?
+        params[index] = existing
+      else
+        params << param
+      end
+    end
+
+    protected def request_schema(doc : SpecDoc(T), schema : T, location : String, depth : Int32 = 0) : ParamSchema? forall T
+      return if depth > 8 || schema.as_h?.nil?
+      if ref = schema["$ref"]?.try(&.as_s?)
+        return unless resolved = resolve_request_schema(doc, ref)
+        return request_schema(resolved[1], resolved[0], location, depth + 1)
+      end
+      properties = schema["properties"]?.try(&.as_h?)
+      type = schema["type"]?.try(&.as_s?) || ("object" if properties)
+      return unless type && type.in?("object", "array", "boolean", "integer", "number", "string", "null")
+      items = schema["items"]?.try { |item| request_schema(doc, item, location, depth + 1) }
+      values = schema["enum"]?.try(&.as_a?).try &.compact_map do |value|
+        raw = value.raw
+        raw if raw.is_a?(ParamSchema::Scalar)
+      end
+      children = properties.try do |props|
+        required = schema["required"]?.try(&.as_a?).try(&.compact_map(&.as_s?)) || [] of String
+        params = [] of Param
+        props.each do |name, property|
+          next if read_only_property?(property)
+          add_param(params, name.to_s, location, schema: request_schema(doc, property, location, depth + 1), required: required.includes?(name.to_s))
+        end
+        params
+      end
+      ParamSchema.new(type, enum_values: values, properties: children, items: items)
+    end
+
+    private def resolve_request_schema(doc : SpecDoc(JSON::Any), ref : String)
+      resolve_ref_json(doc, ref)
+    end
+
+    private def resolve_request_schema(doc : SpecDoc(YAML::Any), ref : String)
+      resolve_ref_yaml(doc, ref)
+    end
+
+    # True when a schema property is marked `readOnly: true`. OAS 2 and 3
+    # both define such a property as response-only, so it is not part of
+    # the request input surface. Only a literal boolean `true` counts:
+    # `readOnly: false`, a missing key, a non-boolean value and `writeOnly`
+    # all leave the property in. The node itself is never modified.
+    protected def read_only_property?(prop : JSON::Any) : Bool
+      return false unless h = prop.as_h?
+      h["readOnly"]?.try(&.as_bool?) == true
+    end
+
+    protected def read_only_property?(prop : YAML::Any) : Bool
+      return false unless h = prop.as_h?
+      h[YAML::Any.new("readOnly")]?.try(&.as_bool?) == true
     end
   end
 end

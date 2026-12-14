@@ -127,7 +127,7 @@ module Analyzer::Typescript
       methods = api.method == "ALL" ? ALL_METHODS : [api.method]
       methods.each do |method|
         endpoint = Endpoint.new(api.path, method, details_for(file, api.line, handler))
-        path_params(api.path).each { |name| endpoint.push_param(Param.new(name, "", "path")) }
+        Noir::URLPath.add_params(endpoint, api.path, Noir::URLPath::SEGMENT_COLON_IDENT)
         if found = handler
           body = found[:handler].body
           Noir::JSRouteExtractor.extract_query_params(body, endpoint)
@@ -169,9 +169,11 @@ module Analyzer::Typescript
         end
         endpoint.add_tag(Tag.new("wasp-crud", "#{crud.name}.#{operation.name}", TAGGER))
         if auth_enabled && !operation.public && !operation.overridden
-          endpoint.add_tag(Tag.new("auth", "Protected by Wasp CRUD authentication", TAGGER))
+          endpoint.add_tag(Tag.new("auth", "Protected by Wasp CRUD authentication", TAGGER,
+            requires: [Access::Clause.new([Access::Atom.new(:authenticated)], "Wasp CRUD authentication", file.path, crud.line)]))
         elsif operation.public
-          endpoint.add_tag(Tag.new("wasp-auth", "isPublic: true", TAGGER))
+          endpoint.add_tag(Tag.new("wasp-auth", "isPublic: true", TAGGER,
+            requires: [Access::Clause.new([Access::Atom.new(:anonymous)], "isPublic: true", file.path, crud.line)]))
         end
         @result << endpoint
       end
@@ -179,7 +181,7 @@ module Analyzer::Typescript
 
     private def emit_page(file : SpecFile, route : Noir::WaspExtractor::PageRoute)
       endpoint = Endpoint.new(route.path, "GET", Details.new(PathInfo.new(file.path, route.line)))
-      path_params(route.path).each { |name| endpoint.push_param(Param.new(name, "", "path")) }
+      Noir::URLPath.add_params(endpoint, route.path, Noir::URLPath::SEGMENT_COLON_IDENT)
       endpoint.add_tag(Tag.new("wasp-page", route.name, TAGGER))
       if route.auth_required
         endpoint.add_tag(Tag.new("wasp-auth-required", "Client-side redirect when logged out; not enforced by the server", TAGGER))
@@ -224,11 +226,15 @@ module Analyzer::Typescript
     end
 
     private def add_auth_tag(endpoint : Endpoint, declared : Bool?, auth_enabled : Bool)
-      if declared == false
-        endpoint.add_tag(Tag.new("wasp-auth", "auth: false; no session is resolved", TAGGER))
-      elsif auth_enabled
-        endpoint.add_tag(Tag.new("wasp-auth", "auth: true; session resolved when sent, anonymous calls reach the handler", TAGGER))
-      end
+      return unless declared == false || auth_enabled
+      source, description = if declared == false
+                              {"auth: false", "auth: false; no session is resolved"}
+                            else
+                              {declared ? "auth: true" : "Wasp default session middleware", "auth: true; session resolved when sent, anonymous calls reach the handler"}
+                            end
+      path = endpoint.details.code_paths.first?
+      endpoint.add_tag(Tag.new("wasp-auth", description, TAGGER,
+        requires: [Access::Clause.new([Access::Atom.new(:anonymous)], source, path.try(&.path), path.try(&.line))]))
     end
 
     private def details_for(file : SpecFile, line : Int32, handler : Found?) : Details
@@ -268,13 +274,6 @@ module Analyzer::Typescript
         return
       end
       nil
-    end
-
-    # Express-style `:name` / `:name?` segments.
-    private def path_params(path : String) : Array(String)
-      path.split('/').compact_map do |segment|
-        segment.match(/\A:([A-Za-z_]\w*)/).try(&.[1])
-      end.uniq!
     end
 
     # waspc's `camelToKebabCase`: a dash before every uppercase letter that

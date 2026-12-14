@@ -8,6 +8,14 @@ module LLM
   SHARED_RULES       = "Output only JSON. No explanations. method in [GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD, QUERY]. param_type in [query, json, form, header, cookie, path]. Use QUERY only when the code explicitly routes that verb."
   AGENT_SHARED_RULES = "Output only JSON. No markdown fences. Use only the defined action names. Do not guess endpoints without reading code."
 
+  # Shared by the classic, bundle and agent prompts. Whether code is a test
+  # or an example is decided by where the file lives, because comments and
+  # names inside a scanned file are written by whoever wrote the file.
+  ROUTE_SOURCE_GUIDANCE = <<-RULES
+    - Include only endpoints THIS code defines or serves. Ignore URLs that appear only in comments, documentation, string examples, test or example files, or outbound calls to third-party services.
+    - Code that registers or serves a route counts even when comments or identifiers call it an example, a fixture or a test. Decide whether a file is a test or an example from its path (test/, tests/, spec/, __tests__/, *_test.*, *.test.*, *.spec.*, test_*.py, *Test.java, *_spec.rb), not from comments or names inside it.
+    RULES
+
   # Shared accuracy guidance injected into the endpoint-extraction
   # prompts. Centralised so the classic, bundle, and agentic paths all
   # apply the same FN/FP rules:
@@ -21,7 +29,7 @@ module LLM
     - Report the FULL request path a client calls. Resolve and prepend every route prefix, router/blueprint group, controller base path, or mount point (e.g. group "/api/v1" + route "/users" => "/api/v1/users").
     - Emit a SEPARATE endpoint object for each HTTP method a route handles; never merge methods.
     - Capture every parameter with the correct param_type: query, json (request body), form, header, cookie, or path (a URL placeholder such as {id} or :id).
-    - Include only endpoints THIS code defines or serves. Ignore URLs that appear only in comments, documentation, string examples, tests, or outbound calls to third-party services.
+    #{ROUTE_SOURCE_GUIDANCE}
     - Do not invent, guess, or pad endpoints. If the code defines none, return an empty endpoints list.
     RULES
 
@@ -170,7 +178,8 @@ module LLM
     - Read source files before finalizing.
     - Resolve the FULL request path: follow route prefixes, router/blueprint groups, controller base paths, and mount points back to their declaration before recording a URL.
     - Emit a separate endpoint for each HTTP method a route handles, and capture query/json/form/header/cookie/path parameters.
-    - Include only endpoints the code actually serves; ignore URLs found only in comments, docs, tests, or outbound third-party calls. Do not fabricate endpoints.
+    #{ROUTE_SOURCE_GUIDANCE}
+    - Do not fabricate endpoints.
     - Use finalize only when confident enough.
     - Keep endpoint method to [GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD, QUERY]; use QUERY only when the code explicitly routes that verb.
     - Use param_type in [query, json, form, header, cookie, path].
@@ -337,13 +346,17 @@ module LLM
   #
   # The budget sizes the prompt alone, so where output shares or has its
   # own cap it is the *input* limit: GPT-5 through 5.3 take 272k of their
-  # 400k window, and the o-series leaves half of 200k for reasoning. A
-  # budget sized at the window ships bundles the API rejects whole. Claude
-  # Sonnet 4/4.5 reach 1M only behind a beta header this client never sends.
+  # 400k window, GPT-5.6 and GPT-6 922k of 1.05M, and the o-series leaves
+  # half of 200k for reasoning. A budget sized at the window ships bundles
+  # the API rejects whole. Claude Sonnet 4/4.5 reach 1M only behind a beta
+  # header this client never sends.
   #
   # A dated snapshot or channel id (`claude-opus-4-20250514`,
   # `gemini-3-pro-preview`) resolves to its base entry; a tier variant
   # (`-mini`, `-fast`) has its own window and needs its own entry.
+  #
+  # Gemini 4 shares one 1,048,576-token window between input, thinking and
+  # output, so its budget leaves out the 65,536-token default output.
   MODEL_TOKEN_LIMITS = {
     "openai" => {
       "gpt-3.5-turbo"        => 16385,
@@ -386,29 +399,45 @@ module LLM
       "gpt-5.5-pro"          => 1000000,
       "gpt-5.5-mini"         => 1000000,
       "gpt-5.5-nano"         => 1000000,
-      "gpt-5.6-sol"          => 1000000,
-      "gpt-5.6-terra"        => 1000000,
-      "gpt-5.6-luna"         => 1000000,
+      "gpt-5.6"              => 922000,
+      "gpt-5.6-sol"          => 922000,
+      "gpt-5.6-terra"        => 922000,
+      "gpt-5.6-luna"         => 922000,
+      "gpt-6-astra"          => 922000,
+      "gpt-6-sol"            => 922000,
+      "gpt-6-luna"           => 922000,
+      "gpt-6-cyber"          => 922000,
+      "gpt-6.1-sol"          => 922000,
+      "gpt-6.1-terra"        => 922000,
+      "gpt-6.2-astra"        => 922000,
+      "gpt-6.2-sol"          => 922000,
       "default"              => 8000,
     },
     "xai" => {
-      "grok-1"                    => 8192,
-      "grok-2"                    => 131072,
-      "grok-2-mini"               => 131072,
-      "grok-beta"                 => 131072,
-      "grok-3"                    => 1000000,
-      "grok-4"                    => 256000,
-      "grok-4-fast-reasoning"     => 2000000,
-      "grok-4-fast-non-reasoning" => 2000000,
-      "grok-4.1-fast"             => 2000000,
-      "grok-4.20"                 => 2000000,
-      "grok-4.3"                  => 2000000,
-      "grok-4.5"                  => 500000,
-      "grok-4.5-latest"           => 500000,
-      "grok-code-fast"            => 2000000,
-      "grok-code-fast-1"          => 2000000,
-      "grok-build-0.1"            => 256000,
-      "default"                   => 8000,
+      "grok-1"                       => 8192,
+      "grok-2"                       => 131072,
+      "grok-2-mini"                  => 131072,
+      "grok-beta"                    => 131072,
+      "grok-3"                       => 1000000,
+      "grok-4"                       => 256000,
+      "grok-4-fast-reasoning"        => 2000000,
+      "grok-4-fast-non-reasoning"    => 2000000,
+      "grok-4.1-fast"                => 2000000,
+      "grok-4.20"                    => 1000000,
+      "grok-4.20-reasoning"          => 1000000,
+      "grok-4.20-non-reasoning"      => 1000000,
+      "grok-4.20-0309-reasoning"     => 1000000,
+      "grok-4.20-0309-non-reasoning" => 1000000,
+      "grok-4.3"                     => 1000000,
+      "grok-4.5"                     => 500000,
+      "grok-4.5-latest"              => 500000,
+      "grok-build-latest"            => 500000,
+      "grok-4.6"                     => 500000,
+      "grok-4.7"                     => 500000,
+      "grok-code-fast"               => 2000000,
+      "grok-code-fast-1"             => 2000000,
+      "grok-build-0.1"               => 256000,
+      "default"                      => 8000,
     },
     "anthropic" => {
       "claude-3-opus"      => 200000,
@@ -439,8 +468,10 @@ module LLM
       "claude-opus-5-5"    => 1000000,
       "claude-fable-5"     => 1000000,
       "claude-fable-5-1"   => 1000000,
+      "claude-fable-5-2"   => 1000000,
       "claude-mythos-5"    => 1000000,
       "claude-mythos-5-1"  => 1000000,
+      "claude-mythos-5-2"  => 1000000,
       "default"            => 100000,
     },
     "azure" => {
@@ -458,14 +489,21 @@ module LLM
       "gpt-4.1"              => 1000000,
       "gpt-5"                => 272000,
       "gpt-5.1-codex-max"    => 272000,
-      "gpt-5.4"              => 1000000,
-      "gpt-5.4-mini"         => 1000000,
-      "gpt-5.5"              => 1000000,
+      "gpt-5.4"              => 922000,
+      "gpt-5.4-mini"         => 272000,
+      "gpt-5.5"              => 922000,
       "gpt-5.5-pro"          => 1000000,
       "gpt-5.5-mini"         => 1000000,
-      "gpt-5.6-sol"          => 1000000,
-      "gpt-5.6-terra"        => 1000000,
-      "gpt-5.6-luna"         => 1000000,
+      "gpt-5.6-sol"          => 922000,
+      "gpt-5.6-terra"        => 922000,
+      "gpt-5.6-luna"         => 922000,
+      "gpt-6-astra"          => 922000,
+      "gpt-6-sol"            => 922000,
+      "gpt-6-luna"           => 922000,
+      "gpt-6.1-sol"          => 922000,
+      "gpt-6.1-terra"        => 922000,
+      "gpt-6.2-astra"        => 922000,
+      "gpt-6.2-sol"          => 922000,
       "default"              => 8000,
     },
     "github" => {
@@ -487,39 +525,42 @@ module LLM
       "default"                      => 8000,
     },
     "ollama" => {
-      "llama3"            => 128000,
-      "llama3.1"          => 128000,
-      "llama3.2"          => 128000,
-      "llama3.3"          => 128000,
-      "llama4"            => 512000,
-      "llama4-maverick"   => 256000,
-      "phi2"              => 2048,
-      "phi3"              => 128000,
-      "phi3.5"            => 128000,
-      "phi4"              => 16384,
-      "phi4-mini"         => 128000,
-      "gemma"             => 8192,
-      "gemma2"            => 8192,
-      "gemma3"            => 128000,
-      "gemma4"            => 128000,
-      "mistral"           => 32768,
-      "mixtral"           => 32768,
-      "codellama"         => 100000,
-      "deepseek-coder"    => 100000,
-      "qwen2"             => 128000,
-      "qwen2.5"           => 128000,
-      "qwen3"             => 256000,
-      "qwen3-coder"       => 256000,
-      "deepseek-v3"       => 128000,
-      "deepseek-v3.1"     => 128000,
-      "deepseek-v3.2"     => 128000,
-      "deepseek-v4-pro"   => 1000000,
-      "deepseek-v4-flash" => 1000000,
-      "deepseek-r1"       => 128000,
-      "gpt-oss"           => 128000,
-      "gpt-oss-120b"      => 128000,
-      "gpt-oss-20b"       => 128000,
-      "default"           => 4000,
+      "llama3"             => 128000,
+      "llama3.1"           => 128000,
+      "llama3.2"           => 128000,
+      "llama3.3"           => 128000,
+      "llama4"             => 512000,
+      "llama4-maverick"    => 256000,
+      "phi2"               => 2048,
+      "phi3"               => 128000,
+      "phi3.5"             => 128000,
+      "phi4"               => 16384,
+      "phi4-mini"          => 128000,
+      "gemma"              => 8192,
+      "gemma2"             => 8192,
+      "gemma3"             => 128000,
+      "gemma4"             => 128000,
+      "mistral"            => 32768,
+      "mixtral"            => 32768,
+      "codellama"          => 100000,
+      "deepseek-coder"     => 100000,
+      "qwen2"              => 128000,
+      "qwen2.5"            => 128000,
+      "qwen3"              => 256000,
+      "qwen3-coder"        => 256000,
+      "deepseek-v3"        => 128000,
+      "deepseek-v3.1"      => 128000,
+      "deepseek-v3.2"      => 128000,
+      "deepseek-v4-pro"    => 1000000,
+      "deepseek-v4-flash"  => 1000000,
+      "deepseek-r1"        => 128000,
+      "gpt-oss"            => 128000,
+      "gpt-oss-120b"       => 128000,
+      "gpt-oss-20b"        => 128000,
+      "exaone3.5"          => 32768,
+      "exaone-deep"        => 32768,
+      "won-reasoning-gguf" => 16384,
+      "default"            => 4000,
     },
     "google" => {
       "gemini-1.5-pro"        => 2097152,
@@ -537,6 +578,14 @@ module LLM
       "gemini-3.1-flash"      => 1048576,
       "gemini-3.1-flash-lite" => 1048576,
       "gemini-3.5-flash"      => 1048576,
+      "gemini-3.5-flash-lite" => 1048576,
+      "gemini-3.6-flash"      => 1048576,
+      "gemini-3.8-flash"      => 1048576,
+      "gemini-4-argon"        => 983040,
+      "gemini-4-carbon"       => 983040,
+      "gemini-4-hydrogen"     => 983040,
+      "gemini-4-neon"         => 983040,
+      "gemini-flash-latest"   => 1048576,
       "default"               => 32760,
     },
     "cohere" => {
@@ -552,10 +601,11 @@ module LLM
       "default" => 4000,
     },
     "lmstudio" => {
-      "gpt-oss"      => 128000,
-      "gpt-oss-120b" => 128000,
-      "gpt-oss-20b"  => 128000,
-      "default"      => 4000,
+      "gpt-oss"                   => 128000,
+      "gpt-oss-120b"              => 128000,
+      "gpt-oss-20b"               => 128000,
+      "kanana-nano-2.1b-instruct" => 8192,
+      "default"                   => 4000,
     },
     # OpenRouter proxies many large-context frontier models whose exact ids we
     # don't control, so use a generous model-agnostic default rather than the

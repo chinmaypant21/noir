@@ -46,6 +46,7 @@ module Analyzer::Java
       path_configs = path_configs_for(file_list)
       quarkus_roots = quarkus_project_roots_for(file_list)
       application_base_paths = application_base_paths_for(file_list, quarkus_roots)
+      parent_types = jaxrs_parent_types_for(file_list)
 
       path_configs.each do |project_root, path_config|
         next unless quarkus_roots.includes?(project_root)
@@ -62,7 +63,7 @@ module Analyzer::Java
         next unless quarkus_roots.includes?(project_root_for(path))
 
         content = read_file_content(path)
-        next unless quarkus_route_source?(content)
+        next unless quarkus_route_source?(content) || implements_jaxrs_parent?(content, parent_types)
 
         if path.ends_with?(".kt")
           analyze_kotlin_file(path, content, kotlin_dto_builder, path_configs, application_base_paths, include_callee)
@@ -78,7 +79,7 @@ module Analyzer::Java
           bean_index = bean_index_for(path, content, package_name, bean_cache, imports,
             Noir::TreeSitterJaxRsExtractor.extract_bean_fields_from(root, content))
           subresource_sources = subresource_sources_for(path, content, package_name, source_cache, imports,
-            Noir::TreeSitterJaxRsExtractor.extract_class_names_from(root, content))
+            Noir::TreeSitterJaxRsExtractor.extract_class_names_from(root, content), dto_builder, bean_cache)
           custom_verb_annotations = custom_verb_index_for(path, content, package_name, custom_verb_cache, imports,
             Noir::TreeSitterJaxRsExtractor.extract_custom_verb_annotations_from(root, content))
           application_base_path = application_base_path_for(path, package_name, application_base_paths)
@@ -267,16 +268,8 @@ module Analyzer::Java
       resources_root = File.join(project_root, "src/main/resources/META-INF/resources")
       return endpoints unless Dir.exists?(resources_root)
 
-      # `Dir.glob` rather than a `file_map` lookup: the endpoint set is
-      # "every file Quarkus serves out of META-INF/resources", including
-      # the images and fonts the media filter keeps out of the index. That
-      # also means `--exclude-path` never reached this walk, so it is
-      # applied per file here.
-      glob_under(resources_root, "**/*").sort.each do |file|
-        next if File.directory?(file)
-        next if excluded_path?(file)
-
-        relative_path = file[resources_root.size..].lstrip('/')
+      CodeLocator.instance.static_files_under(resources_root).sort!.each do |file|
+        relative_path = Noir::PathScope.relative_under(file, resources_root)
         next if relative_path.empty?
 
         details = Details.new(PathInfo.new(file))
@@ -457,7 +450,7 @@ module Analyzer::Java
         next unless open_idx
         close_idx = JavaEngine.find_matching_delimiter(content, open_idx, '{', '}') || open_idx
         base_path = reactive_annotation_path(match[1]? || "") || ""
-        bases << ReactiveRouteBase.new(start_offset, close_idx, normalize_route_path(base_path))
+        bases << ReactiveRouteBase.new(start_offset, close_idx, Noir::URLPath.normalize(base_path.strip))
       end
       bases
     end
@@ -470,7 +463,7 @@ module Analyzer::Java
     # regex, fall back to Quarkus's dashify of the method name.
     private def reactive_route_path(annotation_body : String, method_name : String) : String?
       if path = reactive_annotation_path(annotation_body)
-        return normalize_route_path(path)
+        return Noir::URLPath.normalize(path.strip)
       end
 
       if regex = reactive_annotation_regex(annotation_body)
@@ -483,7 +476,7 @@ module Analyzer::Java
       # to the method-name path — Quarkus never registers that path.
       return if annotation_body.match(/\bregex\s*=/)
 
-      normalize_route_path(dashify(method_name))
+      Noir::URLPath.normalize(dashify(method_name).strip)
     end
 
     private def reactive_annotation_path(annotation_body : String) : String?
@@ -634,13 +627,6 @@ module Analyzer::Java
       if match = expression.strip.match(/\A["']([^"']*)["']\z/)
         match[1]
       end
-    end
-
-    private def normalize_route_path(path : String) : String
-      normalized = path.strip
-      return "/" if normalized.empty?
-
-      normalized.starts_with?("/") ? normalized : "/#{normalized}"
     end
 
     private def add_param(params : Array(Param), name : String, param_type : String)

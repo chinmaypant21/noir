@@ -1,5 +1,6 @@
 require "../../../models/framework_tagger"
 require "../../../models/endpoint"
+require "./spring_module_scope"
 
 # Spring-specific security tagger.
 #
@@ -37,12 +38,14 @@ require "../../../models/endpoint"
 # Filter bean, a bespoke CorsConfigurationSource) are out of scope.
 @[Noir::TaggerFor(key: "spring_security", name: "Spring Security Tagger", desc: "Identifies Spring security signals beyond auth (CSRF disabled, CORS policy, security headers, input validation)", order: 30)]
 class SpringSecurityTagger < FrameworkTagger
+  include SpringModuleScope
+
   STATE_CHANGING_METHODS = Set{"POST", "PUT", "PATCH", "DELETE"}
 
   # A SecurityFilterChain bean / WebSecurityConfigurerAdapter.configure body
   # delimits one HttpSecurity scope. A CSRF-disable and any chain-level
   # securityMatcher are associated within the same scope/block.
-  SCOPE_BOUNDARY = /SecurityFilterChain\b|configure\s*\(\s*(?:final\s+)?HttpSecurity/
+  SCOPE_BOUNDARY = /Security(?:Web)?FilterChain\b|configure\s*\(\s*(?:final\s+)?HttpSecurity/
 
   # `csrf().disable()` (fluent), `csrf(csrf -> csrf.disable())` /
   # `csrf(AbstractHttpConfigurer::disable)` (lambda/method-ref), and Kotlin
@@ -53,12 +56,20 @@ class SpringSecurityTagger < FrameworkTagger
   # for the chain but skipped for these (absolute) path patterns. Captured
   # across line breaks: the arg group stops at the statement's `;`, never
   # crossing into the next statement. The inner quote scan pulls the path
-  # literal even when wrapped (e.g. `new AntPathRequestMatcher("/api")`).
+  # literal even when wrapped (e.g. `new AntPathRequestMatcher("/api")`); a
+  # `RegexRequestMatcher` / `regexMatcher` literal is a regex.
   IGNORING_ARGS = /(?:ignoringRequestMatchers|ignoringAntMatchers)\s*\(([^;]*?)\)/
+  REGEX_MATCHER = /\bregex(?:Matchers?|RequestMatcher)\b/i
 
   # Clickjacking protection off: `frameOptions().disable()`,
   # `frameOptions(f -> f.disable())`, Kotlin `frameOptions { disable() }`.
   FRAME_OPTIONS_DISABLE = /frameOptions\s*(?:\(\s*\)\s*\.\s*disable\b|\([^)]*\bdisable|\{[^}]*\bdisable)/
+  # The chain writes a protective X-Frame-Options (DENY, SAMEORIGIN) itself,
+  # the usual reason to turn the built-in writer off. ALLOWALL and
+  # ALLOW-FROM leave the page framable.
+  #
+  # A writer wrapped in `DelegatingRequestMatcherHeaderWriter` is treated as applying to every path.
+  FRAME_OPTIONS_WRITER = /\bXFrameOptionsHeaderWriter\s*\(\s*(?:\)|(?:[\w.]*\.)?(?:DENY|SAMEORIGIN)\s*\))|\bStaticHeadersWriter\s*\(\s*"X-Frame-Options"\s*,\s*"(?:DENY|SAMEORIGIN)"/i
 
   # Whole default header writer off. Restricted to the unambiguous forms —
   # empty-paren fluent `headers().disable()` and the method-ref
@@ -67,18 +78,18 @@ class SpringSecurityTagger < FrameworkTagger
   # for an all-headers-off (that one is caught by FRAME_OPTIONS_DISABLE).
   HEADERS_FULLY_DISABLED = /headers\s*(?:\(\s*\)\s*\.\s*disable\b|\([^)]*::\s*disable)/
 
-  # Chain-level request matchers that scope a SecurityFilterChain to a URL
-  # subset. `requestMatchers(...)` is deliberately excluded: inside
-  # `authorizeHttpRequests {…}` it scopes an authorization rule, not the
-  # chain, and treating those as CSRF scopes would mis-attribute the rule.
-  MATCHER_CALL = /\b(?:securityMatcher|antMatcher)\s*\(/
+  # Every scope records the build unit declaring it (nil: outside any), so
+  # it applies only to the apps whose classpath holds that unit. The chain's
+  # own scope is read by `chain_scope`, as spring_auth reads it.
+  alias ScopedPattern = NamedTuple(pattern: String, module: String?)
+  alias IgnoredPattern = NamedTuple(pattern: String, module: String?, regex: Bool)
 
   def initialize(options : Hash(String, YAML::Any))
     super
-    @csrf_disable_scopes = [] of String
-    @csrf_ignored_scopes = [] of String
-    @header_weak_scopes = [] of NamedTuple(pattern: String, kind: Symbol)
-    @cors_config_scopes = [] of NamedTuple(pattern: String, credentials: Bool, source: Symbol)
+    @csrf_disable_scopes = [] of ScopedPattern
+    @csrf_ignored_scopes = [] of IgnoredPattern
+    @header_weak_scopes = [] of NamedTuple(pattern: String, kind: Symbol, module: String?)
+    @cors_config_scopes = [] of NamedTuple(pattern: String, credentials: Bool, source: Symbol, call: String, module: String?)
   end
 
   def self.target_techs : Array(String)
@@ -97,17 +108,22 @@ class SpringSecurityTagger < FrameworkTagger
     @csrf_ignored_scopes.clear
     @header_weak_scopes.clear
     @cors_config_scopes.clear
+    @boot_apps.clear
 
     [".java", ".kt"].each do |ext|
       collect_files_by_extension(ext).each do |file|
         content = read_file(file)
         next if content.nil?
+        note_boot_app(file, content)
+        module_dir = build_module(file)
+
+        next if test_source?(file)
 
         if content.includes?("HttpSecurity") || content.includes?("SecurityFilterChain") || content.includes?("WebSecurityConfigurerAdapter")
-          scan_security_config(content)
+          scan_security_config(content, module_dir, file.ends_with?(".java"))
         end
-        scan_cors_mappings(content) if content.includes?(".addMapping")
-        scan_websocket_cors_endpoints(content) if content.includes?(".addEndpoint")
+        scan_cors_mappings(content, module_dir) if content.includes?(".addMapping")
+        scan_websocket_cors_endpoints(content, module_dir) if content.includes?(".addEndpoint") || content.includes?(".addHandler")
       end
     end
 
@@ -117,45 +133,35 @@ class SpringSecurityTagger < FrameworkTagger
     @cors_config_scopes.uniq!
   end
 
-  private def scan_security_config(content : String)
-    split_into_chain_blocks(content).each do |block|
-      matchers = extract_matchers(block)
+  private def scan_security_config(content : String, module_dir : String?, java : Bool)
+    strings, arrays = java ? security_constants(content) : {Hash(String, String).new, Hash(String, Array(String)).new}
+    split_into_chain_blocks(Noir::CComments.strip(content)).each do |block|
+      scope = chain_scope(block, strings, arrays)
 
       # (a) Whole-chain CSRF disable.
-      record_scoped(@csrf_disable_scopes, matchers, block) if block.matches?(CSRF_DISABLE)
+      record_scoped(scope).each { |pattern| @csrf_disable_scopes << {pattern: pattern, module: module_dir} } if block.matches?(CSRF_DISABLE)
 
       # (b) CSRF skipped for specific (absolute) paths. Used directly — these
       #     matchers are not relative to the chain's securityMatcher.
-      extract_ignoring_matchers(block).each { |p| @csrf_ignored_scopes << p }
+      extract_ignoring_matchers(block).each { |pattern, regex| @csrf_ignored_scopes << {pattern: pattern, module: module_dir, regex: regex} }
 
       # (c) Default security response headers weakened. Whole-writer-off wins
       #     over the frameOptions-only case when both somehow appear.
-      if block.matches?(HEADERS_FULLY_DISABLED)
-        record_header_scope(:all, matchers, block)
-      elsif block.matches?(FRAME_OPTIONS_DISABLE)
-        record_header_scope(:frame, matchers, block)
-      end
+      kind = if block.matches?(HEADERS_FULLY_DISABLED)
+               :all
+             elsif block.matches?(FRAME_OPTIONS_DISABLE) && !block.matches?(FRAME_OPTIONS_WRITER)
+               :frame
+             end
+      record_scoped(scope).each { |pattern| @header_weak_scopes << {pattern: pattern, kind: kind, module: module_dir} } if kind
     end
   end
 
-  # Record a chain-scoped rule: scope to the chain's securityMatcher pattern(s)
-  # when present; treat a matcher-less chain as global `/**`; skip a chain
-  # scoped only by a non-literal matcher (e.g. EndpointRequest) we can't
-  # resolve, rather than over-broadening it to global.
-  private def record_scoped(target : Array(String), matchers : Array(String), block : String)
-    if !matchers.empty?
-      matchers.each { |m| target << m }
-    elsif !block.matches?(MATCHER_CALL)
-      target << "/**"
-    end
-  end
-
-  private def record_header_scope(kind : Symbol, matchers : Array(String), block : String)
-    if !matchers.empty?
-      matchers.each { |m| @header_weak_scopes << {pattern: m, kind: kind} }
-    elsif !block.matches?(MATCHER_CALL)
-      @header_weak_scopes << {pattern: "/**", kind: kind}
-    end
+  # The patterns a chain-scoped rule covers: the chain's securityMatcher
+  # pattern(s) when present; `/**` for a matcher-less chain; none for a
+  # chain scoped only by a matcher we can't resolve (e.g. EndpointRequest),
+  # rather than over-broadening it to global.
+  private def record_scoped(scope : Array(String)?) : Array(String)
+    scope || ["/**"]
   end
 
   # Split a config file into one block per HttpSecurity scope so a
@@ -174,19 +180,12 @@ class SpringSecurityTagger < FrameworkTagger
     blocks
   end
 
-  private def extract_matchers(block : String) : Array(String)
-    matchers = [] of String
-    block.each_line do |raw|
-      next unless raw.matches?(MATCHER_CALL)
-      raw.scan(/"([^"]+)"/) { |m| matchers << m[1] }
-    end
-    matchers
-  end
-
-  private def extract_ignoring_matchers(block : String) : Array(String)
-    result = [] of String
+  # `{pattern, is a regex}` of each path CSRF is ignored for.
+  private def extract_ignoring_matchers(block : String) : Array({String, Bool})
+    result = [] of {String, Bool}
     block.scan(IGNORING_ARGS) do |m|
-      m[1].scan(/"([^"]+)"/) { |q| result << q[1] }
+      regex = m[1].matches?(REGEX_MATCHER)
+      m[1].scan(/"([^"]+)"/) { |q| result << {q[1], regex} }
     end
     result
   end
@@ -194,7 +193,7 @@ class SpringSecurityTagger < FrameworkTagger
   # `addMapping("/x").allowedOrigins("*")...` in a WebMvcConfigurer. Only a
   # wildcard origin is permissive enough to flag: a mapping listing specific
   # origins is the intended, safe use of CORS.
-  private def scan_cors_mappings(content : String)
+  private def scan_cors_mappings(content : String, module_dir : String?)
     fluent_call_statements(content, ".addMapping").each do |stmt|
       m = stmt.match(/\.addMapping\s*\(([^)]*)\)/)
       next unless m
@@ -203,25 +202,61 @@ class SpringSecurityTagger < FrameworkTagger
 
       credentials = stmt.includes?("allowCredentials") && stmt.includes?("true")
       quoted_literals(m[1]).each do |pattern|
-        @cors_config_scopes << {pattern: pattern, credentials: credentials, source: :mvc}
+        @cors_config_scopes << {pattern: pattern, credentials: credentials, source: :mvc, call: "addMapping", module: module_dir}
       end
     end
   end
 
-  # `addEndpoint("/ws").setAllowedOrigins("*")...` in a STOMP/WebSocket
-  # config controls the HTTP handshake endpoint. Treat wildcard origins here
+  # `addEndpoint("/ws").setAllowedOrigins("*")...` in a STOMP config, or
+  # `addHandler(handler, "/ws").setAllowedOrigins("*")` in a plain WebSocket
+  # one, controls the HTTP handshake endpoint. Treat wildcard origins here
   # as the same cross-origin exposure reviewers expect to see on REST routes.
-  private def scan_websocket_cors_endpoints(content : String)
-    fluent_call_statements(content, ".addEndpoint").each do |stmt|
-      m = stmt.match(/\.addEndpoint\s*\(([^)]*)\)/)
-      next unless m
+  private def scan_websocket_cors_endpoints(content : String, module_dir : String?)
+    {"addEndpoint", "addHandler"}.each do |call|
+      fluent_call_statements(content, ".#{call}").each do |stmt|
+        next unless wildcard_origin_call?(stmt, ["setAllowedOrigins", "setAllowedOriginPatterns"])
 
-      next unless wildcard_origin_call?(stmt, ["setAllowedOrigins", "setAllowedOriginPatterns"])
-
-      quoted_literals(m[1]).each do |pattern|
-        @cors_config_scopes << {pattern: pattern, credentials: false, source: :websocket}
+        # Every registration of the statement: a chained `.addHandler(b,
+        # "/y")` joins the same registration and its origin policy.
+        # `addHandler`'s first argument is the handler, never a quoted path.
+        call_arguments(stmt, ".#{call}").each do |args|
+          quoted_literals(args).each do |pattern|
+            @cors_config_scopes << {pattern: pattern, credentials: false, source: :websocket, call: call, module: module_dir}
+          end
+        end
       end
     end
+  end
+
+  # The argument text of each `marker(...)` call in `stmt`, bounded by the
+  # matching paren so `addHandler(myHandler(), "/x")` keeps its path.
+  private def call_arguments(stmt : String, marker : String) : Array(String)
+    result = [] of String
+    offset = 0
+    while at = stmt.index(marker, offset)
+      offset = at + marker.size
+      open_idx = stmt.index('(', offset)
+      break unless open_idx
+      next unless stmt[offset...open_idx].blank?
+      depth = 0
+      in_string = false
+      stmt.each_char.with_index.skip(open_idx).each do |(ch, i)|
+        if in_string
+          in_string = false if ch == '"' && stmt[i - 1] != '\\'
+        elsif ch == '"'
+          in_string = true
+        elsif ch == '('
+          depth += 1
+        elsif ch == ')'
+          depth -= 1
+          if depth.zero?
+            result << stmt[(open_idx + 1)...i]
+            break
+          end
+        end
+      end
+    end
+    result
   end
 
   private def fluent_call_statements(content : String, call_name : String) : Array(String)
@@ -229,17 +264,25 @@ class SpringSecurityTagger < FrameworkTagger
     statements = [] of String
 
     lines.each_with_index do |line, idx|
-      next unless line.includes?(call_name)
+      lead = line.strip
+      next if lead.starts_with?("//") || lead.starts_with?("/*") || lead.starts_with?("*")
+      next unless Noir::CComments.strip(line).includes?(call_name)
 
-      stmt_lines = [line]
+      stmt_lines = [Noir::CComments.strip(line)]
       next_idx = idx + 1
       while next_idx < lines.size && stmt_lines.size < 8
         stripped = lines[next_idx].strip
+        if stripped.starts_with?("//") || stripped.starts_with?("/*") || stripped.starts_with?("*")
+          next_idx += 1
+          next
+        end
         break if stripped.empty?
+        # `registry.addMapping(..)` on the next line is a statement of its own.
+        break if !stripped.starts_with?(".") && stripped.includes?(call_name)
         break if stripped.starts_with?("}") || stripped.matches?(/^(override|fun|class|public|private|protected|internal|return)\b/)
         break unless stripped.starts_with?(".") || stripped.includes?("allowedOrigin") || stripped.includes?("allowCredentials")
 
-        stmt_lines << lines[next_idx]
+        stmt_lines << Noir::CComments.strip(lines[next_idx])
         break if stripped.includes?(";")
         next_idx += 1
       end
@@ -250,11 +293,9 @@ class SpringSecurityTagger < FrameworkTagger
     statements
   end
 
-  # Call-name and ant-pattern regexes interpolate low-cardinality dynamic
-  # strings; memoize them so per-statement / per-URL checks don't
-  # recompile a PCRE2 pattern each time.
+  # Call-name regexes interpolate low-cardinality dynamic strings; memoize
+  # them so per-statement checks don't recompile a PCRE2 pattern each time.
   @origin_call_regexes = Hash(String, Regex).new
-  @ant_pattern_regexes = Hash(String, Regex).new
 
   private def wildcard_origin_call?(stmt : String, call_names : Array(String)) : Bool
     call_names.any? do |call_name|
@@ -276,24 +317,43 @@ class SpringSecurityTagger < FrameworkTagger
 
   # ---- per-endpoint resolution ----------------------------------------
 
-  private def csrf_disabled_description_for(endpoint : Endpoint) : String?
+  @path_regexes = Hash(String, Regex?).new
+
+  # A `RegexRequestMatcher` matches the whole path.
+  private def matches_regex?(url : String, pattern : String) : Bool
+    regex = @path_regexes.put_if_absent(pattern) do
+      /\A(?:#{pattern})\z/
+    rescue ArgumentError
+      nil
+    end
+    regex ? url.matches?(regex) : false
+  end
+
+  # Whether a scope declared in build unit `owner` reaches an app whose
+  # runtime classpath is `classpath` (nil: unknown).
+  private def applies?(owner : String?, classpath : Set(String)?) : Bool
+    owner.nil? || classpath.nil? || classpath.includes?(owner)
+  end
+
+  private def csrf_disabled_description_for(endpoint : Endpoint, classpath : Set(String)?) : String?
     return unless STATE_CHANGING_METHODS.includes?(endpoint.method.upcase)
     url = endpoint.url
 
     # Specific ignored paths first — more precise than a chain-wide disable.
-    if scope = @csrf_ignored_scopes.find { |p| matches_ant_pattern?(url, p) }
-      return "CSRF protection disabled for paths matching \"#{scope}\" (csrf ignoringRequestMatchers) — state-changing requests here are not CSRF-validated."
+    if scope = @csrf_ignored_scopes.find { |p| applies?(p[:module], classpath) && (p[:regex] ? matches_regex?(url, p[:pattern]) : matches_ant_pattern?(url, p[:pattern])) }
+      return "CSRF protection disabled for paths matching \"#{scope[:pattern]}\" (csrf ignoringRequestMatchers) — state-changing requests here are not CSRF-validated."
     end
 
-    if scope = @csrf_disable_scopes.find { |p| matches_ant_pattern?(url, p) }
+    if found = @csrf_disable_scopes.find { |p| applies?(p[:module], classpath) && matches_ant_pattern?(url, p[:pattern]) }
+      scope = found[:pattern]
       return scope == "/**" ? "CSRF protection disabled globally (Spring Security csrf().disable()) — state-changing requests to this endpoint are not CSRF-validated." : "CSRF protection disabled for the \"#{scope}\" filter chain — state-changing requests to this endpoint are not CSRF-validated."
     end
 
     nil
   end
 
-  private def security_headers_description_for(endpoint : Endpoint) : String?
-    rule = @header_weak_scopes.find { |r| matches_ant_pattern?(endpoint.url, r[:pattern]) }
+  private def security_headers_description_for(endpoint : Endpoint, classpath : Set(String)?) : String?
+    rule = @header_weak_scopes.find { |r| applies?(r[:module], classpath) && matches_ant_pattern?(endpoint.url, r[:pattern]) }
     return unless rule
 
     if rule[:kind] == :all
@@ -303,11 +363,11 @@ class SpringSecurityTagger < FrameworkTagger
     end
   end
 
-  private def cors_config_description_for(endpoint : Endpoint) : String?
-    rule = @cors_config_scopes.find { |r| matches_ant_pattern?(endpoint.url, r[:pattern]) }
+  private def cors_config_description_for(endpoint : Endpoint, classpath : Set(String)?) : String?
+    rule = @cors_config_scopes.find { |r| applies?(r[:module], classpath) && matches_ant_pattern?(endpoint.url, r[:pattern]) }
     return unless rule
 
-    call_name = rule[:source] == :websocket ? "addEndpoint" : "addMapping"
+    call_name = rule[:call]
     source = rule[:source] == :websocket ? "WebSocket/STOMP endpoint config" : "global WebMvc config"
 
     if rule[:credentials]
@@ -320,11 +380,13 @@ class SpringSecurityTagger < FrameworkTagger
   # ---- per-endpoint ----------------------------------------------------
 
   private def check_endpoint(endpoint : Endpoint)
-    if desc = csrf_disabled_description_for(endpoint)
+    return if endpoint.internal
+
+    if desc = per_serving_classpath(endpoint, false) { |classpath, _| csrf_disabled_description_for(endpoint, classpath) }
       endpoint.add_tag(Tag.new("csrf-protection", desc, "spring_security"))
     end
 
-    if desc = security_headers_description_for(endpoint)
+    if desc = per_serving_classpath(endpoint, false) { |classpath, _| security_headers_description_for(endpoint, classpath) }
       endpoint.add_tag(Tag.new("security-headers", desc, "spring_security"))
     end
 
@@ -335,7 +397,7 @@ class SpringSecurityTagger < FrameworkTagger
       next if line < 1 || line > lines.size
       idx = line - 1
 
-      if desc = check_cross_origin(ctx.path, lines, idx)
+      if desc = check_cross_origin(ctx.path, lines, c_code_lines(ctx.path, ctx.full_content), idx)
         endpoint.add_tag(Tag.new("cors", desc, "spring_security"))
       end
 
@@ -347,20 +409,23 @@ class SpringSecurityTagger < FrameworkTagger
     # Config-based CORS is annotation-independent. add_tag dedups by
     # (name, tagger), so an endpoint already tagged from a @CrossOrigin
     # annotation keeps that (more specific) description.
-    if desc = cors_config_description_for(endpoint)
+    if desc = per_serving_classpath(endpoint, false) { |classpath, _| cors_config_description_for(endpoint, classpath) }
       endpoint.add_tag(Tag.new("cors", desc, "spring_security"))
     end
   end
 
   # `@CrossOrigin` on the handler (walk the annotation block above it) or on
   # the controller class (applies to every handler in the file).
-  private def check_cross_origin(path : String, lines : Array(String), method_idx : Int32) : String?
-    # Method-level: the contiguous annotation block directly above the
-    # handler. Mirrors spring_auth's backward walk — stop at the previous
-    # member/class boundary so we don't bleed into another handler.
+  private def check_cross_origin(path : String, lines : Array(String), code_lines : Array(String), method_idx : Int32) : String?
+    # Check the endpoint line itself (e.g. `@CrossOrigin @GetMapping("/x")` or
+    # when the analyzer points directly at `@CrossOrigin`), then walk above and
+    # below within the same member's annotation block.
+    current_self = code_lines[method_idx].strip
+    return describe_cross_origin(current_self) if current_self.matches?(/@CrossOrigin\b/)
+
     idx = method_idx - 1
     while idx >= 0 && idx >= method_idx - 15
-      current = lines[idx].strip
+      current = code_lines[idx].strip
       if current.empty?
         idx -= 1
         next
@@ -368,12 +433,16 @@ class SpringSecurityTagger < FrameworkTagger
       break if current.starts_with?("public ") || current.starts_with?("private ") || current.starts_with?("protected ")
       break if current.starts_with?("class ") || current.starts_with?("}") || current.ends_with?("}")
 
-      return describe_cross_origin(current) if current.includes?("@CrossOrigin")
+      return describe_cross_origin(current) if current.matches?(/@CrossOrigin\b/)
       idx -= 1
     end
 
+    annotation_lines_below(lines, method_idx, "@", code_lines: code_lines).each do |below|
+      return describe_cross_origin(below) if below.matches?(/@CrossOrigin\b/)
+    end
+
     # Class-level: a @CrossOrigin sitting on the controller declaration.
-    if class_line = class_level_annotation(path, lines, "@CrossOrigin")
+    if class_line = class_level_annotation(path, code_lines, "@CrossOrigin")
       return describe_cross_origin(class_line, class_level: true)
     end
 
@@ -402,21 +471,35 @@ class SpringSecurityTagger < FrameworkTagger
   # `@Valid` / `@Validated` applied to the handler's parameters (scan the
   # signature up to the body brace) or `@Validated` on the controller class.
   private def check_input_validation(path : String, lines : Array(String), method_idx : Int32, endpoint : Endpoint) : String?
-    idx = method_idx
-    end_idx = [method_idx + 10, lines.size - 1].min
-    while idx <= end_idx
-      current = lines[idx]
-      if current.includes?("@Valid") || current.includes?("@Validated")
-        return "Request payload validated by Bean Validation (@Valid/@Validated)."
+    depth = 0
+    declared = false
+    (method_idx..[method_idx + 30, lines.size - 1].min).each do |idx|
+      break if idx > method_idx && spring_mapping_annotation?(lines[idx])
+      # The signature ends at the first `{` (body), Kotlin `=` (expression
+      # body) or `;` (no body) outside parentheses. A path variable
+      # `"/{id}"`, an annotation array `consumes = {..}` or `value = ".."`
+      # sits inside a literal or the annotation's parentheses.
+      code = lines[idx].gsub(/"(?:[^"\\]|\\.)*"/, "\"\"").gsub(/'(?:[^'\\]|\\.)'/, "' '").gsub(/\/\*.*?(?:\*\/|\z)/, " ").sub(/\/\/.*/, "")
+      code = "" if code.lstrip.starts_with?('*')
+      # Another declaration: whatever this one is, it ended above.
+      if code.matches?(/\bfun\b/)
+        break if declared
+        declared = true
       end
-      # The first body brace closes the signature — stop before scanning the
-      # method body so a `@Valid` used deeper inside cannot leak in.
-      break if current.includes?("{")
-      # Kotlin expression-bodied handlers (`fun list() = service.list()`)
-      # have no body brace. Stop if we reach the next route annotation so a
-      # following handler's `@Valid` does not bleed into this endpoint.
-      break if idx > method_idx && spring_mapping_annotation?(current)
-      idx += 1
+      stop = code.size
+      code.each_char_with_index do |char, i|
+        case char
+        when '(' then depth += 1
+        when ')' then depth -= 1
+        when '{', '=', ';'
+          if depth <= 0
+            stop = i
+            break
+          end
+        end
+      end
+      return "Request payload validated by Bean Validation (@Valid/@Validated)." if code[0, stop].matches?(/@Valid(?:ated)?\b/)
+      break if stop < code.size
     end
 
     if endpoint.params.present? && class_level_annotation(path, lines, "@Validated")
@@ -428,20 +511,5 @@ class SpringSecurityTagger < FrameworkTagger
 
   private def spring_mapping_annotation?(line : String) : Bool
     line.matches?(/@(GetMapping|PostMapping|PutMapping|PatchMapping|DeleteMapping|RequestMapping)\b/)
-  end
-
-  # Ant-style pattern match (`/**` → any depth, `*` → one segment), prefix
-  # anchored like spring_auth so `/api/**` matches `/api/posts/1`.
-  private def matches_ant_pattern?(url : String, pattern : String) : Bool
-    ant_re = @ant_pattern_regexes[pattern] ||= begin
-      regex_str = pattern.gsub("**", "DOUBLE_STAR")
-        .gsub("*", "[^/]*")
-        .gsub("DOUBLE_STAR", ".*")
-      /^#{regex_str}/
-    end
-    url.matches?(ant_re)
-  rescue ex
-    @logger.debug "SpringSecurityTagger: failed to match ant pattern '#{pattern}': #{ex.message}"
-    false
   end
 end

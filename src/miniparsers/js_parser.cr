@@ -1,6 +1,11 @@
 require "../models/endpoint"
 require "../minilexers/js_lexer"
-require "../utils/url_path"
+require "../utils/url_path/params"
+require "./js_mount_prefix"
+require "./js_registrar_defaults"
+require "./js_loop_mount_table"
+require "../utils/top_level_split"
+require "../utils/js_literal_scanner"
 require "set"
 
 module Noir
@@ -13,7 +18,12 @@ module Noir
     # `route('/x').get(...).post(...)` chain, of that link's own verb, so
     # each verb reports its own line and handler.
     getter start_pos : Int32
+    property receiver : String = ""
+    property? pathless : Bool = false
     getter params : Array(Param)
+    # A RegExp literal route (`router.get(/^\/item\/(\d+)$/, ...)`); its
+    # path is the pattern, which the extractor marks `kind: "regex"`.
+    property? regex : Bool = false
 
     def initialize(@method : String, @path : String, raw_path : String? = nil, @start_pos : Int32 = -1)
       @raw_path = raw_path || @path
@@ -35,8 +45,13 @@ module Noir
     @current_route_paths : Array(String)? = nil # For multi-prefix support in route chains
     @current_route_start_idx : Int32? = nil
     @current_route_raw_path : String? = nil
-    @router_prefixes : Hash(String, Array(String)) = Hash(String, Array(String)).new { |h, k| h[k] = [] of String }
+    getter router_prefixes : Hash(String, Array(String)) = Hash(String, Array(String)).new { |h, k| h[k] = [] of String }
+    @express_routers = Set(String).new
+    @loop_calls : Hash(Int32, JSRegistrarDefaults::Loop)?
     @named_route_receivers = Set(String).new
+    # Slash-less koa-router paths accepted by `route_path_entries_from_args`;
+    # the final `valid_route_path?` filter would otherwise drop them.
+    @bare_route_paths = Set(String).new
     # Receivers this file explicitly builds a router from (`x =
     # express.Router()`, `x = new Router()`, `x = express()`), as opposed
     # to the ones inferred from a verb call — every `request.get(...)`
@@ -46,7 +61,23 @@ module Noir
     # after `parse_routes` so a caller can walk a sub-router up to the
     # router the file exports.
     @router_parents = {} of String => Array(String)
+    # For consumers of registration evidence, retain the call site chosen
+    # for each same-file prefix as it is composed by resolve_full_prefixes.
+    record LocalMount, receiver : String, child : String, prefix : String, start_pos : Int32, parent_prefix : String = ""
+    @local_sites = {} of Tuple(String, String, String) => LocalMount
+    getter local_chains = {} of Tuple(String, String) => Array(LocalMount)
+
     @supports_named_routes : Bool = false
+    # koa-router only (`koa_bindings`): each `const|let|var r = new …Router(…)`
+    # of a name declared more than once, with its own prefix and block, so a
+    # route takes the prefix of the binding in scope rather than of every
+    # same-named router in the file.
+    record RouterDecl, prefix : String, scope_start : Int32, scope_end : Int32
+    @router_decls = {} of String => Array(RouterDecl)
+    @prefix_called = Set(String).new
+    # Paths `format_regex_path` made from a RegExp literal that is still a
+    # pattern, so `parse_routes` can mark the routes built on them.
+    @regex_paths = Set(String).new
 
     private struct PathEntry
       getter path : String
@@ -83,12 +114,107 @@ module Noir
     # unless it passes an inline function or a method reference
     # (`this_handler_arg?`: Unleash's controllers `this.get('/', this.getTags)`
     # import only a local base class).
-    def initialize(source : String, @this_receiver_ok : Bool = true)
+    # `constants` seeds what the file's own declarations cannot give, such as
+    # a constant imported from another module.
+    # `on_routes` reads Hono's `app.on(method, path, handler)` as a route;
+    # in any other framework's file `.on(` is an event listener.
+    def initialize(@source : String, @this_receiver_ok : Bool = true, constants : Hash(String, String)? = nil,
+                   @resolve_mount_prefixes : Bool = false, @mount_middleware : Proc(String, Bool)? = nil,
+                   mount_constants : Hash(String, String)? = nil, @source_path : String = "source.tsx", @on_routes : Bool = false, @record_middleware : Bool = false,
+                   @koa_bindings : Bool = false)
+      source = @source
       lexer = JSLexer.new(source)
-      @tokens = lexer.tokenize
+      @tokens = drop_type_arguments(lexer.tokenize)
       @supports_named_routes = source.includes?("koa-router") || source.includes?("@koa/router")
+      @mount_constants = mount_constants || constants || {} of String => String
+      @constants.merge!(constants) if constants
       # Extract constants from the source
       extract_constants
+    end
+
+    # `app.post<{ Body: T }>('/x', …)`: a TypeScript type-argument list
+    # between a member call's name and its `(` hides the call from every
+    # route shape, so it is dropped. Only a `<` right after `.name` whose
+    # matching `>` is directly followed by `(` qualifies; a comparison
+    # (`a.length < n) { … } if (b > (c))`) unbalances a bracket first.
+    private def drop_type_arguments(tokens : Array(JSToken)) : Array(JSToken)
+      return tokens unless tokens.any? { |token| token.type == :unknown && token.value == "<" }
+      kept = Array(JSToken).new(tokens.size)
+      idx = 0
+      while idx < tokens.size
+        token = tokens[idx]
+        if token.type == :unknown && token.value == "<" && idx >= 2 && tokens[idx - 2].type == :dot &&
+           tokens[idx - 1].value.matches?(/\A[A-Za-z_$][\w$]*\z/) && (close = type_argument_end(tokens, idx))
+          idx = close + 1
+          next
+        end
+        kept << token
+        idx += 1
+      end
+      kept
+    end
+
+    MAX_TYPE_ARGUMENT_TOKENS = 512
+
+    # Tokens that cannot sit at the top level of a type-argument list but do
+    # follow a comparison (`a.b < 2` + newline + `app.get(…)` under ASI).
+    STATEMENT_KEYWORDS = Set{"const", "let", "var", "return", "if", "else", "for", "while", "switch", "try", "catch",
+                             "finally", "throw", "function", "class", "import", "export", "break", "continue", "do",
+                             "case", "default", "yield", "await", "async"}
+
+    private def type_argument_end(tokens : Array(JSToken), open : Int32) : Int32?
+      angle = 0
+      nesting = 0
+      conditional = false
+      limit = Math.min(tokens.size - 1, open + MAX_TYPE_ARGUMENT_TOKENS)
+      idx = open
+      while idx < limit
+        token = tokens[idx]
+        case token.type
+        when :lparen, :lbrace, :lbracket
+          # A call (`now(`, `app.get(`, `router.delete(`) at the top level: types never call.
+          if nesting == 0 && token.type == :lparen &&
+             ({:identifier, :http_method}.includes?(tokens[idx - 1].type) || tokens[idx - 2].type == :dot)
+            return
+          end
+          nesting += 1
+        when :rparen, :rbrace, :rbracket
+          nesting -= 1
+          return if nesting < 0
+        when :semicolon
+          # `{ Params: P; Body: B }` separates members; outside a bracket it ends a statement.
+          return if nesting == 0
+        when :keyword
+          if nesting == 0
+            return if STATEMENT_KEYWORDS.includes?(token.value)
+            conditional = true if token.value == "extends"
+          end
+        when :assign
+          # `() => T` is a type; `=`, `==` at the top level are not.
+          next_token = tokens[idx + 1]
+          arrow = next_token.value == ">" && next_token.position == token.position + 1
+          return if nesting == 0 && !arrow
+        when :unknown
+          if token.value == "<"
+            angle += 1
+          elsif token.value == ">" && !(tokens[idx - 1].type == :assign && tokens[idx - 1].position == token.position - 1)
+            angle -= 1
+            if angle == 0
+              return nesting == 0 && tokens[idx + 1].type == :lparen ? idx : nil
+            end
+          elsif nesting == 0
+            # A ternary (`T extends U ? A : B` is the only typed `?`), `&&`, `||`.
+            return if token.value == "?" && !conditional
+            previous = tokens[idx - 1]
+            if (token.value == "&" || token.value == "|") && previous.value == token.value &&
+               previous.position == token.position - 1
+              return
+            end
+          end
+        end
+        idx += 1
+      end
+      nil
     end
 
     # The router nearest to `router` (itself first, then the routers it is
@@ -105,6 +231,15 @@ module Noir
         end
       end
       nil
+    end
+
+    # A file mount belongs to its default export when that binding is
+    # known. Another router in the same module may have no mount at all.
+    def unmounted_express_router?(receiver : String, file_mounted : Bool, default_export : String?) : Bool
+      return false unless @express_routers.includes?(receiver)
+      nearest_ancestor(receiver) do |owner|
+        !@express_routers.includes?(owner) || (file_mounted && (!default_export || default_export == owner))
+      end.nil?
     end
 
     def detect_framework : Symbol
@@ -151,14 +286,38 @@ module Noir
       @explicit_router_vars.clear
       identify_router_variables(router_variables)
       identify_named_route_receivers(router_variables)
-      scan_router_constructor_prefixes(router_prefixes, router_variables)
+      scan_router_constructor_prefixes(router_prefixes, router_variables, router_parents)
 
       # First pass: scan for router.use("/prefix", ..., routerVariable) patterns
       # Handles middleware chains like app.use('/api', auth, router)
+      # Express only: `for (const [p, r] of Object.entries(table)) app.use(p, r)`
+      # mounts each entry of a certain literal table (see JSLoopMountTable).
+      loop_mounts = if @resolve_mount_prefixes
+                      JSLoopMountTable.expand(@source, @express_routers)
+                    elsif @koa_bindings
+                      JSLoopMountTable.expand(@source, Set(String).new, koa: true)
+                    end
       idx = 0
       while idx < @tokens.size - 5
-        # Pattern: identifier.use('/prefix', ...)
-        if (@tokens[idx].type == :identifier) &&
+        if loop_mounts && @tokens[idx].type == :identifier && (mounts = loop_mounts[@tokens[idx].position]?)
+          parent_router = @tokens[idx].value
+          mounts.each do |mount|
+            prefix = JSMountPrefix.read("'#{mount.prefix}'", @mount_constants, @source, mount.prefix, legacy_constants: @constants)
+            if @record_middleware
+              @local_sites[{parent_router, mount.router, prefix}] ||= LocalMount.new(parent_router, mount.router, prefix, @tokens[idx + 2].position)
+            end
+            router_prefixes[mount.router] << prefix unless router_prefixes[mount.router].includes?(prefix)
+            router_parents[mount.router] << parent_router unless router_parents[mount.router].includes?(parent_router)
+            router_variables.add(mount.router)
+          end
+          idx += 1
+          next
+        end
+        # Pattern: identifier.use('/prefix', ...), or a chain link
+        # `new Hono().basePath('/api').route('/books', books)`.
+        if (@tokens[idx].type == :identifier ||
+           (@tokens[idx].type == :rparen && @tokens[idx + 1].type == :dot &&
+           @tokens[idx + 2].value.in?("use", "register", "route") && !chain_owner(idx + 1).try(&.[0]).to_s.empty?)) &&
            (idx + 1 < @tokens.size) && (@tokens[idx + 1].type == :dot) &&
            (idx + 2 < @tokens.size) && (@tokens[idx + 2].value == "use" || @tokens[idx + 2].value == "register" || @tokens[idx + 2].value == "route") &&
            (idx + 3 < @tokens.size) && (@tokens[idx + 3].type == :lparen) &&
@@ -167,16 +326,43 @@ module Noir
            @tokens[idx + 4].type == :template_literal ||
            @tokens[idx + 4].type == :identifier ||
            @tokens[idx + 4].type == :lbracket)
-          parent_router = @tokens[idx].value
+          parent_router = @tokens[idx].type == :rparen ? chain_owner(idx + 1).try(&.[0]).to_s : @tokens[idx].value
           prefixes = route_path_entries_from_args(idx + 4).map(&.path)
+          resolve_prefix = (@resolve_mount_prefixes && @tokens[idx + 2].value == "use") || (@on_routes && @tokens[idx + 2].value == "route")
+          if resolve_prefix && next_top_level_arg_index(idx + 4)
+            args = JSLiteralScanner.extract_paren_content(@source, @tokens[idx + 3].position + 2)
+            first = args.try { |a| TopLevelSplit.split(a.content, ',', TopLevelSplit::Rules::JS_POSITIONAL_ARGS).first? }
+            if first && !first.starts_with?('[') && !(@mount_middleware.try(&.call(first)) || JSMountPrefix.middleware?(first, @source))
+              # Unresolved mounts retain the prefix the lexer used to see
+              # and mark it as partial. Verb paths require the full expression.
+              token = @tokens[idx + 4]
+              legacy_prefix = if token.type == :string
+                                token.value if valid_route_path?(token.value)
+                              else
+                                prefixes.first?
+                              end
+              prefixes = [JSMountPrefix.read(first, @mount_constants, @source, legacy_prefix, legacy_constants: @constants)]
+            end
+          end
           if prefixes.empty?
+            # A pathless same-file use(child) is also a registration edge.
+            child = @tokens[idx + 4].value
+            if @tokens[idx + 2].value == "use" && @express_routers.includes?(child) && @tokens[idx + 5].type == :rparen
+              router_parents[child] << parent_router
+            elsif @koa_bindings && @tokens[idx + 2].value == "use" && child != parent_router && koa_pathless_child?(idx + 5)
+              # koa-router: `parent.use(child.routes())` serves the child
+              # under the parent's prefix.
+              router_parents[child] << parent_router unless router_parents[child].includes?(parent_router)
+              router_prefixes[child] << "" if router_prefixes[child].empty?
+              router_variables.add(child)
+            end
             idx += 1
             next
           end
 
           # Collect all identifiers after the path to find the router
           # Routers can be before or after middleware in .use() calls
-          scan_idx = idx + 5
+          scan_idx = (@resolve_mount_prefixes || resolve_prefix) ? (next_top_level_arg_index(idx + 4) || idx + 5) : idx + 5
           candidates = [] of String
           paren_depth = 1
 
@@ -196,11 +382,16 @@ module Noir
             scan_idx += 1
           end
 
-          # Find the best router candidate using heuristics
-          router_identifier = find_router_candidate(candidates, router_variables)
+          # Every known router of `use('/p', a, b)` / `use('/p', [a, b])`
+          # is mounted; otherwise the best candidate by heuristics.
+          known = candidates.select { |candidate| router_variables.includes?(candidate) }.uniq!
+          routers = known.size > 1 ? known : [find_router_candidate(candidates, router_variables)].compact
 
-          if router_identifier
+          routers.each do |router_identifier|
             prefixes.each do |prefix|
+              if @record_middleware && @tokens[idx + 2].value == "use"
+                @local_sites[{parent_router, router_identifier, prefix}] ||= LocalMount.new(parent_router, router_identifier, prefix, @tokens[idx + 2].position)
+              end
               router_prefixes[router_identifier] << prefix unless router_prefixes[router_identifier].includes?(prefix)
             end
             router_parents[router_identifier] << parent_router unless router_parents[router_identifier].includes?(parent_router)
@@ -264,7 +455,9 @@ module Noir
       # "/Object" and sneak past `valid_route_path?`'s "/" check.
       # An empty literal path survives only where `route_path_entries_from_args`
       # accepted it for a routing receiver (it is the mount point itself).
-      routes.select! { |r| valid_route_path?(r.path) || r.raw_path.empty? }
+      # A RegExp route is a route whatever it looks like (`/.*fly$/`).
+      routes.each { |r| r.regex = true if @regex_paths.includes?(r.raw_path) } unless @regex_paths.empty?
+      routes.select! { |r| r.regex? || valid_route_path?(r.path) || r.raw_path.empty? || @bare_route_paths.includes?(r.raw_path) }
 
       # Strip Express param regex constraints (`:id(\d+)`, `:pk(${UUID_REGEX})`)
       # down to the bare param, then ensure a leading slash. The constraint
@@ -274,7 +467,7 @@ module Noir
       # plus a phantom `UUID_REGEX` path param. Done once here so every
       # emission path (fast_scan, express, chained, array) is covered.
       routes.each do |route_item|
-        stripped = strip_param_regex_constraints(route_item.path)
+        stripped = route_item.regex? ? route_item.path : strip_param_regex_constraints(route_item.path)
         if stripped != route_item.path
           route_item.path = stripped
           # Drop path params that only existed inside the removed constraint.
@@ -287,7 +480,7 @@ module Noir
         # An empty path (`router.get('', …)`) stays empty so a mount or
         # `prefix` resolves it to the prefix itself (`/items`, not
         # `/items/`); `JSRouteExtractor` roots it to `/` when unprefixed.
-        route_item.path = "/#{route_item.path}" unless route_item.path.empty? || route_item.path.starts_with?("/")
+        route_item.path = "/#{route_item.path}" unless route_item.path.empty? || JSMountPrefix.visible(route_item.path).starts_with?("/")
       end
 
       # Dedupe by method + path
@@ -351,11 +544,15 @@ module Noir
         # Cartesian product: combine each parent prefix with each of our prefixes
         parent_full_prefixes.each do |parent_prefix|
           prefixes.each do |prefix|
-            combined = parent_prefix.empty? ? prefix : URLPath.join(parent_prefix, prefix)
+            combined = parent_prefix.empty? ? prefix : JSMountPrefix.join(parent_prefix, prefix)
             next unless seen.add?(combined)
             if result.size >= MAX_MOUNT_PREFIXES
               @mount_prefixes_capped = true
               break
+            end
+            if @record_middleware && (site = @local_sites[{parent, router, prefix}]?)
+              ancestors = @local_chains[{parent, parent_prefix}]? || [] of LocalMount
+              @local_chains[{router, combined}] ||= ancestors + [site.copy_with(parent_prefix: parent_prefix)]
             end
             result << combined
           end
@@ -376,7 +573,9 @@ module Noir
     #   const router = new Router({ prefix: '/api/v1' })
     # Seed those prefixes before the generic route scan so later
     # `router.get(...)` calls emit their full paths.
-    private def scan_router_constructor_prefixes(router_prefixes : Hash(String, Array(String)), router_variables : Set(String))
+    private def scan_router_constructor_prefixes(router_prefixes : Hash(String, Array(String)), router_variables : Set(String),
+                                                 router_parents : Hash(String, Array(String)))
+      scan_koa_router_decls if @koa_bindings
       idx = 0
       while idx < @tokens.size - 6
         if @tokens[idx].type == :identifier &&
@@ -443,6 +642,14 @@ module Noir
            (@tokens[idx + 2].value == "prefix" || @tokens[idx + 2].value == "basePath") &&
            @tokens[idx + 3].type == :lparen
           router_var = @tokens[idx].value
+          @prefix_called << router_var
+          # `const api = app.basePath('/api')` returns a new instance under
+          # `app` and leaves `app` itself unprefixed.
+          if @tokens[idx + 2].value == "basePath" && idx >= 2 && @tokens[idx - 1].value == "=" && @tokens[idx - 2].type == :identifier
+            derived = @tokens[idx - 2].value
+            router_parents[derived] << router_var unless router_parents[derived].includes?(router_var)
+            router_var = derived
+          end
           route_path_entries_from_args(idx + 4).each do |prefix_entry|
             prefix = prefix_entry.path
             router_prefixes[router_var] << prefix unless router_prefixes[router_var].includes?(prefix)
@@ -482,15 +689,15 @@ module Noir
       end
     end
 
-    # Format a regex token value into a path string.
-    # The token value uses \x00 as delimiter between pattern and flags.
+    # A RegExp literal route as the path it matches: the token value is
+    # `pattern\x00flags`; delimiters and flags go, `\/` is unescaped and
+    # the anchors are stripped (`/^\/item\/(\d+)$/i` -> `/item/(\d+)`), as
+    # the infra analyzers write a regex location. One that is a plain path
+    # then (`/^\/health$/`) is just that path.
     private def format_regex_path(value : String) : String
-      parts = value.split("\x00", 2)
-      pattern = parts[0]
-      flags = parts.size > 1 ? parts[1] : ""
-
-      return "/#{pattern}/#{flags}" unless flags.empty?
-      "/#{pattern}/"
+      path = URLPath.strip_regex_anchors(value.split("\x00", 2)[0].gsub("\\/", "/"))
+      @regex_paths << path if URLPath.regex_route?(path)
+      path
     end
 
     # Extract array paths from array syntax: ['/path1', '/path2', /regex/]
@@ -517,10 +724,13 @@ module Noir
           depth -= 1
         end
 
-        # Only extract path tokens at the top level of the array
-        if depth == 0
+        # Read each top-level element once. Operands after a `+` belong
+        # to that element and do not register separate routes.
+        if depth == 0 && (idx == start_idx + 1 || @tokens[idx - 1].type == :comma)
           if token.type == :string
-            paths << PathEntry.new(token.value, false)
+            if entry = string_path_entry(idx)
+              paths << entry
+            end
           elsif token.type == :regex
             paths << PathEntry.new(format_regex_path(token.value), true)
           elsif token.type == :identifier || token.type == :template_literal
@@ -538,6 +748,56 @@ module Noir
       paths
     end
 
+    private def string_path_entry(idx : Int32) : PathEntry?
+      if @tokens[idx + 1]?.try(&.type) == :plus
+        # A partial read such as `'/files/' + suffix()` cannot establish
+        # that the literal on its own is served.
+        resolve_dynamic_path(idx, strict: true).try { |path| PathEntry.new(path, false) }
+      else
+        PathEntry.new(@tokens[idx].value, false)
+      end
+    end
+
+    # A verb on an unrelated receiver can look like a registration. Wait
+    # until the parser actually needs this path before indexing loop scopes.
+    private def loop_paths(index : Int32, arg : JSToken) : Array(PathEntry)?
+      return unless index >= 3 && @tokens[index - 3].type == :dot && http_method?(@tokens[index - 2])
+      open = @tokens[index - 1]
+      return unless open.type == :lparen && @tokens[index + 1]?.try(&.type) == :comma
+      return if nested_loop_expression?(index - 4)
+      calls = @loop_calls ||= JSRegistrarDefaults.loop_calls(@source, @source_path)
+      binding = calls[open.position + 1]? || return
+      paths = binding.expand(arg.value) || return
+      paths.map do |path|
+        path = path.gsub(CONSTANT_PLACEHOLDER_RE) { |whole, m| @constants[m[1]]? || whole } if arg.type == :template_literal
+        path = "/#{path}" if path.includes?(JSMountPrefix::UNREAD) && !path.includes?('/')
+        PathEntry.new(path, false)
+      end
+    end
+
+    # loop_calls binds direct call statements and expression-bodied callbacks.
+    # A returned or assigned call, or one inside a nested control block, cannot
+    # be one of those statements. Leave complex receivers and ASI to the AST.
+    private def nested_loop_expression?(receiver_index : Int32) : Bool
+      return false unless receiver_index > 0
+      if @tokens[receiver_index].type == :rparen
+        open = matching_lparen(receiver_index)
+        return false unless open && open > 1
+        receiver_index = open - 1
+      end
+      receiver = @tokens[receiver_index]
+      return false unless receiver.type == :identifier
+      previous = @tokens[receiver_index - 1]
+      return true if previous.type == :assign
+      if previous.value == "return" && previous.type == :keyword
+        return @source[previous.position + previous.value.size...receiver.position].matches?(/\A[ \t]*\z/)
+      end
+      return false unless previous.type == :lbrace && receiver_index >= 3
+      head = @tokens[receiver_index - 2]
+      head.type == :keyword && head.value.in?("try", "finally", "else", "do") &&
+        @tokens[receiver_index - 3].type.in?(:lbrace, :rbrace, :semicolon)
+    end
+
     private def path_entries_from_token(start_idx : Int32) : Array(PathEntry)
       paths = [] of PathEntry
       return paths unless start_idx < @tokens.size
@@ -546,8 +806,13 @@ module Noir
       if token.type == :lbracket
         paths = extract_array_paths(start_idx)
       elsif token.type == :string
-        paths << PathEntry.new(token.value, false)
-      elsif token.type == :template_literal || token.type == :identifier
+        if entry = string_path_entry(start_idx)
+          paths << entry
+        end
+      elsif token.type == :template_literal || token.type == :identifier || (token.value == "this" && @tokens[start_idx + 1]?.try(&.type) == :dot)
+        if token.type.in?(:identifier, :template_literal) && (scoped = loop_paths(start_idx, token))
+          return scoped
+        end
         path = resolve_dynamic_path(start_idx)
         paths << PathEntry.new(path, false) if path
       elsif token.type == :regex
@@ -563,7 +828,7 @@ module Noir
       # Fastify, Hono), but `cache.get('', cb)` / `client.post('', body)`
       # are not routes, so the empty path is kept only on a routing receiver.
       empty_ok = receiver ? routing_receiver?(receiver) : false
-      paths = path_entries_from_token(first_arg_idx).select { |path| valid_route_path?(path.path) || (empty_ok && path.path.empty?) }
+      paths = path_entries_from_token(first_arg_idx).select { |path| path.is_regex? || valid_route_path?(path.path) || (empty_ok && path.path.empty?) }
       return paths unless paths.empty? && allow_named_route
 
       # Koa/@koa-router supports named routes:
@@ -571,11 +836,25 @@ module Noir
       # If the first argument is not path-like, try the next top-level
       # argument before giving up.
       if second_arg_idx = next_top_level_arg_index(first_arg_idx)
-        return path_entries_from_token(second_arg_idx).select { |path| valid_route_path?(path.path) }
+        named = path_entries_from_token(second_arg_idx).select { |path| valid_route_path?(path.path) }
+        return named unless named.empty?
+      end
+
+      # @koa/router takes the first argument as the path whenever the second
+      # is not a string, slash or not: `router.post("documents.list", auth(),
+      # handler)` mounted under `use("/", r.routes())` serves
+      # `/documents.list`. Only a literal on a constructed koa Router, and
+      # only a single bare segment, so `cache.get("key", cb)` stays out.
+      if receiver && @named_route_receivers.includes?(receiver) &&
+         (token = @tokens[first_arg_idx]?) && token.type == :string && token.value.matches?(KOA_BARE_PATH_RE)
+        @bare_route_paths << token.value
+        return [PathEntry.new(token.value, false)]
       end
 
       [] of PathEntry
     end
+
+    KOA_BARE_PATH_RE = /\A[A-Za-z0-9_][\w.\-~]*\z/
 
     # True when the verb call whose `(` sits at `lparen_idx` carries an
     # argument that could be a request handler.
@@ -724,18 +1003,27 @@ module Noir
       !prev.nil? && prev.type != :string && VALUE_CONTEXT_TOKENS.includes?(prev.value)
     end
 
-    # A `this.<verb>(path, …)` call in a file with no server import is a route
-    # only when it is a statement that hands over a handler: an inline
-    # function or a method reference, `this.get('/', this.getTags)`.
-    # `return this.post('/orders', body)`, `this.post('/files', file, {
-    # onProgress })` and `return this.get('/x', this.defaults)` are the
-    # outbound calls of an API client class. `this_idx` is the receiver.
-    private def this_handler_arg?(this_idx : Int32, lparen_idx : Int32) : Bool
-      trailing_arg_starts(lparen_idx).any? do |idx|
-        next true if inline_function_first_param(idx)
+    # Whether a `this.<verb>(path, …)` call hands over a handler: an inline
+    # function whose first parameter names the request (`(req, res)`,
+    # `async (ctx)`) or a statement's method reference, `this.get('/',
+    # this.getTags)`. A client names the error or the response first
+    # (`(err, body) =>`), so a call passing only such callbacks gives
+    # `false`; one passing no function at all gives `nil`, and the call's
+    # context decides (`return this.post('/orders', body)` is a client's,
+    # `return this.get('/x', this.defaults)` too). `this_idx` is the receiver.
+    private def this_handler_arg?(this_idx : Int32, lparen_idx : Int32) : Bool?
+      verdict = nil
+      trailing_arg_starts(lparen_idx).each do |idx|
+        if param = inline_function_first_param(idx)
+          next if param.empty?
+          return true if param.matches?(REQUEST_PARAM_RE)
+          verdict = false
+          next
+        end
         chain_end = member_chain_end(idx)
-        @tokens[idx]?.try(&.value) == "this" && chain_end > idx + 1 && arg_end?(chain_end) && !value_context?(this_idx - 1)
+        return true if @tokens[idx]?.try(&.value) == "this" && chain_end > idx + 1 && arg_end?(chain_end) && !value_context?(this_idx - 1)
       end
+      verdict
     end
 
     # First parameter names of a request handler: `(req, res)`, `(request,
@@ -863,6 +1151,97 @@ module Noir
       nil
     end
 
+    # The backward scan bounds the work on an unmatched `)`.
+    MAX_PAREN_WALK = 50_000
+
+    private def matching_lparen(rparen_idx : Int32) : Int32?
+      depth = 0
+      idx = rparen_idx
+      stop = Math.max(0, rparen_idx - MAX_PAREN_WALK)
+      while idx >= stop
+        case @tokens[idx].type
+        when :rparen
+          depth += 1
+        when :lparen
+          depth -= 1
+          return idx if depth == 0
+        end
+        idx -= 1
+      end
+      nil
+    end
+
+    # Methods that return their own receiver, so a chain of them keeps
+    # registering on it (`router.use(mw).get(...)`).
+    CHAIN_SELF_METHODS = Set{"use", "route", "register", "on", "param", "prefix"}
+
+    @chain_owners = {} of Int32 => Tuple(String, Int32)?
+
+    # For the `.` of a link `).name(` of a method chain: the variable the
+    # link registers on and the token the chain starts at. That is the
+    # receiver of the chain's first call (`router.get(...).post(...)`), or,
+    # when the chain starts by building an instance (`new Hono()`,
+    # `express.Router()`, `app.basePath('/api')`), the variable it is
+    # assigned to ("" for none).
+    private def chain_owner(dot_idx : Int32) : Tuple(String, Int32)?
+      visited = [] of Int32
+      owner = nil
+      dot = dot_idx
+      steps = 0
+      while steps < 1000
+        steps += 1
+        if @chain_owners.has_key?(dot)
+          owner = @chain_owners[dot]
+          break
+        end
+        visited << dot
+        break unless dot > 0 && @tokens[dot - 1].type == :rparen
+        open = matching_lparen(dot - 1)
+        break unless open && open > 0
+        name_idx = open - 1
+        name = @tokens[name_idx]
+        if name_idx >= 2 && @tokens[name_idx - 1].type == :dot
+          receiver = @tokens[name_idx - 2]
+          if receiver.type == :rparen
+            dot = name_idx - 1
+            next
+          end
+          if (receiver.type == :identifier || receiver.value == "this") && (http_method?(name) || CHAIN_SELF_METHODS.includes?(name.value))
+            owner = {receiver.value, name_idx - 2}
+            break
+          end
+        end
+        break unless name.type == :identifier || name.type == :http_method
+        start = name_idx
+        while start >= 2 && @tokens[start - 1].type == :dot && @tokens[start - 2].type == :identifier
+          start -= 2
+        end
+        start -= 1 if start >= 1 && @tokens[start - 1].value == "new"
+        assigned = start >= 2 && @tokens[start - 1].value == "=" && @tokens[start - 2].type == :identifier
+        owner = {assigned ? @tokens[start - 2].value : "", start}
+        break
+      end
+      visited.each { |visited_dot| @chain_owners[visited_dot] = owner }
+      owner
+    end
+
+    # The paths of the nearest earlier verb link with a path in the chain
+    # whose link `.` sits at `dot_idx`, when that link is a route.
+    private def chained_link_paths(dot_idx : Int32, receiver : String) : Array(PathEntry)
+      dot = dot_idx
+      100.times do
+        break unless dot > 0 && @tokens[dot - 1].type == :rparen
+        open = matching_lparen(dot - 1)
+        break unless open && open >= 2 && @tokens[open - 2].type == :dot && http_method?(@tokens[open - 1])
+        paths = route_path_entries_from_args(open + 1, receiver: receiver)
+        unless paths.empty?
+          return route_handler_arg?(open) ? paths : [] of PathEntry
+        end
+        dot = open - 2
+      end
+      [] of PathEntry
+    end
+
     # Pre-scan tokens to identify router variables
     # Routers are identified by:
     # 1. Assignment from express.Router(): const router = express.Router()
@@ -896,10 +1275,26 @@ module Noir
     # A receiver is a client only when the file never builds a router
     # from that name, so a project that genuinely names its router
     # `request` keeps its routes. `recv_idx` is the receiver token and
-    # `lparen_idx` the call's `(`.
+    # `lparen_idx` the call's `(`. A member chain counts by its root too
+    # (`request.formData.post(…)`), and an awaited call is a client whatever
+    # its receiver: a route registration is never awaited.
     private def http_client_receiver?(router_var : String, recv_idx : Int32, lparen_idx : Int32) : Bool
-      return false if !HTTP_CLIENT_RECEIVERS.includes?(router_var) || @explicit_router_vars.includes?(router_var)
-      !(CONTEXTUAL_CLIENT_RECEIVERS.includes?(router_var) && request_handler_call?(recv_idx, lparen_idx))
+      if HTTP_CLIENT_RECEIVERS.includes?(router_var) && !@explicit_router_vars.includes?(router_var)
+        return true unless CONTEXTUAL_CLIENT_RECEIVERS.includes?(router_var) && request_handler_call?(recv_idx, lparen_idx)
+      end
+
+      root_idx = recv_idx
+      while root_idx >= 2 && @tokens[root_idx - 1].type == :dot && @tokens[root_idx - 2].type.in?(:identifier, :keyword)
+        root_idx -= 2
+      end
+      root = @tokens[root_idx]?.try(&.value) || ""
+      # A request-handler argument still marks a router kept on such an
+      # object (`request.api.get('/x', async (ctx) => …)`).
+      if root_idx != recv_idx && HTTP_CLIENT_RECEIVERS.includes?(root) &&
+         !CONTEXTUAL_CLIENT_RECEIVERS.includes?(root) && !@explicit_router_vars.includes?(root)
+        return true unless trailing_arg_starts(lparen_idx).any? { |idx| inline_function_first_param(idx).try(&.matches?(REQUEST_PARAM_RE)) }
+      end
+      root_idx > 0 && @tokens[root_idx - 1].type == :keyword && @tokens[root_idx - 1].value == "await"
     end
 
     APP_FACTORIES = Set{"express", "fastify", "Fastify", "Koa", "Hono", "Application", "Router", "Elysia"}
@@ -923,6 +1318,7 @@ module Noir
            idx + 2 < @tokens.size && @tokens[idx + 2].value == "express" &&
            idx + 3 < @tokens.size && @tokens[idx + 3].type == :dot &&
            idx + 4 < @tokens.size && @tokens[idx + 4].value == "Router"
+          @express_routers << @tokens[idx].value
           router_variables.add(@tokens[idx].value)
           @explicit_router_vars.add(@tokens[idx].value)
         end
@@ -930,12 +1326,17 @@ module Noir
         # identifier = [new] express() / fastify() / Koa / Hono / Router /
         # restify.createServer(): an app or router built in this file.
         if @tokens[idx].type == :identifier && @tokens[idx + 1].type == :assign
+          if @tokens[idx + 2].value == "require" && @tokens[idx + 4]?.try(&.value) == "express" &&
+             @tokens[idx + 6]?.try(&.type) == :dot && @tokens[idx + 7]?.try(&.value) == "Router"
+            @express_routers << @tokens[idx].value
+          end
           factory_idx = idx + 2
           factory_idx += 1 if @tokens[factory_idx].value == "new"
           factory = @tokens[factory_idx]?
           if factory && (APP_FACTORIES.includes?(factory.value) ||
              (factory.value == "restify" && @tokens[factory_idx + 2]?.try(&.value) == "createServer"))
             @explicit_router_vars.add(@tokens[idx].value)
+            @express_routers << @tokens[idx].value if @framework == :express && factory.value == "Router"
           end
         end
 
@@ -1075,6 +1476,9 @@ module Noir
 
     private def parse_route_pattern : Array(JSRoutePattern)
       # Parse 'app.get("/path", ...' or 'router.get("/path", ...' patterns
+      # A `).post(` chain link has no named receiver for the framework
+      # parsers below to read.
+      return parse_generic_route if @framework != :unknown && @position > 0 && check(:dot) && @tokens[@position - 1].type == :rparen
       case @framework
       when :express
         parse_express_route
@@ -1093,6 +1497,7 @@ module Noir
     # Fast path: scan tokens for the most common route patterns without full parsing
     private def fast_scan_routes(router_prefixes : Hash(String, Array(String)) = Hash(String, Array(String)).new) : Array(JSRoutePattern)
       results = [] of JSRoutePattern
+      fast_scan_loop_routes(router_prefixes, results) if @koa_bindings
 
       idx = 0
       limit = @tokens.size
@@ -1113,8 +1518,8 @@ module Noir
 
           # Create one route for each path with prefix
           start_pos = @tokens[idx].position
-          each_prefixed_path(paths, router_var, router_prefixes) do |path_entry, prefixed_path|
-            results << create_route_with_params(method, prefixed_path, path_entry.path, start_pos, path_entry.is_regex?)
+          each_prefixed_path(paths, router_var, router_prefixes, start_pos) do |path_entry, prefixed_path|
+            results << create_route_with_params(method, prefixed_path, path_entry.path, start_pos, path_entry.is_regex?, router_var)
           end
 
           idx += 1
@@ -1137,8 +1542,31 @@ module Noir
           paths = route_path_entries_from_args(idx + 5, allow_named_route: named_route_receiver?(router_var), receiver: router_var)
 
           start_pos = @tokens[idx].position
-          each_prefixed_path(paths, router_var, router_prefixes) do |path_entry, prefixed_path|
-            results << create_route_with_params(method, prefixed_path, path_entry.path, start_pos, path_entry.is_regex?)
+          each_prefixed_path(paths, router_var, router_prefixes, start_pos) do |path_entry, prefixed_path|
+            results << create_route_with_params(method, prefixed_path, path_entry.path, start_pos, path_entry.is_regex?, router_var)
+          end
+
+          idx += 1
+          next
+        end
+
+        # Pattern 1c: identifier . on ( 'METHOD' | [ 'M1', 'M2' ] , 'path' | [ paths ] , handler ) (Hono)
+        if @on_routes &&
+           @tokens[idx].type == :identifier &&
+           @tokens[idx + 1].type == :dot &&
+           @tokens[idx + 2].value == "on" &&
+           @tokens[idx + 3].type == :lparen
+          router_var = @tokens[idx].value
+          methods = on_route_methods(idx + 4)
+          path_idx = next_top_level_arg_index(idx + 4)
+          if path_idx && !methods.empty? && !router_var.matches?(EVENT_EMITTER_RECEIVER) && route_handler_arg?(idx + 3)
+            paths = route_path_entries_from_args(path_idx, receiver: router_var)
+            start_pos = @tokens[idx].position
+            each_prefixed_path(paths, router_var, router_prefixes, start_pos) do |path_entry, prefixed_path|
+              methods.each do |method|
+                results << create_route_with_params(method, prefixed_path, path_entry.path, start_pos, path_entry.is_regex?, router_var)
+              end
+            end
           end
 
           idx += 1
@@ -1172,7 +1600,7 @@ module Noir
 
           route_rparen = skip_matching_paren(idx + 3)
           if route_rparen
-            each_prefixed_path(paths, router_var, router_prefixes) do |path_entry, prefixed_path|
+            each_prefixed_path(paths, router_var, router_prefixes, @tokens[idx].position) do |path_entry, prefixed_path|
               # Walk the chained calls that follow `route(...)`. A member-call
               # chain is contiguous: the only thing that may follow the
               # closing paren and still belong to this statement is the '.'
@@ -1193,7 +1621,7 @@ module Noir
                 # chain alive without emitting a route.
                 # Each link is located at its own verb (see start_pos).
                 if http_method?(@tokens[j + 1])
-                  results << create_route_with_params(@tokens[j + 1].value, prefixed_path, path_entry.path, @tokens[j + 1].position, path_entry.is_regex?)
+                  results << create_route_with_params(@tokens[j + 1].value, prefixed_path, path_entry.path, @tokens[j + 1].position, path_entry.is_regex?, router_var, pathless: true)
                 end
                 j = method_rparen + 1
                 steps += 1
@@ -1209,6 +1637,92 @@ module Noir
       end
 
       results
+    end
+
+    # koa-router `for (const e of [{ method: 'get', path: '/x' }]) r[e.method](e.path, h)`
+    # (see `JSLoopMountTable.expand_routes`).
+    private def fast_scan_loop_routes(router_prefixes : Hash(String, Array(String)), results : Array(JSRoutePattern)) : Nil
+      JSLoopMountTable.expand_routes(@source).each do |at, routes|
+        receiver = @tokens.find { |token| token.position == at && token.type == :identifier } || next
+        routes.each do |route|
+          path = PathEntry.new(route.path, false)
+          each_prefixed_path([path], receiver.value, router_prefixes, at) do |entry, prefixed_path|
+            results << create_route_with_params(route.method, prefixed_path, entry.path, at, false, receiver.value)
+          end
+        end
+      end
+    end
+
+    # `.use(` argument at `idx` is `child.routes()` or `child` alone.
+    private def koa_pathless_child?(idx : Int32) : Bool
+      return true if @tokens[idx]?.try(&.type) == :rparen
+      @tokens[idx]?.try(&.type) == :dot && @tokens[idx + 1]?.try(&.value) == "routes" &&
+        @tokens[idx + 2]?.try(&.type) == :lparen && @tokens[idx + 3]?.try(&.type) == :rparen &&
+        @tokens[idx + 4]?.try(&.type) == :rparen
+    end
+
+    # Record each `const|let|var r = new …Router(…)` with its prefix and the
+    # block that scopes it, kept only for names declared more than once.
+    private def scan_koa_router_decls : Nil
+      blocks = [] of Tuple(Int32, Int32)
+      stack = [] of Int32
+      @tokens.each do |token|
+        if token.type == :lbrace
+          stack << token.position
+        elsif token.type == :rbrace && (open = stack.pop?)
+          blocks << {open, token.position}
+        end
+      end
+      @tokens.each_with_index do |token, idx|
+        next unless token.value.in?("const", "let", "var")
+        name = @tokens[idx + 1]?
+        next unless name && name.type == :identifier && @tokens[idx + 2]?.try(&.value) == "=" &&
+                    @tokens[idx + 3]?.try(&.value) == "new" && @tokens[idx + 4]?.try(&.value.ends_with?("Router"))
+        prefix = ""
+        if @tokens[idx + 5]?.try(&.type) == :lparen && @tokens[idx + 6]?.try(&.type) == :lbrace
+          j = idx + 7
+          while j + 2 < @tokens.size && @tokens[j].type != :rbrace
+            if @tokens[j].value == "prefix" && @tokens[j + 1].type == :colon && @tokens[j + 2].type == :string
+              prefix = @tokens[j + 2].value
+              break
+            end
+            j += 1
+          end
+        end
+        scope = blocks.select { |open, close| open < token.position && token.position < close }.min_by? { |open, close| close - open }
+        (@router_decls[name.value] ||= [] of RouterDecl) << RouterDecl.new(prefix, scope.try(&.[0]) || -1, scope.try(&.[1]) || Int32::MAX)
+      end
+      @router_decls.select! { |_, decls| decls.size > 1 }
+    end
+
+    # The own prefix of the declaration of `name` in scope at `at`, for a
+    # koa-router name declared more than once and never mounted or
+    # re-prefixed in this file; nil leaves the name-keyed prefixes.
+    private def scoped_router_prefix(name : String, at : Int32) : Array(String)?
+      return if at < 0 || @router_decls.empty?
+      decls = @router_decls[name]? || return
+      return if @prefix_called.includes?(name) || @router_parents[name]?.try(&.empty?.!)
+      decl = decls.select { |d| d.scope_start < at && at < d.scope_end }.min_by? { |d| d.scope_end - d.scope_start } || return
+      [decl.prefix]
+    end
+
+    # An event emitter's `.on('get', '/room/1', cb)` has the shape of Hono's
+    # `app.on('GET', '/path', handler)`.
+    EVENT_EMITTER_RECEIVER = /\A(?:ee|io|ws|process|events?|\w*(?:[Ee]mitter|[Ss]ocket|[Ss]tream))\z/
+
+    # The verbs of `app.on('GET', …)` / `app.on(['GET', 'POST'], …)`, read
+    # from the first argument at `arg_idx`.
+    private def on_route_methods(arg_idx : Int32) : Array(String)
+      methods = [] of String
+      list = @tokens[arg_idx]?.try(&.type) == :lbracket
+      idx = list ? arg_idx + 1 : arg_idx
+      while (token = @tokens[idx]?) && token.type == :string
+        method = token.value.upcase
+        methods << method if http_method_name?(method) && !methods.includes?(method)
+        break unless list && @tokens[idx + 1]?.try(&.type) == :comma
+        idx += 2
+      end
+      methods
     end
 
     private def parse_express_route : Array(JSRoutePattern)
@@ -1248,12 +1762,11 @@ module Noir
                                 end
 
             prefixes_to_apply.each do |prefix|
-              path = prefix.empty? ? base_path : URLPath.join(prefix, base_path)
+              path = prefix.empty? ? base_path : JSMountPrefix.join(prefix, base_path)
               route = JSRoutePattern.new(method, path, raw_path, start_pos)
+              route.receiver = router_var
               unless path_entry.is_regex?
-                extract_path_params(path).each do |param|
-                  route.push_param(param)
-                end
+                Noir::URLPath.add_params(route, path, *Noir::URLPath::COLON_THEN_BRACE)
               end
               results << route
             end
@@ -1293,9 +1806,7 @@ module Noir
           # Extract parameters from path
           start_pos = @tokens[idx].position
           route = JSRoutePattern.new(method, path, nil, start_pos)
-          extract_path_params(path).each do |param|
-            route.push_param(param)
-          end
+          Noir::URLPath.add_params(route, path, *Noir::URLPath::COLON_THEN_BRACE)
 
           return route
         end
@@ -1374,9 +1885,7 @@ module Noir
           if path
             start_pos = @tokens[idx].position
             route = JSRoutePattern.new(method, path, nil, start_pos)
-            extract_path_params(path).each do |param|
-              route.push_param(param)
-            end
+            Noir::URLPath.add_params(route, path, *Noir::URLPath::COLON_THEN_BRACE)
             return route
           end
         end
@@ -1396,24 +1905,49 @@ module Noir
          idx < @tokens.size - 2 &&
          @tokens[idx].type == :dot &&
          http_method?(@tokens[idx + 1])
+        # `router.get(...)` on a named receiver is `fast_scan_routes`' own.
+        return results if @tokens[idx - 1].type == :identifier
         method = @tokens[idx + 1].value.upcase
+        # A link of a method chain: `router.get(...).post(...)`.
+        link = @tokens[idx - 1].type == :rparen
 
         # Look for the path string in parentheses
         path_idx = idx + 2
         if path_idx < @tokens.size &&
            @tokens[path_idx].type == :lparen &&
-           path_idx + 1 < @tokens.size &&
-           route_handler_arg?(path_idx)
-          router_var = @tokens[idx - 1].type == :identifier ? @tokens[idx - 1].value : ""
-          return results if http_client_receiver?(router_var, idx - 1, path_idx)
-          return results if !@this_receiver_ok && @tokens[idx - 1].value == "this" && !this_handler_arg?(idx - 1, path_idx)
+           path_idx + 1 < @tokens.size
+          handler = route_handler_arg?(path_idx)
+          first_arg_end = next_top_level_arg_index(path_idx + 1).try(&.- 1) || skip_matching_paren(path_idx)
+          # Hono's `app.get('/x', h).post(h)`: a link whose first argument
+          # is a handler serves the path of the verb link before it.
+          pathless = link && first_arg_end && handler_shaped_arg?(path_idx + 1, first_arg_end)
+          return results unless handler || pathless
+          router_var = ""
+          recv_idx = idx - 1
+          if link && (owner = chain_owner(idx))
+            router_var, recv_idx = owner
+          end
+          return results if http_client_receiver?(router_var.empty? ? @tokens[recv_idx].value : router_var, recv_idx, path_idx)
+          if @tokens[idx - 1].value == "this"
+            # `return this.get(url, {}, headers(ctx))` hands its result on
+            # and passes no handler, so it is an API client's call even in a
+            # file that imports a server framework.
+            this_handler = this_handler_arg?(idx - 1, path_idx)
+            return results if this_handler == false || (this_handler.nil? && (!@this_receiver_ok || value_context?(idx - 2)))
+          end
           path_entries = route_path_entries_from_args(path_idx + 1, allow_named_route: named_route_receiver?(router_var), receiver: router_var)
+          if pathless && path_entries.empty?
+            path_entries = chained_link_paths(idx, router_var)
+          elsif !handler
+            return results
+          end
           @position = path_idx + 2 unless path_entries.empty?
+          # A chain link reports its own verb, as `route('/x').get()` links do.
+          start_pos = link ? @tokens[idx + 1].position : @tokens[idx].position
 
           path_entries.each do |path_entry|
             base_path = path_entry.path
             raw_path = path_entry.path
-            start_pos = @tokens[idx].position
 
             # Get all prefixes (supports multi-mount)
             prefixes_to_apply = [""] # Default: no prefix
@@ -1424,12 +1958,12 @@ module Noir
             end
 
             prefixes_to_apply.each do |prefix|
-              path = prefix.empty? ? base_path : URLPath.join(prefix, base_path)
+              path = prefix.empty? ? base_path : JSMountPrefix.join(prefix, base_path)
               route = JSRoutePattern.new(method, path, raw_path, start_pos)
+              route.receiver = router_var
+              route.pathless = !!pathless
               unless path_entry.is_regex?
-                extract_path_params(path).each do |param|
-                  route.push_param(param)
-                end
+                Noir::URLPath.add_params(route, path, *Noir::URLPath::COLON_THEN_BRACE)
               end
               results << route
             end
@@ -1495,9 +2029,7 @@ module Noir
 
           paths.each do |path|
             route = JSRoutePattern.new(method, path, raw_path, @tokens[method_idx + 1].position)
-            extract_path_params(path).each do |param|
-              route.push_param(param)
-            end
+            Noir::URLPath.add_params(route, path, *Noir::URLPath::COLON_THEN_BRACE)
             results << route
           end
 
@@ -1544,7 +2076,7 @@ module Noir
                               [""]
                             end
 
-        paths = prefixes_to_apply.map { |prefix| prefix.empty? ? base_path : URLPath.join(prefix, base_path) }
+        paths = prefixes_to_apply.map { |prefix| prefix.empty? ? base_path : JSMountPrefix.join(prefix, base_path) }
 
         # Look for method chaining after .route('/path'). Same contiguity
         # rule as the continuation scan above: only a '.' may follow the
@@ -1567,9 +2099,7 @@ module Noir
           # Create routes for all prefixed paths
           paths.each do |path|
             route = JSRoutePattern.new(method, path, raw_path, @tokens[method_idx + 1].position)
-            extract_path_params(path).each do |param|
-              route.push_param(param)
-            end
+            Noir::URLPath.add_params(route, path, *Noir::URLPath::COLON_THEN_BRACE)
             results << route
           end
 
@@ -1630,9 +2160,7 @@ module Noir
             # Create route with the prefix
             raw_path = path
             route = JSRoutePattern.new(method, full_path, raw_path, start_pos)
-            extract_path_params(path).each do |param|
-              route.push_param(param)
-            end
+            Noir::URLPath.add_params(route, path, *Noir::URLPath::COLON_THEN_BRACE)
 
             # Resume past this `applyRoutes(` call. Jumping back to the route
             # walked forward onto the same call again, looping until the
@@ -1648,8 +2176,12 @@ module Noir
       nil
     end
 
+    # `${NAME}` or `${NAME.key}` in a template constant.
+    CONSTANT_PLACEHOLDER_RE = /\$\{\s*([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?)\s*\}/
+
     # Extract constant assignments from the tokens
     private def extract_constants
+      fields = {} of String => String?
       idx = 0
       while idx < @tokens.size - 4
         # Look for const/let/var variableName = 'value' patterns
@@ -1660,14 +2192,44 @@ module Noir
            (@tokens[idx + 3].type == :string || @tokens[idx + 3].type == :template_literal)
           var_name = @tokens[idx + 1].value
           var_value = @tokens[idx + 3].value
+          # `${accountApiPrefix}/tokens`: a template built from an earlier
+          # (or imported) constant is that constant's value.
+          if @tokens[idx + 3].type == :template_literal && var_value.includes?("${")
+            var_value = var_value.gsub(CONSTANT_PLACEHOLDER_RE) { |whole, m| @constants[m[1]]? || whole }
+          end
           @constants[var_name] = var_value
+        end
+        # A string class field, `public path = '/users'` (or `path: string =`,
+        # `this.path = '/users'`), read as `this.path`.
+        if @tokens[idx].type == :identifier && (field = string_field_value(idx))
+          key = "this.#{@tokens[idx].value}"
+          fields[key] = fields.has_key?(key) && fields[key] != field ? nil : field
         end
         idx += 1
       end
+      # A field two classes of the file give different values stays unread.
+      fields.each { |field_key, value| @constants[field_key] = value if value }
+    end
+
+    CLASS_FIELD_MODIFIERS = Set{"public", "private", "protected", "readonly", "static"}
+
+    private def string_field_value(idx : Int32) : String?
+      previous = idx >= 1 ? @tokens[idx - 1] : nil
+      member = previous && (CLASS_FIELD_MODIFIERS.includes?(previous.value) ||
+                            (previous.type == :dot && idx >= 2 && @tokens[idx - 2].value == "this"))
+      return unless member
+      value_idx = idx + 1
+      value_idx += 2 if @tokens[value_idx]?.try(&.type) == :colon && @tokens[value_idx + 1]?.try(&.type) == :identifier
+      return unless @tokens[value_idx]?.try(&.type) == :assign
+      value = @tokens[value_idx + 1]? || return
+      return if value.type != :string && (value.type != :template_literal || value.value.includes?("${"))
+      # `a = 'x' + b` is no constant.
+      return if @tokens[value_idx + 2]?.try(&.type) == :plus
+      value.value
     end
 
     # Resolve dynamic path construction (template literals and concatenation)
-    private def resolve_dynamic_path(start_idx : Int32) : String?
+    private def resolve_dynamic_path(start_idx : Int32, *, strict : Bool = false) : String?
       return if start_idx >= @tokens.size
 
       # Handle pure template literal case: `${variable}/path`
@@ -1682,30 +2244,40 @@ module Noir
       end
 
       # Handle string concatenation cases (including template literals in concatenation)
-      result = ""
+      result = String::Builder.new
       idx = start_idx
 
       # Parse concatenation chain: var1 + var2 + '/path' + var3
       while idx < @tokens.size
-        if @tokens[idx].type == :identifier
+        if (@tokens[idx].type == :identifier || @tokens[idx].value == "this") &&
+           (member_end = member_chain_end(idx)) > idx + 1 &&
+           (member = @constants[member_name(idx, member_end)]?)
+          # `ROUTES.users`, `this.path`: a member of an object constant.
+          result << member
+          idx = member_end - 1
+        elsif @tokens[idx].type == :identifier
           var_name = @tokens[idx].value
-          if @constants.has_key?(var_name)
-            result += @constants[var_name]
+          if value = @constants[var_name]?
+            result << value
           else
-            result += var_name # Keep variable name if not resolved
+            return if strict
+            result << var_name # Keep variable name if not resolved
           end
         elsif @tokens[idx].type == :string
-          result += @tokens[idx].value
+          result << @tokens[idx].value
         elsif @tokens[idx].type == :template_literal
           template = @tokens[idx].value
           # Basic variable substitution for ${variable} patterns
           @constants.each do |const_name, const_value|
             template = template.gsub("${#{const_name}}", const_value)
           end
-          result += template
+          return if strict && template.includes?("${")
+          result << template
         elsif @tokens[idx].type == :plus
+          return if strict
           # Continue to next token
         else
+          return if strict
           # End of concatenation chain
           break
         end
@@ -1720,7 +2292,13 @@ module Noir
         end
       end
 
-      result.empty? ? nil : result
+      return if strict && !@tokens[idx]?.try(&.type.in?(:comma, :rparen, :rbracket))
+      path = result.to_s
+      strict ? path : path.presence
+    end
+
+    private def member_name(start_idx : Int32, end_idx : Int32) : String
+      (start_idx...end_idx).step(2).join('.') { |idx| @tokens[idx].value }
     end
 
     # Iterates over paths with their prefixes, yielding (path_entry, prefixed_path) for each combination.
@@ -1729,15 +2307,16 @@ module Noir
       paths : Array(PathEntry),
       router_var : String,
       router_prefixes : Hash(String, Array(String)),
+      at : Int32 = -1,
       & : PathEntry, String ->
     )
-      prefixes_to_apply = router_prefixes.fetch(router_var, [""])
+      prefixes_to_apply = scoped_router_prefix(router_var, at) || router_prefixes.fetch(router_var, [""])
 
       paths.each do |path_entry|
         base_path = path_entry.path
 
         prefixes_to_apply.each do |prefix|
-          prefixed_path = prefix.empty? ? base_path : URLPath.join(prefix, base_path)
+          prefixed_path = prefix.empty? ? base_path : JSMountPrefix.join(prefix, base_path)
           yield path_entry, prefixed_path
         end
       end
@@ -1753,10 +2332,12 @@ module Noir
       end
     end
 
-    private def create_route_with_params(method : String, path : String, raw_path : String, start_pos : Int32, is_regex : Bool) : JSRoutePattern
+    private def create_route_with_params(method : String, path : String, raw_path : String, start_pos : Int32, is_regex : Bool, receiver : String, pathless : Bool = false) : JSRoutePattern
       route = JSRoutePattern.new(normalize_verb(method), path, raw_path, start_pos)
+      route.receiver = receiver
+      route.pathless = pathless
       unless is_regex
-        extract_path_params(path).each { |p| route.push_param(p) }
+        Noir::URLPath.add_params(route, path, *Noir::URLPath::COLON_THEN_BRACE)
       end
       route
     end
@@ -1824,26 +2405,6 @@ module Noir
       end
 
       result.to_s
-    end
-
-    private def extract_path_params(path : String) : Array(Param)
-      params = [] of Param
-
-      # Extract path parameters like :id or {id}
-      path.scan(/:(\w+)/) do |match|
-        if match.size > 0
-          params << Param.new(match[1], "", "path")
-        end
-      end
-
-      # Also extract {param} style (Express 4 style)
-      path.scan(/\{(\w+)\}/) do |match|
-        if match.size > 0
-          params << Param.new(match[1], "", "path")
-        end
-      end
-
-      params
     end
   end
 end

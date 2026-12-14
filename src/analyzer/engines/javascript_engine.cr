@@ -49,6 +49,23 @@ module Analyzer::Javascript
     # and must not reach this cache.
     @dynamic_regex_cache = Hash(String, Regex).new
 
+    # `route_recorded_for_file?` is used by framework-specific fallbacks
+    # while they append to one scan-wide result. Keep an incremental index
+    # so every route does not rescan all earlier endpoints.
+    @route_recorded_result_id : UInt64? = nil
+    @route_recorded_indexed_count = 0
+    @route_recorded_keys = Set({String, String, String}).new
+
+    def initialize(options : Hash(String, YAML::Any))
+      super(options)
+    end
+
+    protected def reset_route_recording_index : Nil
+      @route_recorded_result_id = nil
+      @route_recorded_indexed_count = 0
+      @route_recorded_keys.clear
+    end
+
     protected def cached_regex(key : String, & : -> Regex) : Regex
       @dynamic_regex_cache.fetch(key) do
         @dynamic_regex_cache[key] = yield
@@ -61,10 +78,6 @@ module Analyzer::Javascript
       end
     end
 
-    protected def javascript_source_language(path : String) : Symbol
-      path.ends_with?(".ts") || path.ends_with?(".mts") || path.ends_with?(".cts") || path.ends_with?(".tsx") ? :typescript : :javascript
-    end
-
     # Endpoint for a file-routed framework (Astro, Fresh, Remix, SvelteKit):
     # every `{name}` placeholder in the URL becomes a path param.
     protected def file_route_endpoint(url : String, verb : String, path : String, line : Int32 = 1) : Endpoint
@@ -74,6 +87,67 @@ module Analyzer::Javascript
         endpoint.push_param(Param.new(match[1], "", "path"))
       end
       endpoint
+    end
+
+    # `path` minus the first of `extensions` it ends with (file-routed
+    # frameworks: Astro, Next.js, Nuxt).
+    protected def strip_extension(path : String, extensions : Array(String)) : String
+      extensions.each do |ext|
+        return path[0..(path.size - ext.size - 1)] if path.ends_with?(ext)
+      end
+      path
+    end
+
+    # ---- tree-sitter object-literal helpers (Fastify, Feathers, tRPC) ----
+
+    # The key of a `pair` / `method_definition` as plain text. tRPC
+    # overrides it to also read `[computed]` keys.
+    protected def property_key_name(node : LibTreeSitter::TSNode?, source : String) : String
+      return "" unless node
+      unwrapped = Noir::TreeSitter.unwrap_expression(node)
+      case Noir::TreeSitter.node_type(unwrapped)
+      when "identifier", "property_identifier"
+        Noir::TreeSitter.node_text(unwrapped, source)
+      when "string", "template_string"
+        decode_string(unwrapped, source) || ""
+      else
+        ""
+      end
+    end
+
+    # The value node of property `name` in an object literal, or the
+    # shorthand identifier itself for `{ name }`.
+    protected def extract_prop_value(obj_node : LibTreeSitter::TSNode, name : String, source : String) : LibTreeSitter::TSNode?
+      obj_node = Noir::TreeSitter.unwrap_expression(obj_node)
+      return unless Noir::TreeSitter.node_type(obj_node) == "object"
+      Noir::TreeSitter.each_named_child(obj_node) do |child|
+        case Noir::TreeSitter.node_type(child)
+        when "pair"
+          if key_node = Noir::TreeSitter.field(child, "key")
+            return Noir::TreeSitter.field(child, "value") if property_key_name(key_node, source) == name
+          end
+        when "shorthand_property_identifier"
+          return child if Noir::TreeSitter.node_text(child, source) == name
+        end
+      end
+      nil
+    end
+
+    # A quoted string or substitution-free template literal, unquoted;
+    # nil for anything else.
+    protected def decode_string(node : LibTreeSitter::TSNode, source : String) : String?
+      node = Noir::TreeSitter.unwrap_expression(node)
+      case Noir::TreeSitter.node_type(node)
+      when "string"
+        raw = Noir::TreeSitter.node_text(node, source).strip
+        return if raw.size < 2
+        raw[1..-2]
+      when "template_string"
+        raw = Noir::TreeSitter.node_text(node, source).strip
+        return if raw.size < 2
+        return if raw.includes?("${")
+        raw[1..-2]
+      end
     end
 
     # `MatchData#begin` is a CHAR index; the inherited helper is the one
@@ -93,16 +167,23 @@ module Analyzer::Javascript
 
     # Compiled once per verb — interpolated regex literals would otherwise
     # be rebuilt (full PCRE2 compile) for every method on every file.
-    EXPORT_FUNCTION_RES = FILE_ROUTE_METHODS.map { |m| {m, /export\s+(?:async\s+)?function\s+#{m}\b/} }.to_h
-    EXPORT_CONST_RES    = FILE_ROUTE_METHODS.map { |m| {m, /export\s+(?:const|let|var)\s+#{m}\b\s*(?::[^=]+)?=/} }.to_h
-    EXPORT_BRACE_RES    = FILE_ROUTE_METHODS.map { |m| {m, /export\s+\{\s*[^}]*\b#{m}\b[^}]*\}/} }.to_h
+    # Exports that answer every method without its own export: Astro's
+    # `ALL`, SvelteKit's `fallback`.
+    CATCH_ALL_EXPORTS = ["ALL", "fallback"]
+
+    EXPORT_FUNCTION_RES = (FILE_ROUTE_METHODS + CATCH_ALL_EXPORTS).map { |m| {m, /export\s+(?:async\s+)?function\s+#{m}\b/} }.to_h
+    EXPORT_CONST_RES    = (FILE_ROUTE_METHODS + CATCH_ALL_EXPORTS).map { |m| {m, /export\s+(?:const|let|var)\s+#{m}\b\s*(?::[^=]+)?=/} }.to_h
+    EXPORT_BRACE_RES    = (FILE_ROUTE_METHODS + CATCH_ALL_EXPORTS).map { |m| {m, /export\s+\{\s*[^}]*\b#{m}\b[^}]*\}/} }.to_h
 
     # Look for explicit verb exports first
     # (`export const GET = ...` / `export async function POST() {}`),
-    # then fall back to the cross-method catch-all set.
-    protected def detect_api_methods(content : String) : Array(String)
+    # then fall back to the cross-method catch-all set. An exported
+    # `catch_all` adds the fallback verbs that have no export of their own.
+    protected def detect_api_methods(content : String, catch_all : String? = nil) : Array(String)
       explicit = explicit_api_methods(content)
-      explicit.empty? ? FALLBACK_API_METHODS : explicit
+      return FALLBACK_API_METHODS if explicit.empty?
+      return explicit unless catch_all && exports_handler?(content, catch_all)
+      explicit + (FALLBACK_API_METHODS - explicit)
     end
 
     # `export async function GET(...)`, `export function GET(...)`,
@@ -110,16 +191,60 @@ module Analyzer::Javascript
     # (the trailing TypeScript type annotation is optional), and
     # the `export { GET }` re-export form.
     protected def explicit_api_methods(content : String) : Array(String)
-      FILE_ROUTE_METHODS.select do |m|
-        content.matches?(EXPORT_FUNCTION_RES[m]) ||
-          content.matches?(EXPORT_CONST_RES[m]) ||
-          content.matches?(EXPORT_BRACE_RES[m])
-      end
+      FILE_ROUTE_METHODS.select { |m| exports_handler?(content, m) }
+    end
+
+    private def exports_handler?(content : String, name : String) : Bool
+      content.matches?(EXPORT_FUNCTION_RES[name]) ||
+        content.matches?(EXPORT_CONST_RES[name]) ||
+        content.matches?(EXPORT_BRACE_RES[name])
     end
 
     # A route module's page component (SolidStart, Qwik City). Line-anchored
     # without consuming earlier lines, so `line_for_match` lands on it.
     DEFAULT_EXPORT_RE = /^[ \t]*export\s+default\b/m
+
+    # Nitro's environment suffix on a route file (`debug.get.dev.ts`): the
+    # route is only registered in that environment and the suffix is no URL.
+    NITRO_ENV_SUFFIX_RE = /\.(?:dev|prod|prerender)\z/
+
+    # Expanded directory of every config file named in `basenames` → the
+    # literal base path `re` captures as group 2 ("" without one, so a nested
+    # app does not inherit its parent's).
+    protected def config_base_paths(basenames : Array(String), re : Regex) : Hash(String, String)
+      bases = {} of String => String
+      basenames.each do |basename|
+        get_files_by_basename(basename).each do |file|
+          content = Noir::JSRouteExtractor.strip_js_comments(read_file_content(file))
+          dir = File.dirname(Noir::PathScope.expand(file))
+          bases[dir] = content.match(re).try(&.[2].rstrip('/')) || bases[dir]? || ""
+        rescue IO::Error
+          next
+        end
+      end
+      bases
+    end
+
+    # The base of the closest config directory above `path`, prepended to
+    # `url`; the root route of a based app is the bare base.
+    protected def with_config_base(url : String, path : String, bases : Hash(String, String)) : String
+      return url if bases.values.all?(&.empty?)
+      dir = File.dirname(Noir::PathScope.expand(path))
+      loop do
+        if base = bases[dir]?
+          return url if base.empty?
+          return url == "/" ? base : base + url
+        end
+        parent = File.dirname(dir)
+        return url if parent == dir
+        dir = parent
+      end
+    end
+
+    # Line of the module's `export default`, or 1 without one.
+    protected def default_export_line(content : String) : Int32
+      content.match(DEFAULT_EXPORT_RE).try { |m| line_for_match(content, m) } || 1
+    end
 
     # Route-directory segments → URL for the `src/routes/` conventions
     # (SvelteKit, SolidStart, Qwik City): `(group)` segments are hidden and
@@ -139,7 +264,7 @@ module Analyzer::Javascript
       scoped[(idx + "/src/routes/".size)..]
     end
 
-    TEST_PROJECT_PATH_RE = /\/(?:tests?|__tests__|e2e|e2e-tests|fixtures?)(?:\/|\z)/
+    TEST_PROJECT = Noir::FileRole::Convention.new(:test, path: /\/(?:tests?|__tests__|e2e|e2e-tests|fixtures?)(?:\/|\z)/)
 
     # Whether a project location (the scan-base-relative path ABOVE a
     # framework's route root) sits in a test, e2e or fixture tree. A
@@ -147,7 +272,7 @@ module Analyzer::Javascript
     # its own manifest, none of which serves traffic. Never test the route
     # part itself: `src/routes/test/` and `api/e2e/` are real URLs.
     protected def in_test_tree?(prefix : String) : Bool
-      prefix.matches?(TEST_PROJECT_PATH_RE)
+      Noir::FileRole.classify(prefix, TEST_PROJECT).test?
     end
 
     protected def file_route_url(segments : Array(String)) : String
@@ -158,7 +283,7 @@ module Analyzer::Javascript
       "/" + mapped.join('/')
     end
 
-    protected def api_method_line(content : String, verb : String) : Int32?
+    protected def api_method_line(content : String, path : String, verb : String) : Int32?
       if match = content.match(EXPORT_FUNCTION_RES[verb])
         return line_for_match(content, match)
       end
@@ -168,19 +293,24 @@ module Analyzer::Javascript
       end
 
       if content.includes?("export {") && content.includes?(verb)
-        Noir::JSCalleeExtractor.exported_function_line(content, verb)
+        Noir::JSCalleeExtractor.exported_function_line(content, path, verb)
       end
     end
 
-    protected def collect_static_paths(source_path : String, content : String, static_dirs : Array(Hash(String, String)), framework : Symbol? = nil) : Nil
-      Noir::JSRouteExtractor.extract_static_paths(content, framework).each do |static_path|
+    protected def collect_static_paths(source_path : String, content : String, static_dirs : Array(Hash(String, String)), framework : Symbol? = nil, *, include_site : Bool = false) : Nil
+      Noir::JSRouteExtractor.extract_static_paths(content, framework, include_site: include_site).each do |static_path|
         normalized = static_path.dup
+        normalized["source"] = source_path if include_site
         normalized["file_path"] = resolve_static_file_path(source_path, normalized["file_path"])
         static_dirs << normalized unless static_dirs.any? { |s| s["static_path"] == normalized["static_path"] && s["file_path"] == normalized["file_path"] }
       end
     end
 
     protected def process_js_static_dirs(static_dirs : Array(Hash(String, String)), result : Array(Endpoint)) : Nil
+      process_js_static_dirs(static_dirs, result) { |_dir, _url, file| PathInfo.new(file) }
+    end
+
+    protected def process_js_static_dirs(static_dirs : Array(Hash(String, String)), result : Array(Endpoint), & : Hash(String, String), String, String -> PathInfo) : Nil
       # Reuse CodeLocator's once-built expanded file map instead of
       # re-running File.expand_path + File.directory? across every
       # static dir (and across every concurrent JS analyzer).
@@ -209,7 +339,7 @@ module Analyzer::Javascript
           url = url.squeeze('/')
 
           next unless seen_get.add?(url)
-          result << Endpoint.new(url, "GET", Details.new(PathInfo.new(file_path)))
+          result << Endpoint.new(url, "GET", Details.new(yield dir, url, file_path))
         end
       end
     end
@@ -232,25 +362,42 @@ module Analyzer::Javascript
     # Matching the file as well keeps the intra-file de-duplication the
     # guard exists for and lets a genuine second declaration through, where
     # the optimizer merges the two into one endpoint with both code paths.
+    # Index only endpoints appended since the previous lookup; rescanning
+    # the growing result for every fallback route made large files quadratic.
     protected def route_recorded_for_file?(result : Array(Endpoint), path : String, url : String, method : String) : Bool
-      result.any? do |endpoint|
-        endpoint.url == url && endpoint.method == method &&
-          endpoint.details.code_paths.any? { |code_path| code_path.path == path }
+      result_id = result.object_id
+      if @route_recorded_result_id != result_id || result.size < @route_recorded_indexed_count
+        @route_recorded_result_id = result_id
+        @route_recorded_indexed_count = 0
+        @route_recorded_keys.clear
       end
+
+      while @route_recorded_indexed_count < result.size
+        endpoint = result[@route_recorded_indexed_count]
+        endpoint.details.code_paths.each do |code_path|
+          @route_recorded_keys << {code_path.path, endpoint.url, endpoint.method}
+        end
+        @route_recorded_indexed_count += 1
+      end
+
+      @route_recorded_keys.includes?({path, url, method})
     end
 
     # Request inputs an h3 event handler (Nuxt server routes, Nitro) reads
-    # off `event`: `getQuery`, `readBody`, `getHeader(s)`, `getCookie` and
+    # off `event`: `getQuery`, `readBody`, `readFormData`, `getHeader(s)`,
+    # `event.headers`, `getCookie`, `parseCookies`, `getRequestURL` and
     # `getRouterParam`. Pass comment-stripped source.
     protected def h3_event_params(sanitized : String) : Array(Param)
       params = [] of Param
       # Extract query parameters from getQuery or useQuery
-      # Pattern 1: Direct access - getQuery(event).param
-      sanitized.scan(/(?:getQuery|useQuery|getValidatedQuery)\s*(?:<[^()]*?>\s*)?\(\s*event(?:\s*,[\s\S]*?)?\s*\)\.(\w+)/) do |m|
-        params << Param.new(m[1], "", "query")
+      # Pattern 1: Direct access - getQuery(event).param. The arguments are
+      # matched paren-balanced, so a validator argument's own `.min(1)` is
+      # not read as a field of the result.
+      sanitized.scan(/(?:getQuery|useQuery|getValidatedQuery)\s*(?:<[^()]*?>\s*)?\(\s*event(?=\s*[,)])(?<args>(?:[^()]++|\((?&args)\))*)\)\.(?<name>\w+)/) do |m|
+        params << Param.new(m["name"], "", "query")
       end
-      sanitized.scan(/(?:getQuery|useQuery|getValidatedQuery)\s*(?:<[^()]*?>\s*)?\(\s*event(?:\s*,[\s\S]*?)?\s*\)\s*\[\s*['"]([^'"]+)['"]\s*\]/) do |m|
-        params << Param.new(m[1], "", "query")
+      sanitized.scan(/(?:getQuery|useQuery|getValidatedQuery)\s*(?:<[^()]*?>\s*)?\(\s*event(?=\s*[,)])(?<args>(?:[^()]++|\((?&args)\))*)\)\s*\[\s*['"](?<name>[^'"]+)['"]\s*\]/) do |m|
+        params << Param.new(m["name"], "", "query")
       end
       sanitized.scan(/(?:const|let|var)\s*\{\s*([^}]+?)\s*\}\s*=\s*(?:await\s+)?(?:getQuery|useQuery|getValidatedQuery)\s*(?:<[^()]*?>\s*)?\(\s*event(?:\s*,[\s\S]*?)?\s*\)/) do |m|
         extract_destructure_params(m[1]).each do |param_name|
@@ -261,15 +408,19 @@ module Analyzer::Javascript
       # Pattern 2: Variable assignment - const query = getQuery(event); query.param
       sanitized.scan(/(?:const|let|var)\s+(\w+)\s*=\s*(?:await\s+)?(?:getQuery|useQuery|getValidatedQuery)\s*(?:<[^()]*?>\s*)?\(\s*event(?:\s*,[\s\S]*?)?\s*\)/) do |var_match|
         query_var = var_match[1]
-        sanitized.scan(cached_regex("h3:query_dot:#{query_var}") { /#{Regex.escape(query_var)}\.(\w+)/ }) do |m|
+        # Not after a dot: `db.query.users` is no read of a `query` local.
+        sanitized.scan(cached_regex("h3:query_dot:#{query_var}") { /(?<![\w$.])#{Regex.escape(query_var)}\.(\w+)/ }) do |m|
           param_name = m[1]
           # Skip common non-parameter properties like 'toString', 'valueOf', etc.
           next if ["toString", "valueOf", "constructor"].includes?(param_name)
           params << Param.new(param_name, "", "query")
         end
-        sanitized.scan(cached_regex("h3:query_bracket:#{query_var}") { /#{Regex.escape(query_var)}\s*\[\s*['"]([^'"]+)['"]\s*\]/ }) do |m|
+        sanitized.scan(cached_regex("h3:query_bracket:#{query_var}") { /(?<![\w$.])#{Regex.escape(query_var)}\s*\[\s*['"]([^'"]+)['"]\s*\]/ }) do |m|
           params << Param.new(m[1], "", "query")
         end
+      end
+      sanitized.scan(/getRequestURL\s*\(\s*event\s*\)\s*\.\s*searchParams\s*\.\s*(?:get|getAll|has)\s*\(\s*['"]([^'"]+)['"]/) do |m|
+        params << Param.new(m[1], "", "query")
       end
 
       # Extract body parameters from readBody
@@ -280,17 +431,25 @@ module Analyzer::Javascript
             params << Param.new(param_name, "", "body")
           end
         end
-        body_vars = ["body", "data"]
+        # Only locals bound to the body: a `data` from a database call is not one.
+        body_vars = [] of String
         sanitized.scan(/(?:const|let|var)\s+(\w+)\s*=\s*(?:await\s+)?(?:readBody|readValidatedBody)\s*(?:<[^()]*?>\s*)?\(\s*event(?:\s*,[\s\S]*?)?\s*\)/) do |m|
           body_vars << m[1] unless body_vars.includes?(m[1])
         end
         body_vars.each do |body_var|
-          sanitized.scan(cached_regex("h3:var_dot:#{body_var}") { /\b#{Regex.escape(body_var)}\.(\w+)/ }) do |m|
+          sanitized.scan(cached_regex("h3:var_dot:#{body_var}") { /(?<![\w$.])#{Regex.escape(body_var)}\.(\w+)/ }) do |m|
             params << Param.new(m[1], "", "body")
           end
-          sanitized.scan(cached_regex("h3:var_bracket:#{body_var}") { /\b#{Regex.escape(body_var)}\s*\[\s*['"]([^'"]+)['"]\s*\]/ }) do |m|
+          sanitized.scan(cached_regex("h3:var_bracket:#{body_var}") { /(?<![\w$.])#{Regex.escape(body_var)}\s*\[\s*['"]([^'"]+)['"]\s*\]/ }) do |m|
             params << Param.new(m[1], "", "body")
           end
+        end
+      end
+
+      # `const form = await readFormData(event); form.get("title")`
+      sanitized.scan(/(?:const|let|var)\s+(\w+)\s*=\s*(?:await\s+)?readFormData\s*\(\s*event\s*\)/) do |m|
+        sanitized.scan(cached_regex("h3:form_get:#{m[1]}") { /(?<![\w$.])#{Regex.escape(m[1])}\.(?:get|getAll|has)\s*\(\s*['"]([^'"]+)['"]/ }) do |mm|
+          params << Param.new(mm[1], "", "form")
         end
       end
 
@@ -298,15 +457,21 @@ module Analyzer::Javascript
       sanitized.scan(/(?:getHeader|getRequestHeader)\s*\(\s*event\s*,\s*['"]([^'"]+)['"]/) do |m|
         params << Param.new(m[1], "", "header")
       end
-      sanitized.scan(/getHeaders\s*\(\s*event\s*\)\.(\w+)/) do |m|
+      sanitized.scan(/\bevent\.headers\.(?:get|has)\s*\(\s*['"]([^'"]+)['"]/) do |m|
         params << Param.new(m[1], "", "header")
       end
-      sanitized.scan(/(?:const|let|var)\s+(\w+)\s*=\s*getHeaders\s*\(\s*event\s*\)/) do |m|
+      sanitized.scan(/\bevent\.node\.req\.headers(?:\s*\[\s*['"]([^'"]+)['"]\s*\]|\.(\w+))/) do |m|
+        params << Param.new(m[1]? || m[2], "", "header")
+      end
+      sanitized.scan(/(?:getHeaders|getRequestHeaders)\s*\(\s*event\s*\)\.(\w+)/) do |m|
+        params << Param.new(m[1], "", "header")
+      end
+      sanitized.scan(/(?:const|let|var)\s+(\w+)\s*=\s*(?:getHeaders|getRequestHeaders)\s*\(\s*event\s*\)/) do |m|
         headers_var = m[1]
-        sanitized.scan(cached_regex("h3:var_dot:#{headers_var}") { /\b#{Regex.escape(headers_var)}\.(\w+)/ }) do |mm|
+        sanitized.scan(cached_regex("h3:var_dot:#{headers_var}") { /(?<![\w$.])#{Regex.escape(headers_var)}\.(\w+)/ }) do |mm|
           params << Param.new(mm[1], "", "header")
         end
-        sanitized.scan(cached_regex("h3:var_bracket:#{headers_var}") { /\b#{Regex.escape(headers_var)}\s*\[\s*['"]([^'"]+)['"]\s*\]/ }) do |mm|
+        sanitized.scan(cached_regex("h3:var_bracket:#{headers_var}") { /(?<![\w$.])#{Regex.escape(headers_var)}\s*\[\s*['"]([^'"]+)['"]\s*\]/ }) do |mm|
           params << Param.new(mm[1], "", "header")
         end
       end
@@ -314,6 +479,18 @@ module Analyzer::Javascript
       # Extract cookie parameters from getCookie
       sanitized.scan(/getCookie\s*\(\s*event\s*,\s*['"]([^'"]+)['"]/) do |m|
         params << Param.new(m[1], "", "cookie")
+      end
+      sanitized.scan(/parseCookies\s*\(\s*event\s*\)\.(\w+)/) do |m|
+        params << Param.new(m[1], "", "cookie")
+      end
+      sanitized.scan(/(?:const|let|var)\s+(\w+)\s*=\s*parseCookies\s*\(\s*event\s*\)/) do |m|
+        cookies_var = m[1]
+        sanitized.scan(cached_regex("h3:var_dot:#{cookies_var}") { /(?<![\w$.])#{Regex.escape(cookies_var)}\.(\w+)/ }) do |mm|
+          params << Param.new(mm[1], "", "cookie")
+        end
+        sanitized.scan(cached_regex("h3:var_bracket:#{cookies_var}") { /(?<![\w$.])#{Regex.escape(cookies_var)}\s*\[\s*['"]([^'"]+)['"]\s*\]/ }) do |mm|
+          params << Param.new(mm[1], "", "cookie")
+        end
       end
       sanitized.scan(/getRouterParam\s*\(\s*event\s*,\s*['"]([^'"]+)['"]/) do |m|
         params << Param.new(m[1], "", "path")
@@ -386,10 +563,10 @@ module Analyzer::Javascript
     # `ab_test.service.js`. They share the content-free half; the hyphen
     # names stay unconditional here, and the underscore forms are not
     # judged at all without content.
+    HYPHENATED_TEST = Noir::FileRole::Convention.new(:test, name: Noir::JSRouteExtractor::HYPHEN_TEST_FILENAME_MARKER)
+
     protected def js_test_file?(path : String) : Bool
-      basename = File.basename(path)
-      Noir::JSRouteExtractor.test_named_or_in_test_tree?(basename, base_relative_path(path)) ||
-        basename.matches?(Noir::JSRouteExtractor::HYPHEN_TEST_FILENAME_MARKER)
+      file_role(path, Noir::JSRouteExtractor::NAMED_TEST, HYPHENATED_TEST).test?
     end
 
     protected def owned_by_js_package?(path : String, owners : Hash(String, Bool)) : Bool
@@ -428,7 +605,7 @@ module Analyzer::Javascript
         body = content[body_start...(handler_start + handler_source.size)].strip
         return [] of Noir::JSCalleeExtractor::Entry if body.empty?
 
-        return Noir::JSCalleeExtractor.callees_for_function_body(body, path, line_number_for_index(content, body_start), language: javascript_source_language(path))
+        return Noir::JSCalleeExtractor.callees_for_function_body(body, path, line_number_for_index(content, body_start))
       end
 
       function_idx = handler_source.index(/\bfunction\b/)
@@ -445,7 +622,7 @@ module Analyzer::Javascript
       return [] of Noir::JSCalleeExtractor::Entry unless close_brace
 
       body = content[(open_brace + 1)...close_brace]
-      Noir::JSCalleeExtractor.callees_for_function_body(body, path, line_number_for_index(content, open_brace), language: javascript_source_language(path))
+      Noir::JSCalleeExtractor.callees_for_function_body(body, path, line_number_for_index(content, open_brace))
     end
 
     protected def split_top_level_args(content : String, start_pos : Int32, end_pos : Int32) : Array(Tuple(String, Int32))
@@ -529,134 +706,6 @@ module Analyzer::Javascript
     protected def literal_position?(literal_mask : Array(Bool), pos : Int32?) : Bool
       return false unless pos
       pos < literal_mask.size && literal_mask[pos]
-    end
-
-    # Signature of the class method that follows a run of decorators.
-    # `dotted_decorator_names` lets a decorator name contain `.`
-    # (LoopBack's `@requestBody.file()`); NestJS names stop at `.`.
-    # `\G` anchors at the match offset, so the signature is matched in place
-    # rather than on a copy of the rest of the class per route decorator.
-    METHOD_SIGNATURE_AT = /\G\s*(?:(?:public|private|protected|static|async|readonly|override)\s+)*([A-Za-z_$][\w$]*)\s*\(/
-
-    #
-    # `chars` is `content.chars` when the caller already holds it. A
-    # non-ASCII `content` is otherwise materialized once here, and every
-    # offset is then found and sliced on it: char-indexed `String` calls
-    # re-decode UTF-8 from the start of the class on each use, which made a
-    # many-route controller with one non-ASCII char quadratic.
-    protected def method_signature_after_decorators(content : String, start_pos : Int32, dotted_decorator_names : Bool = false,
-                                                    chars : Array(Char)? = nil)
-      src = chars || (content.bytesize == content.size ? content.to_slice : content.chars)
-      idx = skip_decorators_in(content, src, start_pos, dotted_decorator_names)
-      return if idx > content.size
-      name, open_paren = signature_head(content, src, idx) || return
-
-      close_paren = matching_delimiter(content, src, open_paren, '(')
-      return unless close_paren
-
-      open_brace = index_of(content, src, '{', close_paren)
-      return unless open_brace
-      close_brace = matching_delimiter(content, src, open_brace, '{')
-
-      {
-        name:        name,
-        params:      slice_of(content, src, open_paren + 1, close_paren),
-        start_pos:   idx,
-        open_paren:  open_paren,
-        close_paren: close_paren,
-        open_brace:  open_brace,
-        close_brace: close_brace,
-        body:        close_brace && close_brace > open_brace ? slice_of(content, src, open_brace + 1, close_brace) : nil,
-      }
-    end
-
-    protected def body_from_signature(content : String, signature) : Tuple(String, Int32)?
-      body = signature[:body]
-      {body, signature[:open_brace]} if body
-    end
-
-    # `METHOD_SIGNATURE_AT` at char `idx`: the method name and its `(`.
-    private def signature_head(content : String, src : Bytes, idx : Int32) : Tuple(String, Int32)?
-      m = content.match(METHOD_SIGNATURE_AT, idx) || return
-      {m[1], m.end(0) - 1}
-    end
-
-    # The pattern ends at the first `(` and holds none before it, so it is
-    # matched on just the chars up to that `(`.
-    private def signature_head(content : String, src : Array(Char), idx : Int32) : Tuple(String, Int32)?
-      open_paren = index_of(content, src, '(', idx) || return
-      m = slice_of(content, src, idx, open_paren + 1).match(METHOD_SIGNATURE_AT) || return
-      {m[1], open_paren}
-    end
-
-    private def index_of(content : String, src : Bytes, char : Char, from : Int32) : Int32?
-      content.index(char, from)
-    end
-
-    private def index_of(content : String, src : Array(Char), char : Char, from : Int32) : Int32?
-      (from...src.size).find { |i| src.unsafe_fetch(i) == char }
-    end
-
-    private def slice_of(content : String, src : Bytes, from : Int32, to : Int32) : String
-      content[from...to]
-    end
-
-    private def slice_of(content : String, src : Array(Char), from : Int32, to : Int32) : String
-      String.build { |io| (from...to).each { |i| io << src.unsafe_fetch(i) } }
-    end
-
-    # A route decorator is often followed by more decorators before the
-    # method itself — guards, interceptors, `@authenticate('jwt')`, custom
-    # ones — so walk forward over any `@word(...)` / `@word` sequence.
-    #
-    # `src` indexes `content` by char: its bytes when it is ASCII, else its
-    # `chars` (`content[i]` re-decodes UTF-8 from byte 0 on every call once
-    # the string holds any non-ASCII char).
-    private def skip_decorators_in(content : String, src, start_pos : Int32, dotted_names : Bool) : Int32
-      idx = start_pos
-      size = src.size
-      loop do
-        while idx < size && char_at(src, idx).whitespace?
-          idx += 1
-        end
-        break if idx >= size || char_at(src, idx) != '@'
-
-        name_end = idx + 1
-        while name_end < size && ((c = char_at(src, name_end)).alphanumeric? || c == '_' || c == '$' || (dotted_names && c == '.'))
-          name_end += 1
-        end
-
-        scan = name_end
-        while scan < size && char_at(src, scan).whitespace?
-          scan += 1
-        end
-
-        if scan < size && char_at(src, scan) == '('
-          close = matching_delimiter(content, src, scan, '(')
-          break unless close
-          idx = close + 1
-        else
-          newline = content.index('\n', scan)
-          idx = newline ? newline + 1 : size
-        end
-      end
-      idx
-    end
-
-    private def matching_delimiter(content : String, src : Bytes, open : Int32, delimiter : Char) : Int32?
-      delimiter == '(' ? Noir::JSRouteExtractor.find_matching_paren(content, open) : Noir::JSRouteExtractor.find_matching_brace(content, open)
-    end
-
-    private def matching_delimiter(content : String, src : Array(Char), open : Int32, delimiter : Char) : Int32?
-      delimiter == '(' ? Noir::JSLiteralScanner.find_matching_paren(src, open) : Noir::JSLiteralScanner.find_matching_brace(src, open)
-    end
-
-    private def char_at(src : Bytes, i : Int32) : Char
-      src.unsafe_fetch(i).unsafe_chr
-    end
-
-    private def char_at(src : Array(Char), i : Int32) : Char
-      src.unsafe_fetch(i)
     end
 
     private def resolve_static_file_path(source_path : String, raw_path : String) : String

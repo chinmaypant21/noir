@@ -1,4 +1,5 @@
 require "./detectors/**"
+require "./rule_detector"
 require "../models/detector"
 require "../models/passive_scan"
 require "../techs/techs.cr" # Added to define NoirTechs
@@ -12,6 +13,7 @@ require "../utils/dir_listing"
 require "yaml"
 require "../models/locator_keys"
 require "../models/skipped_files"
+require "../models/openapi_coverage"
 
 # Reference-typed atomic Boolean. Wrapping `Atomic(Int8)` in a
 # class keeps the underlying byte addressable through an Array
@@ -47,10 +49,13 @@ module Noir::Detection
   extend self
 
   IGNORED_DIR_NAMES = Set{
-    # Source control / IDE / agent state
-    ".git", ".idea", ".vscode", ".claude",
+    # Source control / IDE
+    ".git", ".idea", ".vscode",
+    # Coding-agent state. A skill there ships helper scripts and reference
+    # sources (a sample controller to copy from) that no build compiles.
+    ".agents", ".claude", ".codex", ".cursor", ".gemini",
     # Language-specific dependency / build caches
-    "node_modules", "__pycache__", ".venv", "venv",
+    "node_modules", "__pycache__", ".venv", "venv", ".uv-cache",
     ".pytest_cache", ".tox", ".gradle", ".bundle", ".dart_tool",
     ".cargo", ".terraform",
     # Yarn Berry: the committed yarn binary (`releases/yarn-4.x.cjs`, a
@@ -61,6 +66,9 @@ module Noir::Detection
     # `.zig-cache` carry their own `@import("httpz")` etc. and would
     # otherwise make every Zig project look like it uses every framework.
     ".zig-cache", "zig-cache", ".zig-out", "zig-out",
+    # A project-local CRYSTAL_CACHE_DIR: tens of thousands of object files,
+    # plus the `macro_run` sources the compiler copied there.
+    ".crystal-cache",
     # Common build / dist / cache outputs
     ".cache",
     ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache",
@@ -130,6 +138,11 @@ module Noir::Detection
   }
   VENDORING_HINTS = Set{".gitmodules", "DEPS"}
 
+  # How many spellings of one real directory the Windows walk lists when
+  # `--exclude-path` keeps dropping files from it. Bounds the walk at this
+  # many listings per directory however the junctions branch.
+  MAX_JUNCTION_SPELLINGS = 4
+
   # Language-app manifests: `BUILD_MANIFESTS` less the build files that are
   # just as common beside C/C++ trees (a bare `Makefile` says nothing).
   APP_MANIFESTS = BUILD_MANIFESTS - Set{"CMakeLists.txt", "meson.build", "Makefile"}
@@ -194,21 +207,16 @@ module Noir::Detection
     prefixes
   end
 
-  def add_android_source_prefixes_from_dir(dir : String, prefixes : Array(String))
-    manifest_path = File.join(dir, "AndroidManifest.xml")
-    begin
-      # `File.file?` raises (not false) on EACCES, and `File.exists?` is true
-      # for a directory named AndroidManifest.xml, whose read raises EISDIR.
-      return unless File.file?(manifest_path)
-      content = Noir::TextFile.read(manifest_path)
-      return unless content.includes?("<manifest")
-    rescue IO::Error
-      return
+  def read_android_manifest(manifest_path : String, prefixes : Array(String)) : String?
+    content = CodeLocator.instance.read_source(manifest_path)
+    if content && content.includes?("<manifest")
+      android_source_prefixes_for_manifest(manifest_path).each do |prefix|
+        prefixes << prefix unless prefixes.includes?(prefix)
+      end
     end
-
-    android_source_prefixes_for_manifest(manifest_path).each do |prefix|
-      prefixes << prefix unless prefixes.includes?(prefix)
-    end
+    content
+  rescue IO::Error
+    nil
   end
 
   def android_source_file?(path : String, prefixes : Array(String)) : Bool
@@ -237,7 +245,40 @@ module Noir::Detection
     return true if IGNORED_DIR_SUFFIXES.any? { |suffix| entry.ends_with?(suffix) }
     return true if scoped_names.includes?(entry)
     return true if entry == "vendor" && dependency_vendor_dir?(full_path)
+    return true if eclipse_bin_output?(entry, full_path)
+    return true if entry == "share" && crystal_toolchain_share?(full_path)
     entry == "lib" && dir_has_shard
+  end
+
+  GRADLE_BUILD_FILES       = {"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"}
+  ECLIPSE_BIN_OUTPUT_NAMES = Set{"main", "test"}
+
+  # `bin/main` and `bin/test` of a Gradle project opened in an Eclipse-based
+  # IDE (Buildship, VS Code's Java support): one output folder per source
+  # set, holding compiled classes and a copy of every resource and, in a
+  # mixed project, stale sources. When they are committed, each endpoint is
+  # reported from the copy as well as from `src/main`, and the copy is
+  # listed first.
+  #
+  # `bin/` is also where projects keep scripts, so the name alone is not
+  # enough. `main` / `test` directly under `bin/` is pruned only when the
+  # directory holding `bin/` is that kind of project: it has the matching
+  # source set (`src/main` for `bin/main`) or a Gradle build file.
+  def eclipse_bin_output?(entry : String, full_path : String) : Bool
+    return false unless ECLIPSE_BIN_OUTPUT_NAMES.includes?(entry)
+    bin_dir = File.dirname(full_path)
+    return false unless File.basename(bin_dir) == "bin"
+    project = File.dirname(bin_dir)
+    Dir.exists?(File.join(project, "src", entry)) ||
+      GRADLE_BUILD_FILES.any? { |name| File.exists?(File.join(project, name)) }
+  end
+
+  # The `share/` of an unpacked Crystal toolchain (`crystal-X/share/crystal/
+  # src/prelude.cr`): the compiler and stdlib sources, which carry their
+  # own OptionParser CLIs and test keys. A checkout of the compiler repo
+  # keeps `src/prelude.cr` at its root, with no `share/` above it.
+  def crystal_toolchain_share?(full_path : String) : Bool
+    File.exists?(File.join(full_path, "crystal", "src", "prelude.cr"))
   end
 
   # Which `MANIFEST_SCOPED_DIR_NAMES` a directory's listing licenses the
@@ -278,10 +319,21 @@ module Noir::Detection
   # so is one into a directory the walk may prune (`vendor/`, `deps/`,
   # `node_modules/`): over-reporting a link there beats hiding a lost tree.
   def symlink_target_scanned?(path : String, real_bases : Array(String)) : Bool
-    target = File.realpath(path)
+    target = Noir::PathScope.resolved_directory_key(File.realpath(path))
     real_bases.any? do |base|
-      next false unless Noir::PathScope.under_normalized_root?(target, base)
-      target[base.size..].split('/').none? { |part| IGNORED_DIR_NAMES.includes?(part) || MIX_SCOPED_DIR_NAMES.includes?(part) || VENDORED_DIR_NAMES.includes?(part) }
+      root = Noir::PathScope.resolved_directory_key(base)
+      next false unless Noir::PathScope.under_resolved_root?(target, root)
+      # Slice the canonical keys. The raw strings are not a prefix of each
+      # other once case or slash folding is what made the check succeed.
+      remainder = target.size > root.size ? target[root.size..] : ""
+      # Extended keys stay on backslashes. Splitting those on `/` hides a
+      # link into `node_modules` or `vendor` as if the walk had covered it.
+      separator = {% if flag?(:windows) %}
+                    root.starts_with?("\\\\?\\") ? '\\' : '/'
+                  {% else %}
+                    '/'
+                  {% end %}
+      remainder.split(separator).none? { |part| IGNORED_DIR_NAMES.includes?(part) || MIX_SCOPED_DIR_NAMES.includes?(part) || VENDORED_DIR_NAMES.includes?(part) }
     end
   rescue File::Error
     false
@@ -405,28 +457,6 @@ module Noir::Detection
     end
   end
 
-  # The complete detector registry.
-  #
-  # Derived from the classes themselves rather than a hand-maintained list.
-  # Every detector under the `Detector::` namespace is registered by existing;
-  # there is no second place to add it to and therefore no way to write a
-  # detector that silently never runs. That was a real failure mode — it is
-  # how `zap_sites_tree` ended up detectable but unnameable (see
-  # `spec/unit_test/techs/registry_integrity_spec.cr`, which still checks the
-  # remaining hand-maintained lists it cannot yet be derived from).
-  #
-  # The `Detector::` filter is the production contract. `crystal spec`
-  # compiles the suite into one binary, so `all_subclasses` also sees the
-  # throwaway subclasses `spec/unit_test/detector/detector_for_spec.cr`
-  # defines to exercise the base class; those must never join a real scan.
-  #
-  # Sorted by class name so the order is a property of the source, not of
-  # whatever sequence `require "./detectors/**"` happened to produce. Order is
-  # not load-bearing — `techs` is accumulated concurrently across worker
-  # fibers and the optimizer sorts endpoints before output — but a stable
-  # order keeps debug logs and `detector_list` indices comparable between
-  # runs.
-
   # One file the detect walk kept, on its way from the walker to the
   # sequencer (see `detect_techs`). `reply` is nil for a file whose content
   # nothing will inspect: it is registered by path only, never read.
@@ -442,17 +472,22 @@ module Noir::Detection
   READ_WINDOW = 64
 end
 
+# Production classes live under Detector::. The namespace filter excludes the
+# throwaway subclasses in specs as well as the shared RuleDetector adapter.
+# Sort both forms together so a migration preserves the detector indices.
 def build_detector_list(options : Hash(String, YAML::Any)) : Array(Detector)
-  detector_list = [] of Detector
-
-  {% for detector in Detector.all_subclasses.select { |sub| !sub.abstract? && sub.name.starts_with?("Detector::") }.sort_by(&.name) %}
-    detector_list << {{ detector }}.new(options)
+  entries = [] of Tuple(String, Detector)
+  {% for detector in Detector.all_subclasses.select { |sub| !sub.abstract? && sub.name.starts_with?("Detector::") } %}
+    entries << { {{ detector.name.stringify }}, {{ detector }}.new(options).as(Detector) }
   {% end %}
-
-  detector_list
+  Noir::DetectorRules::BUILTIN.each do |rule|
+    entries << {rule.registry_name, RuleDetector.new(options, rule).as(Detector)}
+  end
+  entries.sort_by!(&.[0]).map(&.[1])
 end
 
-def detect_techs(base_paths : Array(String), options : Hash(String, YAML::Any), passive_scans : Array(PassiveScan), logger : NoirLogger)
+def detect_techs(base_paths : Array(String), options : Hash(String, YAML::Any), passive_scans : Array(PassiveScan), logger : NoirLogger,
+                 openapi_coverage : Noir::OpenAPICoverage? = nil)
   techs = [] of String
   passive_result = [] of PassiveScanResult
   detector_list = build_detector_list(options)
@@ -495,6 +530,8 @@ def detect_techs(base_paths : Array(String), options : Hash(String, YAML::Any), 
       logger.debug "Using #{detector_list.size} detector(s)"
     end
   end
+
+  openapi_coverage.try(&.select_analyzers(detector_list, NoirTechs.resolve_tech_list(options["exclude_techs"]?.to_s)))
 
   # Resolve the severity threshold and prune the rule set once,
   # before the reader/workers spawn. The previous shape did this
@@ -721,9 +758,27 @@ def detect_techs(base_paths : Array(String), options : Hash(String, YAML::Any), 
     # Check `--exclude-path` per base first, then process each accepted path
     # once so passive findings and the analyzer file registry stay unique.
     seen_file_paths = Set(String).new
-    real_bases = base_paths.map { |base| File.realpath(base) rescue Noir::PathScope.normalize_root(base) }
+    {% if flag?(:windows) %}
+      # A junction alias is a second spelling of a directory, so the lexical
+      # set above does not unite the two paths of one file.
+      seen_real_files = Set(String).new
+    {% end %}
+    real_bases = base_paths.map { |base| Noir::PathScope.normalize_root(File.realpath(base)) rescue Noir::PathScope.normalize_root(base) }
 
-    base_paths.each do |base_path|
+    base_paths.each_with_index do |base_path, base_index|
+      {% if flag?(:windows) %}
+        real_base = real_bases[base_index]
+        resolved_root = File.realpath(base_path) rescue real_base
+        root_real_dir = Noir::PathScope.resolved_directory_key(resolved_root)
+        # The ancestor check below only stops cycles. A directory reached
+        # through several junctions is still listed once per path, and two
+        # junctions per level double the work at every level. Count the
+        # listings of each real directory instead. Another spelling is
+        # listed again only when `--exclude-path` dropped a file the first
+        # time, because the exclude decision depends on the spelling.
+        real_dir_listings = Hash(String, Int32).new(0)
+        real_dirs_with_exclusions = Set(String).new
+      {% end %}
       # Pre-compute base path prefix for fast relative path calculation
       base_prefix = base_path.ends_with?("/") ? base_path : base_path + "/"
 
@@ -735,13 +790,38 @@ def detect_techs(base_paths : Array(String), options : Hash(String, YAML::Any), 
       # Each directory is listed (entries, their `lstat`, the `shard.yml`
       # check) on `Noir::DirListing::Pool` from the moment it is pushed, and
       # consumed here when it is popped; see `Noir::DirListing`.
-      stack = [{base_path, false}]
+      root_ancestors = [] of String
+      {% if flag?(:windows) %}
+        root_ancestors << root_real_dir
+      {% end %}
+      stack = [{base_path, false, root_ancestors}]
       pending_listings = {base_path => dir_pool.submit(base_path)}
       until stack.empty?
-        dir, inherited_native_root = stack.pop
+        dir, inherited_native_root, ancestor_real_dirs = stack.pop
+        {% if flag?(:windows) %}
+          dir_key = ancestor_real_dirs.last? || root_real_dir
+          if (listed_before = real_dir_listings[dir_key]) > 0
+            unless real_dirs_with_exclusions.includes?(dir_key) && listed_before < Noir::Detection::MAX_JUNCTION_SPELLINGS
+              pending_listings.delete(dir)
+              if real_dirs_with_exclusions.includes?(dir_key)
+                Noir::SkippedFiles.record(Noir::SkippedFiles::DETECT_SCOPE, dir,
+                  "directory reached through more than #{Noir::Detection::MAX_JUNCTION_SPELLINGS} junction paths",
+                  noun: "directory", phase: Noir::SkippedFiles::Phase::Scan)
+              end
+              next
+            end
+          end
+          real_dir_listings[dir_key] = listed_before + 1
+        {% end %}
         listing = pending_listings.delete(dir).try(&.receive) || Noir::DirListing.list(dir)
         if (listing_error = listing.error) && !listing_error.is_a?(File::Error)
           raise listing_error
+        end
+        # A `CACHEDIR.TAG` marks a tool's cache (uv, Cargo's `target/`,
+        # pytest, ruff), whatever the directory is called.
+        if listing.has_cachedir_tag && !base_paths.includes?(dir)
+          skipped_ignored_dirs += 1
+          next
         end
         # Crystal's vendor convention is `lib/` next to `shard.yml`
         # (same shape as Node's node_modules / Ruby's vendor/bundle).
@@ -752,14 +832,34 @@ def detect_techs(base_paths : Array(String), options : Hash(String, YAML::Any), 
         dir_has_shard = listing.has_shard
         scoped_names = Noir::Detection.scoped_dir_names(listing.entries)
         native_root = Noir::Detection.native_source_root?(listing.entries, inherited_native_root)
-        if android_source_scope_active
-          Noir::Detection.add_android_source_prefixes_from_dir(dir, android_source_prefixes)
+        android_manifest_content = nil
+        if android_source_scope_active && (manifest = listing.entries.find { |entry| entry.name == "AndroidManifest.xml" })
+          manifest_path = File.join(dir, manifest.name)
+          relative = manifest_path.starts_with?(base_prefix) ? manifest_path[base_prefix.size..] : manifest_path
+          if (info = manifest.info) && info.file? && !exclude_path.excluded?(relative) && !MediaFilter.skip_check(manifest_path, info: info, sniff_binary: false)
+            android_manifest_content = Noir::Detection.read_android_manifest(manifest_path, android_source_prefixes)
+          end
         end
         begin
           listing.entries.each do |listed|
             entry = listed.name
             full_path = File.join(dir, entry)
             info = listed.info
+            total_files += 1 if info.try(&.file?)
+
+            if exclude_path.active?
+              rel_path = full_path.starts_with?(base_prefix) ? full_path[base_prefix.size..] : full_path
+              if exclude_path.excluded?(rel_path)
+                skipped_exclude_path += 1
+                {% if flag?(:windows) %}
+                  # An alias of any ancestor can reach this entry under a
+                  # name that the base-relative pattern does not exclude.
+                  real_dirs_with_exclusions.concat(ancestor_real_dirs)
+                {% end %}
+                next
+              end
+            end
+
             if info.nil?
               # `File.info?` turns every `stat(2)` failure into `nil`, and
               # the walk used to `next` on it without a word. The entry is
@@ -789,7 +889,29 @@ def detect_techs(base_paths : Array(String), options : Hash(String, YAML::Any), 
                 skipped_ignored_dirs += 1
                 next
               end
-              stack << {full_path, native_root}
+              next_ancestors = ancestor_real_dirs
+              {% if flag?(:windows) %}
+                # Crystal follows NTFS junctions even with follow_symlinks:
+                # false. Resolve before scheduling their listing, and visit
+                # a real directory only once on each path to stop cycles.
+                # The key folds case and slashes: a junction back to an
+                # ancestor in the other spelling is still the same directory.
+                real_dir = begin
+                  Noir::PathScope.resolved_directory_key(File.realpath(full_path))
+                rescue e : File::Error
+                  Noir::SkippedFiles.record(Noir::SkippedFiles::DETECT_SCOPE, full_path,
+                    e.message.presence || e.class.name, noun: "directory", phase: Noir::SkippedFiles::Phase::Scan)
+                  next
+                end
+                unless Noir::PathScope.under_resolved_root?(real_dir, real_base)
+                  Noir::SkippedFiles.record(Noir::SkippedFiles::DETECT_SCOPE, full_path,
+                    "directory resolves outside the scan base", noun: "directory", phase: Noir::SkippedFiles::Phase::Scan)
+                  next
+                end
+                next if ancestor_real_dirs.includes?(real_dir)
+                next_ancestors = ancestor_real_dirs + [real_dir]
+              {% end %}
+              stack << {full_path, native_root, next_ancestors}
               pending_listings[full_path] = dir_pool.submit(full_path)
               next
             end
@@ -825,17 +947,17 @@ def detect_techs(base_paths : Array(String), options : Hash(String, YAML::Any), 
               next
             end
 
-            total_files += 1
-
-            if exclude_path.active?
-              rel_path = full_path.starts_with?(base_prefix) ? full_path[base_prefix.size..] : full_path
-              if exclude_path.excluded?(rel_path)
-                skipped_exclude_path += 1
-                next
-              end
-            end
-
             next if base_paths.size > 1 && !seen_file_paths.add?(Noir::PathScope.expand(full_path))
+
+            {% if flag?(:windows) %}
+              # After `--exclude-path`, so an excluded spelling does not
+              # consume the slot and hide the other one. The directory key
+              # was recorded when this directory was scheduled.
+              parent_key = ancestor_real_dirs.last? || root_real_dir
+              separator = parent_key.starts_with?("\\\\?\\") ? '\\' : '/'
+              real_file = Noir::PathScope.resolved_directory_key("#{parent_key}#{separator}#{entry}")
+              next unless seen_real_files.add?(real_file)
+            {% end %}
 
             if skip_reason = MediaFilter.skip_check(full_path, info: info, sniff_binary: false)
               logger.debug "Skipping #{full_path}: #{skip_reason}"
@@ -877,7 +999,7 @@ def detect_techs(base_paths : Array(String), options : Hash(String, YAML::Any), 
               next
             end
 
-            reply = read_pool.submit(full_path)
+            reply = read_pool.submit(full_path, entry == "AndroidManifest.xml" ? android_manifest_content : nil)
             pending.send(Noir::Detection::PendingFile.new(full_path, candidate_detector_indices, android_source_file, reply))
           end
           # A listing that failed part-way: the entries it did yield were
@@ -887,29 +1009,8 @@ def detect_techs(base_paths : Array(String), options : Hash(String, YAML::Any), 
             raise listing_error
           end
         rescue e : File::Error
-          # `Dir.each_child` itself failed: the directory vanished between
-          # being pushed on the stack and being popped, or it is not
-          # listable. Treat the subtree as empty and move on.
-          #
-          # `File::Error`, not the `NotFoundError | AccessDeniedError` pair
-          # this used to name: those two cover ENOENT and EACCES, and every
-          # other errno `opendir(3)` can return — ENAMETOOLONG, ENOTDIR,
-          # EMFILE once a big scan runs out of descriptors — escaped as a
-          # bare `File::Error`, killed the reader fiber mid-walk and left
-          # every remaining base path unscanned. `File::BadPatternError` is
-          # not a `File::Error` (it descends straight from `Exception`), so
-          # the `--exclude-path` handler below still sees its own raise.
-          #
-          # Scope note: this is the *directory* handler. Per-file failures
-          # are caught at the read above, so they no longer land here and
-          # take the rest of the listing with them.
-          #
-          # "Move on" used to mean an empty rescue body: no counter, no log
-          # line at any verbosity, no entry in `errors`. One `chmod 000`
-          # directory therefore deleted its entire subtree from the scan
-          # and the run still reported `"errors": []` and exit 0 — the
-          # single largest silent-loss path in the walk, because it costs
-          # a whole tree rather than one file.
+          # Record directory listing failures and continue the walk. `File::Error` covers
+          # every `opendir` failure, and `File::BadPatternError` reaches the exclude handler.
           unlistable_dirs += 1
           Noir::SkippedFiles.record(Noir::SkippedFiles::DETECT_SCOPE, dir,
             e.message.presence || e.class.name,
@@ -947,7 +1048,7 @@ def detect_techs(base_paths : Array(String), options : Hash(String, YAML::Any), 
       logger.debug "Pruned #{skipped_ignored_dirs} ignored directory tree(s)"
     end
     if skipped_exclude_path > 0
-      logger.info "Skipped #{skipped_exclude_path} files matching --exclude-path patterns"
+      logger.info "Skipped #{skipped_exclude_path} path#{"s" if skipped_exclude_path != 1} matching --exclude-path patterns"
     end
     if skipped_content_reads > 0
       logger.debug "Avoided content reads for #{skipped_content_reads} file(s) with no applicable detectors"
@@ -980,6 +1081,7 @@ def detect_techs(base_paths : Array(String), options : Hash(String, YAML::Any), 
   # never persist.
   detected_flags = Array(AtomicFlag).new(detector_list.size) { AtomicFlag.new }
 
+  deferred_files = Hash(Int32, Array(String)).new
   concurrency.times do
     wg.add(1)
     spawn do
@@ -991,6 +1093,10 @@ def detect_techs(base_paths : Array(String), options : Hash(String, YAML::Any), 
 
         candidate_detector_indices.each do |idx|
           detector = detector_list[idx]
+          if detector.requires_scan_files?
+            mutex.synchronize { (deferred_files[idx] ||= [] of String) << file }
+            next
+          end
           # Skip detectors that have already matched, unless
           # the detector signals it has side effects in
           # `detect` (`idempotent? == false`) — see
@@ -1041,6 +1147,25 @@ def detect_techs(base_paths : Array(String), options : Hash(String, YAML::Any), 
       "--exclude-path contains an invalid glob pattern (#{pattern_error}): #{options["exclude_path"]?.to_s.inspect}. " \
       "Check the `[` character classes — each one must be closed with a `]`."
     )
+  end
+
+  unless deferred_files.empty?
+    locator.with_scan_files do
+      deferred_files.each do |idx, files|
+        detector = detector_list[idx]
+        next if detector.idempotent? && techs.includes?(detector.name)
+        files.each do |file|
+          content = locator.read_source(file) || next
+          next unless detector.detect(file, content)
+
+          techs << detector.name unless techs.includes?(detector.name)
+          logger.verbose_sub "└── Detected: #{detector.name} in #{file}"
+          break if detector.idempotent?
+        rescue ex : IO::Error
+          logger.debug "Error detecting #{file}: #{ex.message}"
+        end
+      end
+    end
   end
 
   logger.debug "Added #{locator.all_files.size} files to file_map"

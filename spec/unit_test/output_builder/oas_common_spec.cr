@@ -1,5 +1,6 @@
 require "../../spec_helper"
-require "../../../src/output_builder/oas_common"
+require "../../../src/output_builder/oas2"
+require "../../../src/output_builder/oas3"
 
 private struct OasCommonTestHelper
   include OutputBuilderOasCommon
@@ -40,6 +41,67 @@ end
 
 describe OutputBuilderOasCommon do
   helper = OasCommonTestHelper.new
+
+  {% for builder_type in [OutputBuilderOas2, OutputBuilderOas3] %}
+    it "preserves numeric and boolean parameter enums when {{ builder_type.id }} merges operations" do
+      endpoints = [1_i64, 2_i64].map do |version|
+        endpoint = Endpoint.new("/versions", "GET")
+        version_param = Param.new("version", "", "query")
+        version_param.schema = ParamSchema.new("integer", enum_values: [version] of ParamSchema::Scalar)
+        endpoint.push_param(version_param)
+        preview_param = Param.new("preview", "", "query")
+        preview_param.schema = ParamSchema.new("boolean", enum_values: [version == 2] of ParamSchema::Scalar)
+        endpoint.push_param(preview_param)
+        endpoint
+      end
+
+      builder = {{ builder_type }}.new(create_test_options)
+      builder.io = IO::Memory.new
+      builder.print(endpoints)
+
+      parameters = JSON.parse(builder.io.to_s)["paths"]["/versions"]["get"]["parameters"].as_a
+      schemas = parameters.to_h { |parameter| {parameter["name"].as_s, parameter["schema"]? || parameter} }
+      schemas["version"]["type"].as_s.should eq("integer")
+      schemas["version"]["enum"].as_a.map(&.as_i64).should eq([1_i64, 2_i64])
+      schemas["preview"]["type"].as_s.should eq("boolean")
+      schemas["preview"]["enum"].as_a.map(&.as_bool).should eq([false, true])
+    end
+
+    it "keeps only shared required fields when {{ builder_type.id }} merges request bodies" do
+      endpoints = [
+        {"/items", [%w[title], %w[quantity]]},
+        {"/orders", [%w[id title], %w[id quantity]]},
+      ].flat_map do |path, variants|
+        variants.map do |names|
+          endpoint = Endpoint.new(path, "POST")
+          names.each do |name|
+            param = Param.new(name, "", "json")
+            param.required = true
+            endpoint.push_param(param)
+          end
+          endpoint
+        end
+      end
+
+      builder = {{ builder_type }}.new(create_test_options)
+      builder.io = IO::Memory.new
+      builder.print(endpoints)
+
+      paths = JSON.parse(builder.io.to_s)["paths"]
+      schemas = ["/items", "/orders"].map do |path|
+        operation = paths[path]["post"]
+        if request_body = operation["requestBody"]?
+          request_body["content"]["application/json"]["schema"]
+        else
+          operation["parameters"].as_a.find! { |parameter| parameter["in"].as_s == "body" }["schema"]
+        end
+      end
+      schemas[0]["properties"].as_h.keys.sort.should eq(%w[quantity title])
+      schemas[0]["required"]?.should be_nil
+      schemas[1]["properties"].as_h.keys.sort.should eq(%w[id quantity title])
+      schemas[1]["required"].as_a.map(&.as_s).should eq(["id"])
+    end
+  {% end %}
 
   describe "#normalize_oas_path" do
     it "normalizes express style optional segments and param syntax" do
@@ -167,6 +229,8 @@ describe OutputBuilderOasCommon do
 
     it "returns empty array for unrecognized methods" do
       helper.test_operation_methods("INVALID").should be_empty
+      helper.test_operation_methods("FORWARD").should be_empty
+      helper.test_operation_methods("USE").should be_empty
     end
   end
 

@@ -70,6 +70,24 @@ describe "Serverless Framework Analyzer" do
     tag_descriptions(endpoints[0], "serverless-event").should eq ["httpapi"]
   end
 
+  it "leaves the provider stage off httpApi URLs" do
+    endpoints = analyze_serverless <<-YAML
+      service: my-api
+      provider:
+        name: aws
+        stage: prod
+      functions:
+        getUser:
+          handler: x
+          events:
+            - httpApi: GET /users/{id}
+            - http: GET /legacy
+      YAML
+
+    endpoints.map(&.url).should eq ["/users/{id}", "/prod/legacy"]
+    tag_descriptions(endpoints[0], "serverless-stage").should be_empty
+  end
+
   it "parses shorthand `METHOD /path` form" do
     endpoints = analyze_serverless <<-YAML
       service: my-api
@@ -109,6 +127,12 @@ describe "Serverless Framework Analyzer" do
     tag_descriptions(endpoint, "serverless-cors").should eq ["true"]
     tag_descriptions(endpoint, "serverless-private").should eq ["true"]
     tag_descriptions(endpoint, "serverless-auth").should eq ["customAuth"]
+    # An API key and an authorizer are both checks noir cannot read.
+    Access.of(endpoint).map { |clause| clause.any_of.map(&.to_s) + [clause.source] }.should eq([
+      ["unresolved", "authorizer: customAuth"],
+      ["unresolved", "private: true"],
+    ])
+    endpoint.tags.reject(&.name.in?("serverless-auth", "serverless-private")).map(&.requires).uniq!.should eq([nil])
   end
 
   it "parses serverless.json variants" do

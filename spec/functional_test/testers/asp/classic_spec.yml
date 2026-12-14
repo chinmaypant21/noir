@@ -1,0 +1,92 @@
+# Classic ASP is file-path routed, so each requestable `.asp` becomes an
+# endpoint. A page is also POST when it reads the form collection, a
+# bare `Request(...)` that could resolve to it, or the raw body.
+fixture: fixtures/asp/classic/
+counts: {techs: 1, endpoints: 13}
+endpoints:
+  # `<%@ %>` directive skipped; commented-out reads and client-side
+  # <script> are not server code, so `legacy_id` / `clientside` must not
+  # appear. `Request.QueryString ("sort")` has a space before `(`.
+  - url: "/default.asp"
+    method: "GET"
+    params:
+      - {name: "page", type: "query"}
+      - {name: "sort", type: "query"}
+  # IIS default document also answers the bare directory URL.
+  - url: "/"
+    method: "GET"
+    params:
+      - {name: "page", type: "query"}
+      - {name: "sort", type: "query"}
+  # Cookies and `HTTP_*` server variables map to their own param types;
+  # an apostrophe inside a VBScript string must not truncate the scan.
+  - url: "/login.asp"
+    method: "GET"
+    params:
+      - {name: "session", type: "cookie"}
+      - {name: "x-forwarded-for", type: "header"}
+  - url: "/login.asp"
+    method: "POST"
+    params:
+      - {name: "username", type: "form"}
+      - {name: "password", type: "form"}
+      - {name: "session", type: "cookie"}
+      - {name: "x-forwarded-for", type: "header"}
+  # Bare `Request("q")` is ambiguous, and the query string remains available
+  # on POST requests alongside form params.
+  # `Request("prefix-" & userId)` is runtime-built and must be skipped,
+  # and the `_` line continuation must not hide `page`.
+  - url: "/admin/search.asp"
+    method: "GET"
+    params:
+      - {name: "q", type: "query"}
+      - {name: "page", type: "query"}
+  - url: "/admin/search.asp"
+    method: "POST"
+    params:
+      - {name: "q", type: "form"}
+      - {name: "page", type: "query"}
+      - {name: "q", type: "query"}
+  # `Request.<collection>.Item(...)` is a valid Classic ASP collection read.
+  - url: "/item.asp"
+    method: "GET"
+    params:
+      - {name: "item", type: "query"}
+      - {name: "session", type: "cookie"}
+  - url: "/item.asp"
+    method: "POST"
+    params:
+      - {name: "csrf", type: "form"}
+      - {name: "item", type: "query"}
+      - {name: "session", type: "cookie"}
+  # The `.Item` form of ServerVariables also identifies POST-only pages.
+  - url: "/method.asp"
+    method: "GET"
+  - url: "/method.asp"
+    method: "POST"
+  # A JavaScript template literal is client code, even when it contains
+  # a string that resembles a VBScript request read.
+  - url: "/static-help.asp"
+    method: "GET"
+  # `Request.BinaryRead` feeds `JSON.parse` (json2.asp). First-level keys
+  # are json params beside the form field, including `data("token")` and
+  # `data.get("attempt")`. Nested `.customer.email`, `.set`, `.keys()`,
+  # a key named only inside a string, and a parse of `responseText` are
+  # not body keys.
+  - url: "/webhook.asp"
+    method: "GET"
+  - url: "/webhook.asp"
+    method: "POST"
+    params:
+      - {name: "coupon", type: "form"}
+      - {name: "secret", type: "json"}
+      - {name: "orderId", type: "json"}
+      - {name: "customer", type: "json"}
+      - {name: "token", type: "json"}
+      - {name: "attempt", type: "json"}
+      - {name: "paymentKey", type: "json"}
+      - {name: "status", type: "json"}
+      - {name: "accepted", type: "json"}
+      - {name: "aliased", type: "json"}
+      - {name: 'display"name', type: "json"}
+      - {name: "scoped", type: "json"}

@@ -15,6 +15,25 @@ describe "Initialize" do
   end
 end
 
+describe "NoirRunner AI analysis" do
+  it "records the AI analyzer once across repeated analysis passes" do
+    options = create_test_options
+    options["base"] = YAML::Any.new([YAML::Any.new(File.expand_path("../../functional_test/fixtures/javascript/express", __DIR__))])
+    options["ai_provider"] = YAML::Any.new("http://127.0.0.1:1/v1")
+    options["ai_model"] = YAML::Any.new("test-model")
+    options["ai_dry_run"] = YAML::Any.new(true)
+    runner = NoirRunner.new(options)
+    runner.detect
+
+    2.times do
+      runner.analyze
+      runner.techs.count("ai").should eq(1)
+    end
+  ensure
+    CodeLocator.instance.reset_files
+  end
+end
+
 # These used to run through thin `NoirRunner` wrappers that existed only so
 # the specs had something to call. They talk to the optimizer directly now —
 # same code under test, one less test-only method on the runner.
@@ -88,17 +107,16 @@ describe "HTTP method validation" do
     endpoints.find! { |endpoint| endpoint.url == "/also-valid" }.method.should eq("POST")
   end
 
-  it "converts invalid HTTP methods to GET" do
+  it "preserves syntactically valid extension methods" do
     endpoints = optimizer.optimize_endpoints([
-      Endpoint.new("/invalid-method", "INVALID"),
-      Endpoint.new("/another-invalid", "test"),
+      Endpoint.new("/extension", "INVALID"),
+      Endpoint.new("/another-extension", "test"),
     ])
 
-    endpoints.each do |endpoint|
-      if endpoint.url.includes?("invalid")
-        endpoint.method.should eq("GET")
-      end
-    end
+    endpoints.map { |endpoint| {endpoint.url, endpoint.method} }.sort!.should eq([
+      {"/another-extension", "TEST"},
+      {"/extension", "INVALID"},
+    ])
   end
 
   it "preserves all valid HTTP methods" do
@@ -157,5 +175,30 @@ describe "NoirRunner with -u" do
     plain = route_view("")
     plain.join.should contain("guard_absence")
     route_view("http://admin.h/auth").should eq(plain)
+  end
+end
+
+private def tag_names_with_format(format : String, use_taggers : String = "") : Array(String)
+  options = create_test_options
+  options["use_taggers"] = YAML::Any.new(use_taggers)
+  options["base"] = YAML::Any.new([YAML::Any.new(File.expand_path("../../functional_test/fixtures/java/spring_auth", __DIR__))])
+  options["format"] = YAML::Any.new(format)
+  runner = NoirRunner.new(options)
+  runner.detect
+  runner.analyze
+  CodeLocator.instance.reset_files
+  runner.endpoints.flat_map(&.tags).map(&.name).uniq!.sort!
+end
+
+describe "NoirRunner formats that need tags" do
+  it "runs every tagger for -f access-matrix and -f only-tag without -T" do
+    tag_names_with_format("access-matrix").should contain("auth")
+    tag_names_with_format("only-tag").should contain("auth")
+    tag_names_with_format("json").should be_empty
+  end
+
+  it "adds the auth taggers for -f access-matrix when the chosen taggers emit no guard tag" do
+    tag_names_with_format("access-matrix", "admin").should eq(["admin", "auth", "denied"])
+    tag_names_with_format("json", "admin").should eq(["admin"])
   end
 end

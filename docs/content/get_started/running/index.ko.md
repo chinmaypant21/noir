@@ -8,11 +8,9 @@ prev_page_label = "Noir 설치"
 
 +++
 
-{% mascot(mood="run") %}
-Noir를 설치했으니 프로젝트에 돌려 보고 뭘 찾는지 보자.
+{% mascot(mood="run", side="left") %}
+프로젝트 하나만 골라 봐. 첫 스캔에서 어떤 엔드포인트를 찾을지 같이 확인해 보자!
 {% end %}
-
-각 단계는 앞 단계에 이어지니 처음에는 순서대로 따라가세요.
 
 ## 스캔 실행
 
@@ -32,7 +30,7 @@ noir scan .
 
 Noir는 소스 파일을 읽고 어떤 프레임워크를 쓰는지 탐지한 뒤, 찾은 엔드포인트를 메서드, 경로, 파라미터, 헤더, 쿠키와 함께 모두 출력합니다.
 
-스크린샷에는 `-P`(시크릿을 찾는 패시브 스캔)와 `-T`(모든 태거)도 붙어 있습니다. 두 플래그는 아래 주요 플래그 정리 표에 있습니다. 둘 없이 실행하면 태그나 탐지 결과 없이 엔드포인트만 나옵니다.
+스크린샷에는 `-P`(시크릿을 찾는 패시브 스캔)와 `-T`(모든 태거)도 붙어 있습니다. 두 플래그는 아래 [주요 플래그 정리](#주요-플래그-정리) 표에 있습니다. 둘 없이 실행하면 태그나 탐지 결과 없이 엔드포인트만 나옵니다.
 
 > **v0 호환:** `noir -b ./app` 같은 v0 형식도 고치지 않고 그대로
 > 동작합니다. 플래그로 시작하는 호출은 라우터가 `scan`으로
@@ -114,16 +112,14 @@ noir scan . --exclude-techs express
 noir scan . --exclude-path "*_test.go,vendor/*,**/node_modules/**"
 ```
 
-`--only-techs`와 `--techs`는 비슷해 보이지만 하는 일이 다릅니다.
-`--only-techs`는 실행할 탐지기를 제한합니다(지정한 탐지기만 돌아서 스캔이 빨라짐).
-`--techs`는 자동 탐지 결과에 더해 분석기 집합에 기술을 *추가*합니다
-(탐지가 놓쳐도 그 분석기는 실행됨).
+`--only-techs`는 실행할 탐지기를 제한하므로 스캔이 빨라지고 지정한 기술만 탐지됩니다.
+`--techs`는 자동 탐지 결과에 기술을 *추가*하므로, 탐지가 놓쳐도 그 분석기는 실행됩니다.
 "이 기술만, 탐지되지 않아도 실행"하고 싶다면 둘을 함께 쓰세요.
 
 ## 출력 보강하기
 
 `--include`는 plain 출력에 엔드포인트별 정보를 더하고,
-`--ai-context`는 AI 감사자를 위한 리뷰 컨텍스트를 붙입니다.
+`--ai-context`는 AI 감사자용 리뷰 컨텍스트를 붙입니다.
 
 ```bash
 # 1-hop 핸들러 callee 첨부 (라우트 본문 안의 함수/메서드 호출)
@@ -181,11 +177,11 @@ noir scan . --ai-context guards,sinks
 | `--ai-key KEY`        | AI API 키 (프로세스 목록에 노출되므로 `NOIR_AI_KEY` 또는 `--ai-key-file PATH` 권장) |
 | `--diff-path <path>`  | [Diff 모드](@/usage/more_features/diff/index.ko.md)용 이전 코드 경로 |
 | `--diff-ref <ref>`    | 비교할 git 리비전 (예: `main`, `HEAD~1`; [Diff 모드](@/usage/more_features/diff/index.ko.md) 참고) |
-| `--fail-on <list>`    | diff에 `added`, `removed`, `changed`, `auth-removed` 중 하나라도 있으면 종료 코드 `3` |
+| `--fail-on <list>`    | diff에 `added`, `removed`, `changed`, `auth-removed`, `access-widened` 중 하나라도 있으면 종료 코드 `3` |
 | `--passive-scan-severity LVL` | 패시브 스캔 최소 심각도 (`critical`, `high`, `medium`, `low` 중 하나; 기본 `high`) |
 | `-d, --debug`         | 디버그 메시지 활성화 |
 | `--config-file <경로>`| YAML 설정 파일에서 기본 옵션 로드 |
-| `--concurrency <N>`   | 워커 수 (기본값: CPU 수, 4–32 범위로 제한; 또는 `NOIR_CONCURRENCY`) |
+| `--concurrency <N>`   | 워커 수 (기본값: CPU 수, 4-32 범위로 제한; 또는 `NOIR_CONCURRENCY`) |
 | `--cache-disable`     | 이번 실행에 한해 LLM 응답 캐시 비활성화 |
 | `--cache-clear`       | 실행 전에 LLM 응답 캐시 초기화 |
 | `--strict`            | 분석기가 실패했거나 건너뛴 파일이 있으면 종료 코드 2 반환 (결과 출력은 그대로) |
@@ -194,15 +190,15 @@ noir scan . --ai-context guards,sinks
 | `--no-color`          | plain 출력의 ANSI 색상 비활성화 |
 | `--no-spinner`        | 로딩 스피너 애니메이션 비활성화 |
 
-빌드 정보(Crystal / LLVM / 타깃)는 `noir version --verbose`로 확인합니다. `noir help`는 최상위 개요를, `noir help <command>`는 해당 명령어의 전체 플래그 목록을 보여줍니다.
+빌드 정보(Crystal / LLVM / 타깃)는 `noir version --verbose`로 확인합니다. `noir help`는 최상위 개요를, `noir help <command>`는 그 명령어의 전체 플래그 목록을 보여줍니다.
 
 ---
 
-시작하기는 여기까지입니다. 다음으로 볼 만한 문서:
+다음으로 볼 만한 문서:
 
-- **[CLI 명령어](@/usage/cli_commands/_index.ko.md)**: v1 서브커맨드(scan, list, cache, config, rules 등) 전체 레퍼런스
+- **[CLI 명령어](@/usage/cli_commands/_index.ko.md)**: v1 서브커맨드(scan, trace, reach, query, list, cache, config, rules 등) 전체 레퍼런스
 - **[설정](@/usage/configurations/configuration_file/index.ko.md)**: 매번 플래그를 반복하지 않도록 기본 옵션 설정
 - **[출력 형식](@/usage/output_formats/_index.ko.md)**: 모든 출력 형식 자세히 보기
 - **[Diff 모드](@/usage/more_features/diff/index.ko.md)**: 경로나 git 리비전과 공격 표면을 비교하고 `--fail-on`으로 CI 실패 조건 지정
-- **[패시브 스캔](@/usage/passive_scan/_index.ko.md)**: 하드코딩된 비밀키, 잘못된 설정 등 보안 이슈 스캔
+- **[패시브 스캔](@/usage/passive_scan/_index.ko.md)**: 하드코딩된 시크릿, 잘못된 설정 등 보안 이슈 스캔
 - **[AI 기반 분석](@/get_started/ai_power/index.ko.md)**: AI로 지원하지 않는 프레임워크의 엔드포인트 탐지

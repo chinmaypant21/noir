@@ -15,10 +15,17 @@ vscode_endpoints = [
     Param.new("email", "noir@example.com", "json"),
   ]),
   Endpoint.new("https://api.example.com/users/:userId", "PUT", [
-    Param.new("name", "updated", "form"),
+    Param.new("full name", "Jane Doe+Jr", "form"),
     Param.new("active", "true", "form"),
+    Param.new("legacy", "%FF", "form"),
     Param.new("userId", "", "path"),
   ]),
+  Endpoint.new("https://api.example.com/service", "GET", [
+    Param.new("lang", "ko", "query"),
+    Param.new("WSDL", "", "query"),
+  ]),
+  Endpoint.new("/fragment-normal", "GET"),
+  Endpoint.new("/fragment-templated", "GET"),
 ]
 
 FunctionalTester.new("fixtures/specification/http_file/vscode/", {
@@ -65,5 +72,24 @@ FunctionalTester.new("fixtures/specification/http_file/query_method/", {
   Endpoint.new("https://api.example.com/products/search", "QUERY", [
     Param.new("q", "widget", "form"),
     Param.new("limit", "10", "form"),
+  ]),
+]).perform_tests
+
+# Unquoted REST Client system variables (`{{$timestamp}}`, `{{$randomInt 5
+# 200}}`) and request-variable references are JSON body values, not a reason
+# to drop the whole body.
+FunctionalTester.new("fixtures/specification/http_file/system_vars/", {
+  :techs     => 1,
+  :endpoints => 2,
+}, [
+  Endpoint.new("/system-vars", "POST", [
+    Param.new("request_id", "", "json"),
+    Param.new("updated_at", "", "json"),
+    Param.new("price", "", "json"),
+    Param.new("address", %({"city":"Seoul"}), "json"),
+  ]),
+  Endpoint.new("/request-var", "POST", [
+    Param.new("order_id", "", "json"),
+    Param.new("note", %q(Label "shown": {{label}}), "json"),
   ]),
 ]).perform_tests

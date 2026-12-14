@@ -7,17 +7,19 @@ sort_by = "weight"
 +++
 
 {% mascot(mood="anger") %}
-뭔가 불이 났어? 아래에서 맞는 증상부터 찾아봐. 대부분 플래그 하나로 해결돼.
+어디서 막혔어? 아래에서 지금 겪는 증상부터 찾아보자. 플래그 하나만 바꿔도 해결되는 경우가 많아.
 {% end %}
 
 ## 엔드포인트가 발견되지 않음
 
-**증상:** Noir가 실행되지만 엔드포인트가 0개로 보고됩니다.
+**증상:** Noir는 실행되는데 엔드포인트가 0개로 나옵니다.
 
 - 올바른 디렉터리를 지정했는지 확인하세요: `noir scan ./your-app`
 - 프레임워크가 지원되는지 확인하세요: `noir list techs`
-- 로그의 탐지 단계를 확인하세요. 감지된 기술이 하나씩 나옵니다. `No technologies detected`가 나오면 `-t`로 프레임워크를 직접 지정하세요: `noir scan . -t rails`
+- 로그의 탐지 단계를 확인하세요. 탐지된 기술이 하나씩 나옵니다. `No technologies detected`가 나오면 `-t`로 프레임워크를 직접 지정하세요: `noir scan . -t rails`
 - 지원하지 않는 프레임워크라면 [AI 기반 분석](@/get_started/ai_power/index.ko.md)으로 엔드포인트를 찾으세요
+- 로그에 `Skipped N media/large files out of M total files`가 있는지 확인하세요. 10MB가 넘는 소스 파일과 64MB가 넘는 명세 파일(OpenAPI 등)은 건너뜁니다. `NOIR_MAX_FILE_SIZE`와 `NOIR_MAX_SPEC_FILE_SIZE`로 기준을 올리세요: `NOIR_MAX_SPEC_FILE_SIZE=128MB noir scan .`
+  (값은 `5242880` 같은 바이트 숫자나 `500K`, `5MB`, `1G` 같은 단위로 씁니다. 읽을 수 없는 값이면 기본값을 쓰고, 명세 파일 기준은 `NOIR_MAX_FILE_SIZE`보다 작아지지 않습니다)
 
 ## 스캔이 너무 오래 걸림
 
@@ -25,9 +27,13 @@ sort_by = "weight"
 
 - `--only-techs`로 지정한 탐지기만 실행하고 나머지는 건너뛰세요: `noir scan . --only-techs rails`
   (`--techs`는 다릅니다. 탐지 범위를 좁히지 않고 분석 대상에 기술을 추가합니다)
-- `--exclude-techs`로 감지됐지만 필요 없는 프레임워크의 분석기를 건너뛰세요(로그에 `(skip)`으로 표시됩니다)
+- 탐지됐지만 필요 없는 프레임워크의 분석기는 `--exclude-techs`로 건너뛰세요(로그에 `(skip)`으로 표시됩니다)
 - `--exclude-path`로 vendor·생성 코드 트리를 건너뛰세요: `--exclude-path "vendor/*,**/node_modules/**"`
 - AI 응답은 캐시되므로 같은 코드를 다시 스캔하면 더 빠릅니다
+- `NOIR_PARSE_TIMEOUT_MS`는 tree-sitter가 파일 하나를 파싱하는 시간 제한입니다(기본값 `10000`, 10초). 제한을 넘은 파일만 빠지고 스캔은 계속됩니다. 값을 줄이면 느린 파일을 더 빨리 포기하지만, 그 파일의 엔드포인트는 놓칩니다
+- `NOIR_PARSER_MAX_DEPTH`로 import를 따라가는 깊이를 제한할 수 있습니다. 설정하지 않으면 깊이 제한이 없습니다. 값을 낮추면 스캔이 빨라질 수 있지만, 더 깊은 단계에서 가져오는 엔드포인트를 놓칠 수 있습니다.
+  - Flask와 Quart에서 `0`은 시작 파일만, `1`은 직접 import한 파일까지 읽습니다.
+  - Symfony에서 `routes.yaml` → `a.yaml` → `b.yaml` 순으로 라우트를 가져온다면, `0`은 `routes.yaml`의 import를 확장하지 않고 `1`은 `a.yaml`까지만 확장합니다. Noir는 중첩된 YAML 파일을 먼저 읽은 뒤 import를 확장할 때 이 제한을 적용합니다. 이 설정은 파일 탐색이나 PHP 컨트롤러 스캔 범위를 제한하지 않습니다.
 
 ## AI 제공업체 연결 오류
 
@@ -45,6 +51,14 @@ sort_by = "weight"
 - 느린 로컬 모델이 실제로 더 오래 걸린다면 `NOIR_AI_TIMEOUT`을 늘리고, 대신 번들을 작게 보내려면 `--ai-max-token`을 낮추세요
 - 요청 한도 초과(HTTP 429)와 일시적인 게이트웨이 오류(502, 503 등)는 백오프를 두고 재시도하며, 최대 3번까지 시도합니다. 경고가 계속되면 `--concurrency`를 낮추거나 `--ai-max-requests`로 요청 수를 제한하세요
 - 모델이 생성하는 동안 유휴 연결을 끊는 프록시나 게이트웨이가 있다면 `--ai-stream`을 추가하세요(OpenAI 호환 제공업체)
+
+## 스캔이 메모리를 너무 많이 씀
+
+**증상:** 큰 저장소를 스캔하면 Noir가 메모리를 많이 씁니다.
+
+- 분석기들은 파일 내용 캐시를 같이 쓰고, 캐시 크기는 기본 512MB로 제한됩니다. `NOIR_CONTENT_CACHE_MAX_MB`(MB 단위)로 줄이세요: `NOIR_CONTENT_CACHE_MAX_MB=128 noir scan .`
+- `NOIR_CONTENT_CACHE_MAX_MB=0`이나 `NOIR_CONTENT_CACHE_DISABLE=true`로 캐시를 끌 수 있습니다. 그러면 파일을 매번 디스크에서 읽습니다
+- 캐시를 줄이면 메모리는 덜 쓰지만 스캔이 느려질 수 있습니다
 
 ## Docker 권한 문제
 
@@ -64,4 +78,4 @@ sort_by = "weight"
 ## 더 도움이 필요하다면
 
 - [GitHub 이슈](https://github.com/owasp-noir/noir/issues)를 열어주세요
-- [연락처](@/resources/contact/index.ko.md) 페이지에서 팀에 연락하는 다른 방법을 확인하세요
+- [팀에 연락하는 다른 방법](@/contributing/contributors/index.ko.md#연락하기)을 확인하세요

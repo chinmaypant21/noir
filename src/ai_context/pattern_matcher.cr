@@ -11,6 +11,8 @@ module NoirAIContext
     # compacted or truncated.
     MAX_LABEL_CHARS = 64
 
+    HASH_FETCH_CALLEE = /(?:\A|[.:])(?:params|ENV|options|opts|config|settings|preferences|prefs|attributes|attrs|args|kwargs|hash|session)\.fetch\z/
+
     extend self
 
     def detect_from_patterns(name : String,
@@ -58,6 +60,26 @@ module NoirAIContext
       )
     end
 
+    def detect_body_line_pattern(pattern : PatternDefinition,
+                                 code_line : String,
+                                 context_snippet : String?,
+                                 path : String,
+                                 line : Int32) : AIContextEntry?
+      return if suppress_pattern_detection?(pattern.kind, "", context_snippet || code_line)
+      return unless evidence_name = snippet_match_text(code_line, pattern.source_patterns)
+
+      AIContextEntry.new(
+        pattern.kind,
+        evidence_name,
+        source: "callee",
+        description: pattern.description,
+        path: path,
+        line: line,
+        confidence: pattern.confidence - 12,
+        snippet: context_snippet || code_line
+      )
+    end
+
     def matches_any?(name : String, patterns : Array(Regex)) : Bool
       patterns.any? { |pattern| name.matches?(pattern) }
     end
@@ -72,14 +94,16 @@ module NoirAIContext
         return true if name.matches?(/\b(URL\.Query|QueryParam|request\.query|req\.query|query_params|searchParams)\b/i)
         return true if snippet && snippet.matches?(/\b(URL\.Query\(\)\.Get|QueryParam\(|request\.query\.|req\.query\.|searchParams\.get)\b/i)
       when "template_render"
-        return true if name.matches?(/(?:^|\.)template\.(?:find|findAll|findById|count|save|insert|update|delete|remove)\b/i)
         return false unless snippet
         return true if snippet.matches?(/\brender\s+(json|plain|xml|body|status):/i)
         return true if snippet.matches?(/\brespond(Text|Bytes|File|Json|Redirect)\b/)
       when "outbound_http"
+        # Ruby `params.fetch(:q)` / `ENV.fetch("X")` read a hash.
+        return true if name.matches?(HASH_FETCH_CALLEE)
+        return true if name.ends_with?(".fetch") && snippet && snippet.includes?("#{name}(:")
         return true if name.starts_with?("request.")
         return true if name == "request"
-        return true if name.matches?(/(?:^|\.)(?:client|databaseClient)\.(?:query|insert|select|execute|sql|bind)\b/i)
+        return true if name.matches?(CLIENT_RECORD_CALL)
       when "crypto_weak"
         # Weak hash primitives are common for non-security uses (cache
         # keys, ETags, file fingerprints). Only flag when the snippet

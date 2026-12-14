@@ -5,6 +5,35 @@ require "../../../src/models/endpoint"
 require "../../../src/miniparsers/js_route_extractor"
 
 describe Noir::JSRouteExtractor do
+  describe "definition_body" do
+    it "reads past a plain return type to the body" do
+      src = "export function f(socket: Socket): void {\n  socket.on(\"a\", () => {});\n}\n"
+      Noir::JSRouteExtractor.definition_body(src, 1).should contain("socket.on(\"a\"")
+      src = "function g(x): string[] {\n  return [x];\n}\n"
+      Noir::JSRouteExtractor.definition_body(src, 1).strip.should eq("return [x];")
+    end
+
+    it "still skips the braces of an object return type" do
+      src = "function v(ctx): Promise<{ a: A }> {\n  return run(ctx);\n}\n"
+      Noir::JSRouteExtractor.definition_body(src, 1).strip.should eq("return run(ctx);")
+    end
+  end
+
+  describe "definition_body" do
+    it "keeps a concise arrow handler to its own line when no semicolon ends it" do
+      src = "router.get('/', (req, res) => res.json(db.things))\n\nrouter.post('/', (req, res, next) => {\n  if (!req.user) return res.status(401).end()\n  next()\n})\n"
+      Noir::JSRouteExtractor.definition_body(src, 1).should eq("router.get('/', (req, res) => res.json(db.things))")
+      Noir::JSRouteExtractor.definition_body(src, 3).should contain("res.status(401)")
+    end
+
+    it "still follows a curried arrow onto the next line, and a function after an arrow argument" do
+      src = "export const verify = (opts) =>\n  async (req, res, next) => {\n    next()\n  }\n"
+      Noir::JSRouteExtractor.definition_body(src, 1).strip.should eq("next()")
+      src = "app.use(wrap((x) => x), function (req, res) {\n  res.send(1)\n})\n"
+      Noir::JSRouteExtractor.definition_body(src, 1).strip.should eq("res.send(1)")
+    end
+  end
+
   describe "propagate_mount_prefixes" do
     it "expands a self-mount and an a -> b -> a cycle at most once" do
       edges = [
@@ -106,6 +135,27 @@ describe Noir::JSRouteExtractor do
       endpoint.params.any? { |p| p.name == "file" && p.param_type == "form" }.should be_true
       endpoint.params.any? { |p| p.name == "description" && p.param_type == "form" }.should be_true
     end
+
+    it "reads a local bound to the request body" do
+      handler = "{ const body = req.body || {}; const data = ctx.request.body; const { email } = data; f(body.title, body['slug']); }"
+      endpoint = Endpoint.new("/test", "POST")
+      Noir::JSRouteExtractor.extract_body_params(handler, endpoint)
+      endpoint.params.map { |p| {p.name, p.param_type} }.sort!.should eq([{"email", "json"}, {"slug", "json"}, {"title", "json"}])
+    end
+
+    it "does not alias a member of the body or Koa's response body" do
+      handler = "{ const user = req.body.user; const out = ctx.body; f(user.name, out.id); }"
+      endpoint = Endpoint.new("/test", "POST")
+      Noir::JSRouteExtractor.extract_body_params(handler, endpoint)
+      endpoint.params.map(&.name).should eq(["user"])
+    end
+
+    it "reads Hono json/parseBody locals and type arguments" do
+      handler = "{ const body = await c.req.json<{ a: string }>(); const form = await c.req.parseBody({ all: true }); const { n } = await c.req.json<T>(); f(body.a, form['avatar'], n); }"
+      endpoint = Endpoint.new("/test", "POST")
+      Noir::JSRouteExtractor.extract_body_params(handler, endpoint)
+      endpoint.params.map { |p| {p.name, p.param_type} }.sort!.should eq([{"a", "json"}, {"avatar", "form"}, {"n", "json"}])
+    end
   end
 
   describe "extract_query_params" do
@@ -136,6 +186,13 @@ describe Noir::JSRouteExtractor do
       endpoint = Endpoint.new("/test", "GET")
       Noir::JSRouteExtractor.extract_query_params(handler, endpoint)
       endpoint.params.any? { |p| p.name == "tag" && p.param_type == "query" }.should be_true
+    end
+
+    it "reads Hono's whole-query object, not a single-key read" do
+      handler = "{ const { page } = c.req.query(); const q = c.req.query(); const s = c.req.query('s'); f(q.limit, s.length); }"
+      endpoint = Endpoint.new("/test", "GET")
+      Noir::JSRouteExtractor.extract_query_params(handler, endpoint)
+      endpoint.params.map(&.name).sort!.should eq(["limit", "page", "s"])
     end
   end
 
@@ -417,6 +474,22 @@ describe Noir::JSRouteExtractor do
       end
     end
 
+    it "extracts a file whose only routes carry TypeScript type arguments" do
+      # No `.get(` anywhere: the prefilter must still admit `.get<`.
+      content = <<-TS
+        import Fastify from 'fastify';
+        const app = Fastify();
+        app.get<{ Querystring: { q: string } }>('/typed', async () => 1);
+        TS
+      file = File.tempfile("typed", ".ts", &.print(content))
+      begin
+        routes = Noir::JSRouteExtractor.extract_routes(file.path, content)
+        routes.map { |r| "#{r.method} #{r.url}" }.should eq(["GET /typed"])
+      ensure
+        file.delete
+      end
+    end
+
     it "extracts HTTP QUERY routes in express source" do
       content = <<-JS
         const express = require("express");
@@ -432,6 +505,25 @@ describe Noir::JSRouteExtractor do
         routes.any? { |r| r.url == "/search" && r.method == "QUERY" }.should be_true
         routes.any? { |r| r.url == "/items" && r.method == "QUERY" }.should be_true
         routes.any? { |r| r.url == "/filter" && r.method == "QUERY" }.should be_true
+      ensure
+        file.delete
+      end
+    end
+
+    it "writes a RegExp literal route as its pattern, kind regex, and a plain one as its path" do
+      content = <<-'JS'
+        const express = require("express");
+        const app = express();
+        const router = express.Router();
+        router.get(/^\/(?:(_\w+))\/(?:(\d+))$/i, (req, res) => res.json({}));
+        router.get(/.*fly$/, (req, res) => res.json({}));
+        router.get(/^\/health$/, (req, res) => res.json({}));
+        app.use("/api", router);
+        JS
+      file = File.tempfile("app", ".js", &.print(content))
+      begin
+        routes = Noir::JSRouteExtractor.extract_routes(file.path, content)
+        routes.map { |r| {r.url, r.kind} }.sort!.should eq([{"/api/(?:(_\\w+))/(?:(\\d+))", "regex"}, {"/api/.*fly", "regex"}, {"/api/health", ""}])
       ensure
         file.delete
       end
@@ -1174,6 +1266,29 @@ describe Noir::JSRouteExtractor do
       ensure
         file.delete
       end
+    end
+  end
+
+  describe "string_constants" do
+    it "reads object-literal members as NAME.key" do
+      constants = Noir::JSRouteExtractor.string_constants(%(const prefix = '/x';\nexport const routes = Object.freeze({ prefix, v: `${prefix}/v`, n: { d: '/d' } });\n))
+      constants["routes.prefix"].should eq("/x")
+      constants["routes.v"].should eq("/x/v")
+      constants.has_key?("routes.n").should be_false
+    end
+
+    it "stays linear on many unclosed object literals" do
+      timed = ->(n : Int32) do
+        source = "const a = { x: `${y}`,\n" * n
+        started = Time.instant
+        Noir::JSRouteExtractor.string_constants(source)
+        Time.instant - started
+      end
+      timed.call(500)
+      small = timed.call(2_000)
+      large = timed.call(16_000)
+      # 8x the input: quadratic would be ~64x.
+      (large / small).should be < 24
     end
   end
 end

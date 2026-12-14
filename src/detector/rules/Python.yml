@@ -1,0 +1,620 @@
+Aiohttp:
+  key: python_aiohttp
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: aiohttp
+      - any:
+          - regex: '(?m)^\s*from\s+aiohttp\s+import\s+(?:\([^)]*|[^\n#]*)\bweb\b'
+          - regex: '(?m)^\s*(?:from\s+aiohttp\.web(?:\.[\w.]+)?\s+import\b|import\s+(?:[\w.]+\s*,\s*)*aiohttp\.web\b)'
+          - all:
+              - regex: '(?m)^\s*import\s+(?:[\w.]+\s*,\s*)*aiohttp\b'
+              - regex: '\b(?:aiohttp\.)?web\.(?:Application|RouteTableDef|run_app|TCPSite|AppRunner)\b'
+  examples:
+    match:
+      - {path: app.py, content: "from aiohttp import web"}
+      - {path: app.py, content: "from aiohttp.web import Application"}
+      - {path: app.py, content: "import aiohttp.web"}
+      - {path: app.py, content: "import aiohttp\napp = aiohttp.web.Application()"}
+    no_match:
+      - {path: client.py, content: "import aiohttp\nasync with aiohttp.ClientSession() as s:\n    pass"}
+      - {path: app.js, content: "from aiohttp import web"}
+      - {path: app.py, content: "from flask import Flask"}
+
+AwsLambdaPowertools:
+  key: python_aws_lambda_powertools
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: 'aws_lambda_powertools'
+      - regex: '(?ms)^\s*(?:from\s+aws_lambda_powertools\.event_handler(?:\.[\w.]+)?\s+import\b|import\s+aws_lambda_powertools\.event_handler\b)'
+      - regex:
+          - '\b(?:APIGateway(?:Rest|Http)Resolver|ALBResolver|LambdaFunctionUrlResolver|VPCLattice(?:V2)?Resolver|BedrockAgentResolver)\b'
+          - '(?ms)^\s*from\s+aws_lambda_powertools\.event_handler(?:\.api_gateway|\.router)?\s+import\s*(?:\([^)]*|[^\n]*)\bRouter\b'
+  examples:
+    match:
+      - {path: 'app.py', content: "from aws_lambda_powertools.event_handler import APIGatewayRestResolver"}
+      - {path: 'routes/todos.py', content: "from aws_lambda_powertools.event_handler.api_gateway import Router"}
+      - path: 'app.py'
+        content: |-
+          from aws_lambda_powertools.event_handler import (
+              ALBResolver,
+              Response,
+          )
+      - path: 'app.py'
+        content: |-
+          from aws_lambda_powertools.event_handler import (
+              Response,
+              Router,
+          )
+    no_match:
+      - {path: 'app.py', content: "from aws_lambda_powertools import Logger, Tracer"}
+      - {path: 'app.py', content: "from aws_lambda_powertools.event_handler import AppSyncResolver"}
+      - {path: 'app.py', content: "from aws_lambda_powertools.event_handler.appsync import Router"}
+      - {path: 'app.txt', content: "from aws_lambda_powertools.event_handler import APIGatewayRestResolver"}
+
+Bottle:
+  key: python_bottle
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: bottle
+      - any:
+          - regex: '(^|\n)\s*from\s+bottle\s+import\s+'
+          - regex: '(^|\n)\s*import\s+bottle(\s|,|$)'
+  examples:
+    match:
+      - {path: app.py, content: "from bottle import route, run"}
+      - {path: app.py, content: "import bottle"}
+    no_match:
+      - {path: app.py, content: "import bottleneck"}
+      - {path: requirements.txt, content: "from bottle import route"}
+
+Chalice:
+  key: python_chalice
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: 'chalice'
+      - regex: '(?ms)^\s*(?:from\s+chalice(?:\.[\w.]+)?\s+import\b|import\s+chalice\b)'
+  examples:
+    match:
+      - path: 'app.py'
+        content: |-
+          from chalice import Chalice
+          app = Chalice(app_name='x')
+      - {path: 'chalicelib/api.py', content: "from chalice import Blueprint"}
+      - {path: 'app.py', content: "import chalice"}
+    no_match:
+      - path: 'app.py'
+        content: |-
+          # ported from chalice import style
+          import flask
+      - {path: 'app.txt', content: "from chalice import Chalice"}
+
+CherryPy:
+  key: python_cherrypy
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: cherrypy
+      - any:
+          - regex: '(^|\n)\s*from\s+cherrypy(\.|\s+import\s+)'
+          - regex: '(^|\n)\s*import\s+cherrypy(\s|,|\.|$)'
+  examples:
+    match:
+      - {path: app.py, content: "import cherrypy"}
+      - {path: app.py, content: "from cherrypy import expose"}
+      - {path: app.py, content: "import cherrypy, sys"}
+    no_match:
+      - {path: app.py, content: "from flask import Flask"}
+      - {path: app.txt, content: "import cherrypy"}
+
+Cli:
+  key: python_cli
+  files: {extensions: [.py]}
+  match:
+    regex:
+      - '(?m)^\s*(?:import|from)\s+(?:argparse|click|typer|fire|docopt|getopt|cleo)\b'
+      - '(?m)^\s*(?:from\s+absl\s+import\s+(?:\([^)]*|[^\n#]*)\b(?:app|flags)\b|(?:from|import)\s+absl\.(?:app|flags)\b)'
+  examples:
+    match:
+      - {path: 'app.py', content: "from argparse import ArgumentParser"}
+      - {path: 'app.py', content: "from absl import app, flags"}
+    no_match:
+      - {path: 'app.py', content: "# import argparse"}
+      - {path: 'app.py', content: "from absl import logging"}
+      - {path: 'test_app.py', content: "from absl.testing import absltest"}
+
+Connexion:
+  key: python_connexion
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: connexion
+      - any:
+          - regex: '(^|\n)\s*import\s+(?:[\w.]+\s*,\s*)*connexion(\s|,|\.|$)'
+          - regex: '(^|\n)\s*from\s+connexion(\.\w+)*\s+import\s+'
+  examples:
+    match:
+      - {path: app.py, content: "import connexion\napp = connexion.App(__name__)"}
+      - {path: app.py, content: "from connexion import FlaskApp"}
+      - {path: app.py, content: "import os, connexion"}
+      - {path: app.py, content: "from connexion.resolver import RestyResolver"}
+    no_match:
+      - {path: app.py, content: "# import connexion"}
+      - {path: app.py, content: "import connexion_utils"}
+      - {path: app.txt, content: "import connexion"}
+
+Django:
+  key: python_django
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: [django, rest_framework]
+      - any:
+          - regex: '(?m)^\s*from\s+django(?:\.[\w.]+)?\s+import\b'
+          - regex: '(?m)^\s*import\s+django(\s|,|$)'
+          - regex: '(?m)^\s*from\s+rest_framework[\s.]'
+          - regex: '(?m)^\s*import\s+rest_framework(\s|,|\.|$)'
+  examples:
+    match:
+      - {path: settings.py, content: "from django.apps import AppConfig"}
+      - {path: views.py, content: "from django import http"}
+      - {path: manage.py, content: "import django"}
+      - {path: urls.py, content: "from rest_framework.routers import DefaultRouter"}
+      - {path: views.py, content: "from rest_framework import viewsets"}
+      - {path: views.py, content: "import rest_framework"}
+    no_match:
+      - {path: views.py, content: "from rest_framework_ext import helpers"}
+      - {path: app.py, content: "from flask import Flask"}
+
+DjangoNinja:
+  key: python_django_ninja
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: ninja
+      - any:
+          - regex: '(?m)^\s*(?:from\s+ninja\.(?:security|errors|pagination|responses|files|params|router|schema|openapi|testing|types)(?:\.[\w.]+)?\s+import\b|import\s+(?:[\w.]+\s*,\s*)*ninja\.(?:security|errors|pagination|responses|files|params|router|schema|openapi)\b)'
+          - all:
+              - regex: '(?m)^\s*(?:from\s+ninja\s+import\b|import\s+(?:[\w.]+\s*,\s*)*ninja(?:\s|,|$))'
+              - regex: '\b(?:NinjaAPI|Router|Schema|UploadedFile|PatchDict|Form|File|Query|Path|Header|Cookie|Swagger|Redoc)\b'
+  examples:
+    match:
+      - {path: api.py, content: "from ninja import NinjaAPI, Router"}
+      - {path: api.py, content: "from ninja.security import HttpBearer"}
+      - {path: api.py, content: "import ninja\napi = ninja.NinjaAPI()"}
+      - {path: api.py, content: "import ninja.security"}
+    no_match:
+      - {path: setup.py, content: "from ninja import BIN_DIR"}
+      - {path: build.py, content: "import ninja\nprint(ninja.BIN_DIR)"}
+      - {path: api.py, content: "from ninja_extra import api_controller"}
+      - {path: ninja.txt, content: "from ninja import NinjaAPI"}
+      - {path: views.py, content: "from django.http import JsonResponse"}
+
+Falcon:
+  key: python_falcon
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: falcon
+      - any:
+          - regex: '(^|\n)\s*from\s+falcon(\.|\s+import\s+)'
+          - regex: '(^|\n)\s*import\s+falcon(\s|,|$|\.)'
+  examples:
+    match:
+      - {path: app.py, content: "import falcon"}
+      - {path: app.py, content: "from falcon import App"}
+      - {path: app.py, content: "from falcon.asgi import App"}
+      - {path: app.py, content: "import falcon.asgi"}
+    no_match:
+      - {path: app.py, content: "from flask import Flask"}
+      - {path: app.js, content: "import falcon"}
+
+FastAPI:
+  key: python_fastapi
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: fastapi
+      - regex: '(?m)^\s*(?:from\s+fastapi(?:\.[\w.]+)?\s+import\b|import\s+(?:[\w.]+\s*,\s*)*fastapi(?:\.[\w.]+)?\b)'
+  examples:
+    match:
+      - {path: settings.py, content: "from fastapi import FastAPI"}
+      - {path: settings.py, content: "import fastapi"}
+    no_match:
+      - {path: settings.py, content: "# migrated from fastapi to flask"}
+      - {path: settings.py, content: "from fastapi_users import FastAPIUsers"}
+
+FastHTML:
+  key: python_fasthtml
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: 'fasthtml'
+      - regex: '(?ms)^\s*(?:from\s+fasthtml(?:\.[\w.]+)?\s+import\b|import\s+fasthtml\b)'
+  examples:
+    match:
+      - path: 'main.py'
+        content: |-
+          from fasthtml.common import *
+          app, rt = fast_app()
+      - {path: 'app.py', content: "from fasthtml import FastHTML"}
+      - {path: 'app.py', content: "import fasthtml"}
+    no_match:
+      - path: 'app.py'
+        content: |-
+          # ported from fasthtml
+          from starlette.applications import Starlette
+      - {path: 'main.txt', content: "from fasthtml.common import *"}
+
+FastMCP:
+  key: python_fastmcp
+  files: {extensions: [.py]}
+  match:
+    any:
+      - all:
+          - contains: 'fastmcp'
+          - regex: '(?m)^\s*(?:from\s+(?:fastmcp|mcp\.server\.fastmcp)(?:\.[\w.]+)?\s+import\b|import[ \t]+(?:fastmcp|mcp\.server\.fastmcp)\b)'
+      - all:
+          - contains: 'FastMCP'
+          - any:
+              - regex: '(?m)^[ \t]*from[ \t]+mcp\.server[ \t]+import[ \t]*(?:\(\s*(?:#[^\n]*\n\s*|\w+(?:[ \t]+as[ \t]+\w+)?\s*,\s*)*|(?:\w+(?:[ \t]+as[ \t]+\w+)?[ \t]*,[ \t]*)*)FastMCP\b'
+              - all:
+                  - regex: '(?m)^[ \t]*import[ \t]+mcp\.server[ \t]*(?:[,;#]|\r?$)'
+                  - regex: '(?m)^[^#\n]*(?<![\w.])mcp\.server\.FastMCP[ \t]*\('
+              - all:
+                  - regex: '(?m)^[ \t]*from[ \t]+mcp[ \t]+import[ \t]*(?:\(\s*)?(?:[^#)\n]*,\s*)?server\b'
+                  - regex: '(?m)^[^#\n]*(?<![\w.])server\.FastMCP[ \t]*\('
+  examples:
+    match:
+      - path: 'server.py'
+        content: |-
+          from fastmcp import FastMCP
+          mcp = FastMCP("demo")
+      - {path: 'auth.py', content: "from fastmcp.server.auth.providers.jwt import JWTVerifier"}
+      - {path: 'server.py', content: "from mcp.server.fastmcp import FastMCP"}
+      - {path: 'server.py', content: "from mcp.server import FastMCP"}
+      - {path: 'server.py', content: "from mcp.server import (\n    Context,  # Used in handlers\n    FastMCP as MCP,\n)"}
+      - {path: 'server.py', content: "import mcp.server\napp = mcp.server.FastMCP('qualified')"}
+      - {path: 'server.py', content: "from mcp import server\napp = server.FastMCP('module')"}
+      - {path: 'server.py', content: "import fastmcp"}
+    no_match:
+      - path: 'app.py'
+        content: |-
+          # a fastmcp server lives elsewhere
+          from starlette.applications import Starlette
+      - {path: 'server.txt', content: "from fastmcp import FastMCP"}
+      - {path: 'server.py', content: "from mcp.server import Server"}
+      - {path: 'server.py', content: "from mcp.server import Server as FastMCP"}
+      - {path: 'server.py', content: "import mcp.server\napp = mcp.server.Server('low-level')"}
+      - {path: 'server.py', content: "from mcp import server\napp = server.Server('low-level')"}
+
+MCP:
+  key: python_mcp
+  files: {extensions: [.py]}
+  match:
+    any:
+      - regex: '(?m)^\s*from[ \t]+mcp\.server(?:\.(?!fastmcp\b)[\w.]+)?[ \t]+import\b'
+      - regex: '(?m)^\s*import[ \t]+mcp\.server(?:\.(?!fastmcp\b)[\w.]+)?(?:[ \t,]|$)'
+      - all:
+          - regex: '(?m)^\s*(?:from[ \t]+mcp(?:\.types)?[ \t]+import[ \t]*(?:\([^)]*\b(?:Tool|types)\b|[^\n#]*\b(?:Tool|types)\b)|import[ \t]+mcp\.types\b)'
+          - regex: '\b(?:inputSchema|input_schema)\s*='
+  examples:
+    match:
+      - {path: 'server.py', content: 'from mcp.server.mcpserver import MCPServer'}
+      - {path: 'server.py', content: 'from mcp.server import MCPServer'}
+      - {path: 'tools.py', content: 'from mcp.server.mcpserver import Context'}
+      - {path: 'tools.py', content: 'from mcp.server.context import ServerRequestContext'}
+      - {path: 'server.py', content: 'from mcp.server.lowlevel import Server'}
+      - {path: 'server.py', content: "from mcp.server import (\n    Server as LowLevelServer,\n)"}
+      - {path: 'server.py', content: "import mcp.types as types\nentry = types.Tool(name='x', input_schema={})"}
+      - {path: 'server.py', content: "from mcp import Tool\nentry = Tool(name='x', inputSchema={})"}
+    no_match:
+      - {path: 'client.py', content: "from mcp import ClientSession, types\nfrom mcp.client import Client"}
+      - {path: 'client.py', content: 'import mcp.client'}
+      - {path: 'server.py', content: 'from mcp.server.fastmcp import FastMCP'}
+      - {path: 'unrelated.py', content: "from another_sdk import Tool\nentry = Tool(name='x', input_schema={})"}
+      - {path: 'server.txt', content: 'from mcp.server.mcpserver import MCPServer'}
+
+Flask:
+  key: python_flask
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: flask
+      - any:
+          - regex: '(?m)^\s*from\s+flask(?:\.[\w.]+)?\s+import\b'
+          - regex: '(?m)^\s*import\s+flask(\s|,|$)'
+          - regex: '(?m)^\s*(?:from|import)\s+flask_appbuilder\b'
+  examples:
+    match:
+      - {path: app.py, content: "from flask import Flask"}
+      - {path: views.py, content: "from flask.views import MethodView"}
+      - {path: app.py, content: "from flask_appbuilder.api import expose"}
+    no_match:
+      - {path: app.py, content: "# unrelated framework"}
+
+Frappe:
+  key: python_frappe
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: 'frappe'
+      - regex: '(?ms)^\s*(?:from\s+frappe(?:\.[\w.]+)?\s+import\b|import\s+frappe\b)'
+  examples:
+    match:
+      - {path: 'library_app/api.py', content: "import frappe"}
+      - {path: 'book.py', content: "from frappe.model.document import Document"}
+    no_match:
+      - path: 'app.py'
+        content: |-
+          # ported from frappe import helpers
+          import flask
+      - {path: 'api.txt', content: "import frappe"}
+
+Graphene:
+  key: python_graphene
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: 'graphene'
+      - regex: '(?ms)^\s*(?:from\s+graphene(?:_\w+)?(?:\.[\w.]+)?\s+import\b|import\s+graphene(?:_\w+)?\b)'
+  examples:
+    match:
+      - path: 'schema.py'
+        content: |-
+          import graphene
+
+          class Query(graphene.ObjectType): ...
+      - {path: 'urls.py', content: "from graphene_django.views import GraphQLView"}
+    no_match:
+      - path: 'app.py'
+        content: |-
+          # graphene sheets
+          import flask
+      - {path: 'schema.txt', content: "import graphene"}
+
+HttpServer:
+  key: python_http_server
+  files: {extensions: [.py]}
+  match:
+    any:
+      - regex: '(?:^|\n)[ \t\x{FEFF}]*(?:from[ \t]+http\.server[ \t]+import\b|import[ \t]+(?:[\w.]+[ \t]*,[ \t]*)*http\.server\b|from[ \t]+http[ \t]+import[ \t]+(?:[\w,][\w, \t]*[ \t,])?server\b)'
+      - regex: '\bclass\s+\w+\s*\(\s*(?:[\w.]+\s*,\s*)*(?:[\w.]+\.)?(?:Base|Simple|CGI)HTTPRequestHandler\s*[,)]'
+  examples:
+    match:
+      - {path: server.py, content: "from http.server import BaseHTTPRequestHandler, HTTPServer"}
+      - path: h.py
+        content: |-
+          import http.server
+          server = http.server.HTTPServer(('', 8080), Handler)
+      - path: handler.py
+        content: |-
+          class MyHandler(BaseHTTPRequestHandler):
+              def do_GET(self): pass
+      - {path: static.py, content: "from http.server import SimpleHTTPRequestHandler"}
+      - path: s.py
+        content: |
+          import socketserver, http.server
+      - {path: s.py, content: "\uFEFFimport http.server\n"}
+      - path: handler.py
+        content: |-
+          class Handler(ThreadingMixIn, BaseHTTPRequestHandler):
+              pass
+      - path: s.py
+        content: |-
+          from http import server
+          server.HTTPServer(('', 0), H)
+    no_match:
+      - {path: requirements.txt, content: "http.server"}
+      - {path: other.py, content: "print('hello')"}
+      - path: util.py
+        content: |-
+          """Utilities.
+
+          To preview the generated docs locally run:
+
+              python -m http.server 8000
+          """
+
+          def add(a, b):
+              return a + b
+      - path: main.py
+        content: |-
+          import tornado.web
+          from tornado.httpserver import HTTPServer
+
+          server = HTTPServer(tornado.web.Application([]))
+
+Litestar:
+  key: python_litestar
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: litestar
+      - regex: '(?m)^\s*(?:from\s+litestar(?:\.[\w.]+)?\s+import\b|import\s+(?:[\w.]+\s*,\s*)*litestar(?:\.[\w.]+)?\b)'
+  examples:
+    match:
+      - {path: app.py, content: "from litestar import Litestar, get"}
+      - {path: app.py, content: "import litestar"}
+    no_match:
+      - {path: app.py, content: "from fastapi import FastAPI"}
+      - {path: app.py, content: "# migrated from litestar"}
+      - {path: app.txt, content: "from litestar import Litestar"}
+
+Masonite:
+  key: python_masonite
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: masonite
+      - any:
+          - regex: '(^|\n)\s*from\s+masonite(\.|\s+import\s+)'
+          - regex: '(^|\n)\s*import\s+masonite(\s|,|\.|$)'
+  examples:
+    match:
+      - {path: routes/web.py, content: "from masonite.routes import Route"}
+      - {path: app/controllers/WelcomeController.py, content: "from masonite.controllers import Controller"}
+      - {path: Kernel.py, content: "import masonite.foundation"}
+    no_match:
+      - {path: app.py, content: "from flask import Flask"}
+      - {path: routes/web.txt, content: "from masonite.routes import Route"}
+
+Odoo:
+  key: python_odoo
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains:
+          - 'odoo'
+          - 'openerp'
+      - regex: '(?ms)^\s*(?:from\s+(?:odoo|openerp)(?:\.[\w.]+)?\s+import\b|import\s+(?:odoo|openerp)\b)'
+  examples:
+    match:
+      - {path: 'controllers/main.py', content: "from odoo import http"}
+      - {path: 'controllers/rpc.py', content: "from odoo.http import Controller, route"}
+      - {path: 'controllers/main.py', content: "from odoo.addons.website.controllers.main import Website"}
+      - {path: 'controllers.py', content: "from openerp import http"}
+    no_match:
+      - path: 'app.py'
+        content: |-
+          # migrated from odoo import scripts
+          import flask
+      - {path: 'main.txt', content: "from odoo import http"}
+
+Pyramid:
+  key: python_pyramid
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: pyramid
+      - any:
+          - regex: '(^|\n)\s*from\s+pyramid(\.|\s+import\s+)'
+          - regex: '(^|\n)\s*import\s+pyramid(\s|,|\.|$)'
+  examples:
+    match:
+      - {path: app.py, content: "from pyramid.config import Configurator"}
+      - {path: app.py, content: "from pyramid.view import view_config"}
+      - {path: app.py, content: "import pyramid"}
+    no_match:
+      - {path: app.py, content: "from flask import Flask"}
+      - {path: app.txt, content: "from pyramid.config import Configurator"}
+
+Quart:
+  key: python_quart
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: quart
+      - any:
+          - regex: '(^|\n)\s*from\s+quart(\.[A-Za-z_][A-Za-z0-9_]*)?\s+import\s+'
+          - regex: '(^|\n)\s*import\s+quart(\s|,|$)'
+  examples:
+    match:
+      - {path: app.py, content: "from quart import Quart"}
+      - {path: app.py, content: "from quart.views import MethodView"}
+      - {path: app.py, content: "import quart"}
+    no_match:
+      - {path: app.py, content: "import quartz"}
+      - {path: requirements.txt, content: "from quart import Quart"}
+
+Robyn:
+  key: python_robyn
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: robyn
+      - regex: '(?m)^\s*(?:from\s+robyn(?:\.[\w.]+)?\s+import\b|import\s+(?:[\w.]+\s*,\s*)*robyn(?:\.[\w.]+)?\b)'
+  examples:
+    match:
+      - {path: app.py, content: "from robyn import Robyn"}
+      - {path: app.py, content: "import robyn"}
+    no_match:
+      - {path: requirements.txt, content: "robyn==0.60.0"}
+      - {path: app.py, content: "# benchmark from robyn"}
+      - {path: app.py, content: "from flask import Flask"}
+
+Sanic:
+  key: python_sanic
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: sanic
+      - regex: '(?m)^\s*(?:from\s+sanic(?:\.[\w.]+)?\s+import\b|import\s+(?:[\w.]+\s*,\s*)*sanic(?:\.[\w.]+)?\b)'
+  examples:
+    match:
+      - {path: app.py, content: "from sanic import Sanic"}
+      - {path: app.py, content: "import sanic"}
+    no_match:
+      - {path: app.py, content: "# from sanic import Sanic"}
+      - {path: app.py, content: "from sanic_ext import Extend"}
+
+Starlette:
+  key: python_starlette
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: starlette
+      - regex: '(?m)^\s*(?:from\s+starlette(?:\.[\w.]+)?\s+import\b|import\s+(?:[\w.]+\s*,\s*)*starlette(?:\.[\w.]+)?\b)'
+  examples:
+    match:
+      - {path: app.py, content: "from starlette.applications import Starlette"}
+      - {path: app.py, content: "import starlette"}
+    no_match:
+      - {path: app.py, content: "from fastapi import FastAPI"}
+      - {path: app.py, content: "from starlette_exporter import PrometheusMiddleware"}
+      - {path: app.txt, content: "from starlette import"}
+
+Strawberry:
+  key: python_strawberry
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: 'strawberry'
+      - regex: '(?ms)^\s*(?:from\s+strawberry(?:_django)?(?:\.[\w.]+)?\s+import\b|import\s+strawberry(?:_django)?\b)'
+  examples:
+    match:
+      - path: 'schema.py'
+        content: |-
+          import strawberry
+
+          @strawberry.type
+          class Query: ...
+      - {path: 'main.py', content: "from strawberry.fastapi import GraphQLRouter"}
+      - {path: 'types.py', content: "import strawberry_django"}
+    no_match:
+      - path: 'app.py'
+        content: |-
+          # strawberry jam
+          import flask
+      - {path: 'schema.txt', content: "import strawberry"}
+
+Tornado:
+  key: python_tornado
+  files: {extensions: [.py]}
+  match:
+    all:
+      - contains: tornado
+      - regex: '(?m)^\s*(?:from\s+tornado(?:\.[\w.]+)?\s+import\b|import\s+(?:[\w.]+\s*,\s*)*tornado(?:\.[\w.]+)?\b)'
+  examples:
+    match:
+      - {path: app.py, content: "import tornado"}
+      - {path: app.py, content: "from tornado import web"}
+      - {path: app.py, content: "from tornado.web import Application"}
+    no_match:
+      - {path: app.py, content: "from flask import Flask"}
+      - {path: app.py, content: "# benchmark against import tornado"}
+      - {path: app.js, content: "import tornado"}
+
+Celery:
+  key: python_celery
+  files: {extensions: [.py]}
+  match:
+    regex: '(?m)^\s*(?:from\s+celery(?:\.[\w.]+)?\s+import\b|import\s+celery\b)'
+  examples:
+    match:
+      - {path: tasks.py, content: 'from celery import Celery, shared_task'}
+    no_match:
+      - {path: tasks.py, content: 'import celery_like'}

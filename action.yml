@@ -22,11 +22,19 @@ inputs:
     required: false
     default: ""
   techs:
-    description: Specify the technologies to use (equivalent to -t/--techs)
+    description: Add comma-separated technologies to those automatically detected (equivalent to -t/--techs)
+    required: false
+    default: ""
+  only_techs:
+    description: Restrict automatic detection to comma-separated technologies (equivalent to --only-techs)
     required: false
     default: ""
   exclude_techs:
     description: Specify the technologies to be excluded (equivalent to --exclude-techs)
+    required: false
+    default: ""
+  exclude_path:
+    description: Skip files and directories matching comma-separated globs relative to base_path (equivalent to --exclude-path)
     required: false
     default: ""
   passive_scan:
@@ -45,8 +53,12 @@ inputs:
     description: Activates specific taggers (equivalent to --use-taggers)
     required: false
     default: ""
+  tagger_rules:
+    description: Load custom YAML tag rules from a workspace-relative file or directory (equivalent to --tagger-rules)
+    required: false
+    default: ""
   include_path:
-    description: Include file path in the result (equivalent to --include-path)
+    description: Add source file paths to plain output (equivalent to --include path). JSON output always includes them.
     required: false
     default: "false"
   verbose:
@@ -110,7 +122,7 @@ inputs:
     required: false
     default: ""
   fail_on:
-    description: Fail the step when the diff has any of these (comma-separated added, removed, changed, auth-removed; equivalent to --fail-on)
+    description: Fail the step when the diff has any of these (comma-separated added, removed, changed, auth-removed, access-widened; equivalent to --fail-on)
     required: false
     default: ""
   no_log:
@@ -169,9 +181,8 @@ runs:
     # place of the legacy positional argv it used to receive via the
     # `args:` array under `using: docker`.
     #
-    # $GITHUB_OUTPUT inside the container points at a workspace path
-    # so the runner host can read it back after the container exits —
-    # the runner's real $GITHUB_OUTPUT lives outside the container.
+    # The container writes its outputs to a fresh runner temporary file,
+    # mounted separately from the scanned workspace.
     # `--diff-ref` runs git inside the container, against the mounted
     # checkout. The container has no credentials, so a revision the
     # checkout lacks (the default `actions/checkout` is one commit deep) is
@@ -204,55 +215,90 @@ runs:
     - name: Run Noir
       id: noir
       shell: bash
+      # Forward values through the environment so Bash preserves literal input.
+      env:
+        NOIR_IMAGE: ${{ steps.pull.outputs.image }}
+        INPUT_BASE_PATH: ${{ inputs.base_path }}
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_OUTPUT_FILE: ${{ inputs.output_file }}
+        INPUT_TECHS: ${{ inputs.techs }}
+        INPUT_ONLY_TECHS: ${{ inputs.only_techs }}
+        INPUT_EXCLUDE_TECHS: ${{ inputs.exclude_techs }}
+        INPUT_EXCLUDE_PATH: ${{ inputs.exclude_path }}
+        INPUT_PASSIVE_SCAN: ${{ inputs.passive_scan }}
+        INPUT_PASSIVE_SCAN_SEVERITY: ${{ inputs.passive_scan_severity }}
+        INPUT_USE_ALL_TAGGERS: ${{ inputs.use_all_taggers }}
+        INPUT_USE_TAGGERS: ${{ inputs.use_taggers }}
+        INPUT_TAGGER_RULES: ${{ inputs.tagger_rules }}
+        INPUT_INCLUDE_PATH: ${{ inputs.include_path }}
+        INPUT_VERBOSE: ${{ inputs.verbose }}
+        INPUT_DEBUG: ${{ inputs.debug }}
+        INPUT_CONCURRENCY: ${{ inputs.concurrency }}
+        INPUT_EXCLUDE_CODES: ${{ inputs.exclude_codes }}
+        INPUT_STATUS_CODES: ${{ inputs.status_codes }}
+        INPUT_AI_PROVIDER: ${{ inputs.ai_provider }}
+        INPUT_AI_MODEL: ${{ inputs.ai_model }}
+        INPUT_AI_KEY: ${{ inputs.ai_key }}
+        INPUT_AI_AGENT: ${{ inputs.ai_agent }}
+        INPUT_PROBE: ${{ inputs.probe }}
+        INPUT_PROBE_VIA: ${{ inputs.probe_via }}
+        INPUT_EXPORT_ES: ${{ inputs.export_es }}
+        INPUT_EXPORT_WEBHOOK: ${{ inputs.export_webhook }}
+        INPUT_DIFF_PATH: ${{ inputs.diff_path }}
+        INPUT_DIFF_REF: ${{ steps.diffbase.outputs.sha }}
+        INPUT_FAIL_ON: ${{ inputs.fail_on }}
+        INPUT_NO_LOG: ${{ inputs.no_log }}
       run: |
+        output="$(mktemp "${RUNNER_TEMP:?}/noir-output.XXXXXXXX")"
+        trap 'rm -f -- "$output"' EXIT
+        container_output="/tmp/${output##*/}"
+
         # Captured rather than left to `bash -e`: a `fail_on` match exits
         # non-zero on purpose, and the outputs below still have to be
         # promoted so a later step can read what failed the job.
         rc=0
         docker run --rm \
-          -v "${{ github.workspace }}":/github/workspace \
+          -v "$GITHUB_WORKSPACE:/github/workspace" \
+          -v "$output:$container_output" \
           -w /github/workspace \
           -e GITHUB_ACTIONS=true \
-          -e GITHUB_REPOSITORY="${{ github.repository }}" \
-          -e GITHUB_ACTOR="${{ github.actor }}" \
-          -e GITHUB_OUTPUT=/github/workspace/.noir-output \
-          -e INPUT_BASE_PATH="${{ inputs.base_path }}" \
-          -e INPUT_URL="${{ inputs.url }}" \
-          -e INPUT_FORMAT="${{ inputs.format }}" \
-          -e INPUT_OUTPUT_FILE="${{ inputs.output_file }}" \
-          -e INPUT_TECHS="${{ inputs.techs }}" \
-          -e INPUT_EXCLUDE_TECHS="${{ inputs.exclude_techs }}" \
-          -e INPUT_PASSIVE_SCAN="${{ inputs.passive_scan }}" \
-          -e INPUT_PASSIVE_SCAN_SEVERITY="${{ inputs.passive_scan_severity }}" \
-          -e INPUT_USE_ALL_TAGGERS="${{ inputs.use_all_taggers }}" \
-          -e INPUT_USE_TAGGERS="${{ inputs.use_taggers }}" \
-          -e INPUT_INCLUDE_PATH="${{ inputs.include_path }}" \
-          -e INPUT_VERBOSE="${{ inputs.verbose }}" \
-          -e INPUT_DEBUG="${{ inputs.debug }}" \
-          -e INPUT_CONCURRENCY="${{ inputs.concurrency }}" \
-          -e INPUT_EXCLUDE_CODES="${{ inputs.exclude_codes }}" \
-          -e INPUT_STATUS_CODES="${{ inputs.status_codes }}" \
-          -e INPUT_AI_PROVIDER="${{ inputs.ai_provider }}" \
-          -e INPUT_AI_MODEL="${{ inputs.ai_model }}" \
-          -e INPUT_AI_KEY="${{ inputs.ai_key }}" \
-          -e INPUT_AI_AGENT="${{ inputs.ai_agent }}" \
-          -e INPUT_PROBE="${{ inputs.probe }}" \
-          -e INPUT_PROBE_VIA="${{ inputs.probe_via }}" \
-          -e INPUT_EXPORT_ES="${{ inputs.export_es }}" \
-          -e INPUT_EXPORT_WEBHOOK="${{ inputs.export_webhook }}" \
-          -e INPUT_DIFF_PATH="${{ inputs.diff_path }}" \
-          -e INPUT_DIFF_REF="${{ steps.diffbase.outputs.sha }}" \
-          -e INPUT_FAIL_ON="${{ inputs.fail_on }}" \
-          -e INPUT_NO_LOG="${{ inputs.no_log }}" \
+          -e GITHUB_REPOSITORY \
+          -e GITHUB_ACTOR \
+          -e "GITHUB_OUTPUT=$container_output" \
+          -e INPUT_BASE_PATH \
+          -e INPUT_URL \
+          -e INPUT_FORMAT \
+          -e INPUT_OUTPUT_FILE \
+          -e INPUT_TECHS \
+          -e INPUT_ONLY_TECHS \
+          -e INPUT_EXCLUDE_TECHS \
+          -e INPUT_EXCLUDE_PATH \
+          -e INPUT_PASSIVE_SCAN \
+          -e INPUT_PASSIVE_SCAN_SEVERITY \
+          -e INPUT_USE_ALL_TAGGERS \
+          -e INPUT_USE_TAGGERS \
+          -e INPUT_TAGGER_RULES \
+          -e INPUT_INCLUDE_PATH \
+          -e INPUT_VERBOSE \
+          -e INPUT_DEBUG \
+          -e INPUT_CONCURRENCY \
+          -e INPUT_EXCLUDE_CODES \
+          -e INPUT_STATUS_CODES \
+          -e INPUT_AI_PROVIDER \
+          -e INPUT_AI_MODEL \
+          -e INPUT_AI_KEY \
+          -e INPUT_AI_AGENT \
+          -e INPUT_PROBE \
+          -e INPUT_PROBE_VIA \
+          -e INPUT_EXPORT_ES \
+          -e INPUT_EXPORT_WEBHOOK \
+          -e INPUT_DIFF_PATH \
+          -e INPUT_DIFF_REF \
+          -e INPUT_FAIL_ON \
+          -e INPUT_NO_LOG \
           --entrypoint /entrypoint.sh \
-          "${{ steps.pull.outputs.image }}" || rc=$?
+          "$NOIR_IMAGE" || rc=$?
 
-        # The container wrote to /github/workspace/.noir-output (its
-        # view of $GITHUB_OUTPUT); promote that into the composite
-        # step's real $GITHUB_OUTPUT so the `endpoints` /
-        # `passive_results` outputs surface.
-        if [ -f "${{ github.workspace }}/.noir-output" ]; then
-          cat "${{ github.workspace }}/.noir-output" >> "$GITHUB_OUTPUT"
-          rm -f "${{ github.workspace }}/.noir-output"
-        fi
+        cat "$output" >> "$GITHUB_OUTPUT"
         exit "$rc"

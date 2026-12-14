@@ -6,6 +6,7 @@ require "./java_parameter_extractor_ts"
 require "./java_route_extractor_ts"
 require "./import_graph"
 require "../utils/jvm_media_type"
+require "./jvm_ts_helpers"
 
 module Noir
   # Tree-sitter-backed JAX-RS / Jakarta REST extractor.
@@ -38,6 +39,8 @@ module Noir
   # `@MatrixParam`.
   module TreeSitterJaxRsExtractor
     extend self
+    extend JvmTsHelpers::JavaSupertypes
+    extend JvmTsHelpers::JavaDecls
 
     # JAX-RS HTTP-method annotations. Simple names are matched; the
     # walker normalises any package-qualified prefix to the trailing
@@ -98,7 +101,10 @@ module Noir
       "multipartformdatainput", "multipartinput", "formdatamultipart",
     }
 
-    alias SourceEntry = Tuple(String, String) # file_path, source
+    # A file's own DTO and `@BeanParam` indexes, built from its imports.
+    alias IndexScope = Tuple(Hash(String, Array(TreeSitterJavaParameterExtractor::FieldInfo)), Hash(String, Array(Param)))
+    # file_path, source, and (lazily) that file's own `IndexScope`.
+    alias SourceEntry = Tuple(String, String, Proc(IndexScope)?)
 
     struct Route
       getter verb : String
@@ -112,12 +118,34 @@ module Noir
       getter file_path : String?
       getter protocol : String
       getter signature_line : Int32? # 0-based line of the method name (the handler), nil for class-level routes
+      # The first handler parameter annotated `@Auth`, nil when none.
+      getter auth_param : AuthParam?
 
-      def initialize(@verb, @path, @class_name, @method_name, @line,
+      def initialize(@verb, path : String, @class_name, @method_name, @line,
                      @parameter_format, @params, @callees, @file_path = nil, @protocol = "http",
-                     @signature_line = nil)
+                     @signature_line = nil, @auth_param = nil)
+        @path = path.gsub(REST_OF_PATH_VARIABLE) { "{*#{$1}}" }
       end
     end
+
+    # `{name: .+}` / `{name:.*}`: a JAX-RS template regex is not confined to
+    # one segment, so this variable takes the rest of the path.
+    REST_OF_PATH_VARIABLE = /\{\s*(\w[\w.-]*)\s*:\s*\.[*+]\s*\}/
+
+    # A handler parameter annotated `@Auth`, as written: the annotation's
+    # name (simple or qualified) and the parameter's declared type, plus the
+    # file whose imports resolve both (nil = the file being extracted).
+    # Which `Auth` it is and what it means for access is the adapter's call.
+    record AuthParam, annotation : String, type_name : String, file : String?
+
+    # The class whose methods implement the interface / superclass methods
+    # being walked: `{declaration, its source, its file (nil = the file
+    # being extracted)}`. Jersey merges an implementing method's parameter
+    # annotations with the declaring method's.
+    alias Impl = {LibTreeSitter::TSNode, String, String?}
+
+    # Parameter annotations that mark framework injection, never request input.
+    INJECTION_ANNOTATIONS = Set{"Context", "Suspended", "Auth"}
 
     # Public entry point — walks `source` and returns one `Route`
     # per JAX-RS endpoint defined in `path`'s file. `dto_index` maps
@@ -157,12 +185,40 @@ module Noir
         next unless Noir::TreeSitter.node_type(decl) == "class_declaration"
         class_name = type_identifier_text(decl, source)
         collect_server_endpoint_route(decl, source, routes, constants, class_name)
-        next unless annotation_string_value(decl, "Path", source, constants, class_name)
+        root_path = annotation_string_value(decl, "Path", source, constants, class_name) ||
+                    inherited_root_path(decl, source, classes, constants, subresource_sources)
+        next unless root_path
         collect_class_routes(decl, source, dto_index, bean_index, routes, include_callees,
-          class_index: classes, constants: constants, subresource_sources: subresource_sources,
+          base_path: root_path, class_index: classes, constants: constants, subresource_sources: subresource_sources,
           custom_verb_annotations: custom_verb_annotations)
       end
       routes
+    end
+
+    # The `@Path` of the first interface `decl` implements that carries one:
+    # a class with no `@Path` of its own is the root resource of the API
+    # interface it implements (`class PetsApiImpl implements PetsApi`).
+    private def inherited_root_path(decl : LibTreeSitter::TSNode,
+                                    source : String,
+                                    class_index : Hash(String, LibTreeSitter::TSNode),
+                                    constants : Hash(String, String),
+                                    subresource_sources : Hash(String, SourceEntry)) : String?
+      implemented_interface_names(decl, source).each do |name|
+        if interface_decl = class_index[name]?
+          path = annotation_string_value(interface_decl, "Path", source, constants, name)
+        elsif entry = subresource_sources[name]?
+          interface_source = entry[1]
+          next unless interface_source.includes?("@Path")
+          path = nil
+          Noir::TreeSitter.parse_java(interface_source) do |root|
+            next unless interface_decl = collect_classes(root, interface_source)[name]?
+            interface_constants = TreeSitterJavaRouteExtractor.extract_string_constants_from(root, interface_source)
+            path = annotation_string_value(interface_decl, "Path", interface_source, interface_constants, name)
+          end
+        end
+        return path if path
+      end
+      nil
     end
 
     private def collect_server_endpoint_route(decl : LibTreeSitter::TSNode,
@@ -274,29 +330,12 @@ module Noir
       classes
     end
 
-    private def walk_classes(node : LibTreeSitter::TSNode, &block : LibTreeSitter::TSNode ->)
-      ty = Noir::TreeSitter.node_type(node)
-      block.call(node) if ty == "class_declaration" || ty == "interface_declaration"
-      Noir::TreeSitter.each_named_child(node) do |child|
-        walk_classes(child, &block)
-      end
-    end
-
     private def walk_annotation_types(node : LibTreeSitter::TSNode, &block : LibTreeSitter::TSNode ->)
       ty = Noir::TreeSitter.node_type(node)
       block.call(node) if ty == "annotation_type_declaration"
       Noir::TreeSitter.each_named_child(node) do |child|
         walk_annotation_types(child, &block)
       end
-    end
-
-    private def type_identifier_text(decl : LibTreeSitter::TSNode, source : String) : String
-      Noir::TreeSitter.each_named_child(decl) do |child|
-        if Noir::TreeSitter.node_type(child) == "identifier"
-          return Noir::TreeSitter.node_text(child, source)
-        end
-      end
-      ""
     end
 
     private def collect_class_routes(decl : LibTreeSitter::TSNode,
@@ -313,7 +352,8 @@ module Noir
                                      current_file : String? = nil,
                                      visited : Set(String)? = nil,
                                      method_excludes : Set(String) = Set(String).new,
-                                     custom_verb_annotations : Hash(String, String) = {} of String => String)
+                                     custom_verb_annotations : Hash(String, String) = {} of String => String,
+                                     impl : Impl? = nil)
       class_name = type_identifier_text(decl, source)
       local_constants = constants || TreeSitterJavaRouteExtractor.extract_string_constants(source)
       own_class_path = annotation_string_value(decl, "Path", source, local_constants, class_name) || ""
@@ -349,7 +389,11 @@ module Noir
         method_name = method_name_of(member, source) || ""
         method_path = annotation_string_value(member, "Path", source, local_constants, class_name) || ""
 
-        full_path = Noir::URLPath.join_trimmed(class_path, method_path)
+        # JAX-RS drops a template's trailing `/`, so `@Path("/")` on a
+        # method adds no segment: `/items` + `/` is `/items`, not `/items/`.
+        full_path = Noir::URLPath.join_trimmed(class_path, method_path.rstrip('/'))
+        # ...but an unmapped class plus `@Path("/")` is still the root.
+        full_path = "/" if full_path.empty? && !method_path.empty?
         method_consumes = consumes_format(member, source) || class_consumes
 
         unless verb && verb_node
@@ -363,22 +407,33 @@ module Noir
               constants: local_constants, subresource_sources: subresource_sources, current_file: current_file,
               visited: local_visited, custom_verb_annotations: custom_verb_annotations)
           elsif source_entry = subresource_sources[return_type]?
-            subresource_path, subresource_source = source_entry
+            subresource_path, subresource_source, own_scope = source_entry
+            # The sub-resource's DTO and bean types resolve through its own
+            # file's imports, not the parent resource's (#3271).
+            sub_dto_index, sub_bean_index = dto_index, bean_index
+            if own_scope
+              own_dto, own_bean = own_scope.call
+              sub_dto_index = dto_index.merge(own_dto)
+              sub_bean_index = bean_index.merge(own_bean)
+            end
             collect_cross_file_subresource(return_type, subresource_path, subresource_source,
-              full_path, method_consumes, dto_index, bean_index, routes, include_callees,
+              full_path, method_consumes, sub_dto_index, sub_bean_index, routes, include_callees,
               subresource_sources, local_visited, custom_verb_annotations)
           end
           next
         end
 
         next if method_excludes.includes?(method_name)
+        impl_params = impl.try { |(impl_decl, impl_source, _)| overriding_params(impl_decl, impl_source, method_name, formal_params(member).size) }
+        injected = impl && impl_params ? injected_positions(impl_params, impl[1]) : nil
         params = collect_method_params(member, source, verb, method_consumes,
-          dto_index, bean_index, local_constants, class_name)
+          dto_index, bean_index, local_constants, class_name, injected)
 
         line = Noir::TreeSitter.node_start_row(verb_node)
         callees = include_callees ? collect_method_callees(member, source) : [] of Tuple(String, Int32)
         routes << Route.new(verb, full_path, class_name, method_name, line,
-          method_consumes, params, callees, current_file, signature_line: Noir::TreeSitter.name_row(member))
+          method_consumes, params, callees, current_file, signature_line: Noir::TreeSitter.name_row(member),
+          auth_param: auth_param_of(member, source, current_file, impl_params, impl))
       end
 
       collect_implemented_interface_routes(decl, source, class_path, class_consumes,
@@ -409,19 +464,21 @@ module Noir
       return if implemented_names.empty?
 
       method_excludes = jaxrs_annotated_method_names(decl, source)
+      # A class with no `@Path` of its own already sits at the one it inherits.
+      own_path = !annotation_string_value(decl, "Path", source, constants, type_identifier_text(decl, source)).nil?
       implemented_names.each do |interface_name|
         if interface_decl = class_index[interface_name]?
-          interface_path = annotation_string_value(interface_decl, "Path", source, constants, interface_name) || ""
+          interface_path = own_path ? annotation_string_value(interface_decl, "Path", source, constants, interface_name) || "" : ""
           collect_class_routes(interface_decl, source, dto_index, bean_index, routes, include_callees,
             base_path: Noir::URLPath.join_trimmed(class_path, interface_path), inherited_consumes: class_consumes,
             class_index: class_index, constants: constants, subresource_sources: subresource_sources,
             current_file: current_file, visited: visited, method_excludes: method_excludes,
-            custom_verb_annotations: custom_verb_annotations)
+            custom_verb_annotations: custom_verb_annotations, impl: {decl, source, current_file})
         elsif source_entry = subresource_sources[interface_name]?
-          interface_source_path, interface_source = source_entry
+          interface_source_path, interface_source, _ = source_entry
           collect_cross_file_interface(interface_name, interface_source_path, interface_source,
             class_path, class_consumes, dto_index, bean_index, routes, include_callees,
-            subresource_sources, visited, method_excludes, custom_verb_annotations)
+            subresource_sources, visited, method_excludes, custom_verb_annotations, {decl, source, current_file}, own_path)
         end
       end
     end
@@ -457,12 +514,12 @@ module Noir
           base_path: class_path, inherited_consumes: class_consumes,
           class_index: class_index, constants: constants, subresource_sources: subresource_sources,
           current_file: current_file, visited: visited, method_excludes: method_excludes,
-          custom_verb_annotations: custom_verb_annotations)
+          custom_verb_annotations: custom_verb_annotations, impl: {decl, source, current_file})
       elsif source_entry = subresource_sources[super_name]?
-        super_source_path, super_source = source_entry
+        super_source_path, super_source, _ = source_entry
         collect_cross_file_superclass(super_name, super_source_path, super_source,
           class_path, class_consumes, dto_index, bean_index, routes, include_callees,
-          subresource_sources, visited, method_excludes, custom_verb_annotations)
+          subresource_sources, visited, method_excludes, custom_verb_annotations, {decl, source, current_file})
       end
     end
 
@@ -478,7 +535,8 @@ module Noir
                                               subresource_sources : Hash(String, SourceEntry),
                                               visited : Set(String),
                                               method_excludes : Set(String),
-                                              custom_verb_annotations : Hash(String, String) = {} of String => String)
+                                              custom_verb_annotations : Hash(String, String) = {} of String => String,
+                                              impl : Impl? = nil)
       Noir::TreeSitter.parse_java(super_source) do |root|
         classes = collect_classes(root, super_source)
         super_decl = classes[super_name]?
@@ -488,7 +546,7 @@ module Noir
           base_path: class_path, inherited_consumes: class_consumes,
           class_index: classes, constants: constants, subresource_sources: subresource_sources,
           current_file: super_path, visited: visited, method_excludes: method_excludes,
-          custom_verb_annotations: custom_verb_annotations)
+          custom_verb_annotations: custom_verb_annotations, impl: impl)
       end
     end
 
@@ -504,18 +562,20 @@ module Noir
                                              subresource_sources : Hash(String, SourceEntry),
                                              visited : Set(String),
                                              method_excludes : Set(String),
-                                             custom_verb_annotations : Hash(String, String) = {} of String => String)
+                                             custom_verb_annotations : Hash(String, String) = {} of String => String,
+                                             impl : Impl? = nil,
+                                             join_interface_path : Bool = true)
       Noir::TreeSitter.parse_java(interface_source) do |root|
         classes = collect_classes(root, interface_source)
         interface_decl = classes[interface_name]?
         next unless interface_decl
         constants = TreeSitterJavaRouteExtractor.extract_string_constants_from(root, interface_source)
-        own_path = annotation_string_value(interface_decl, "Path", interface_source, constants, interface_name) || ""
+        own_path = join_interface_path ? annotation_string_value(interface_decl, "Path", interface_source, constants, interface_name) || "" : ""
         collect_class_routes(interface_decl, interface_source, dto_index, bean_index, routes, include_callees,
           base_path: Noir::URLPath.join_trimmed(class_path, own_path), inherited_consumes: class_consumes,
           class_index: classes, constants: constants, subresource_sources: subresource_sources,
           current_file: interface_path, visited: visited, method_excludes: method_excludes,
-          custom_verb_annotations: custom_verb_annotations)
+          custom_verb_annotations: custom_verb_annotations, impl: impl)
       end
     end
 
@@ -584,13 +644,6 @@ module Noir
       nil
     end
 
-    private def method_name_of(method : LibTreeSitter::TSNode, source : String) : String?
-      Noir::TreeSitter.each_named_child(method) do |child|
-        return Noir::TreeSitter.node_text(child, source) if Noir::TreeSitter.node_type(child) == "identifier"
-      end
-      nil
-    end
-
     private def jaxrs_annotated_method_names(decl : LibTreeSitter::TSNode, source : String) : Set(String)
       names = Set(String).new
       body = class_body_node(decl)
@@ -612,35 +665,9 @@ module Noir
       false
     end
 
-    # Simple names of the `implements` interfaces, read straight from the
-    # tree-sitter `interfaces` field (a `super_interfaces` node wrapping a
-    # `type_list`).
-    #
-    # Reading the field rather than slicing the class node's text at the
-    # first `{` matters: the node text starts at the `modifiers` child, so
-    # a class-level annotation whose arguments contain a brace —
-    # `@Produces({MediaType.APPLICATION_JSON})` is the canonical JAX-RS
-    # spelling — was mistaken for the class body and cut the header off
-    # before `implements` was ever reached, silently killing interface
-    # route inheritance.
-    private def implemented_interface_names(class_decl : LibTreeSitter::TSNode, source : String) : Array(String)
-      names = [] of String
-      return names unless interfaces = Noir::TreeSitter.field(class_decl, "interfaces")
-
-      Noir::TreeSitter.each_named_child(interfaces) do |child|
-        if Noir::TreeSitter.node_type(child) == "type_list"
-          Noir::TreeSitter.each_named_child(child) do |type_node|
-            append_simple_type_name(type_node, source, names)
-          end
-        else
-          append_simple_type_name(child, source, names)
-        end
-      end
-      names
-    end
-
     # Single superclass from `extends SuperClass`, read from the
-    # tree-sitter `superclass` field for the same reason as above.
+    # tree-sitter `superclass` field for the same reason as
+    # `JvmTsHelpers::JavaSupertypes#implemented_interface_names`.
     # Returns the simple type name, or nil when the class does not
     # extend anything.
     private def extended_class_name(class_decl : LibTreeSitter::TSNode, source : String) : String?
@@ -651,35 +678,6 @@ module Noir
         append_simple_type_name(type_node, source, names)
       end
       names.first?
-    end
-
-    # Appends the simple name of a type node — generics dropped, package
-    # qualifier dropped, any leading `@Annotation` on an `annotated_type`
-    # discarded — skipping empties and duplicates.
-    private def append_simple_type_name(type_node : LibTreeSitter::TSNode, source : String, names : Array(String))
-      name = strip_generic_arguments(Noir::TreeSitter.node_text(type_node, source))
-      name = name.split(/\s+/).last? || name
-      return if name.empty?
-      if idx = name.rindex('.')
-        name = name[(idx + 1)..]
-      end
-      names << name unless name.empty? || names.includes?(name)
-    end
-
-    private def strip_generic_arguments(text : String) : String
-      String.build do |io|
-        depth = 0
-        text.each_char do |char|
-          case char
-          when '<'
-            depth += 1
-          when '>'
-            depth -= 1 if depth > 0
-          else
-            io << char if depth == 0
-          end
-        end
-      end.strip
     end
 
     # ---- annotation helpers ------------------------------------------
@@ -697,32 +695,6 @@ module Noir
           end
         end
       end
-    end
-
-    private def annotation_simple_name(ann : LibTreeSitter::TSNode, source : String) : String
-      Noir::TreeSitter.each_named_child(ann) do |child|
-        case Noir::TreeSitter.node_type(child)
-        when "identifier", "scoped_identifier"
-          full = Noir::TreeSitter.node_text(child, source)
-          return last_segment(full)
-        end
-      end
-      ""
-    end
-
-    private def last_segment(text : String) : String
-      if idx = text.rindex('.')
-        text[(idx + 1)..]
-      else
-        text
-      end
-    end
-
-    private def annotation_args_node(ann : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
-      Noir::TreeSitter.each_named_child(ann) do |child|
-        return child if Noir::TreeSitter.node_type(child) == "annotation_argument_list"
-      end
-      nil
     end
 
     private def annotation_line(decl : LibTreeSitter::TSNode, ann_name : String, source : String) : Int32?
@@ -776,7 +748,9 @@ module Noir
         text = Noir::TreeSitter.node_text(node, source)
         constants["#{current_class}.#{text}"]? || constants[text]?
       when "field_access", "scoped_identifier"
-        constants[Noir::TreeSitter.node_text(node, source)]?
+        text = Noir::TreeSitter.node_text(node, source)
+        # JAX-RS/Guava/Spring `HttpHeaders.USER_AGENT` -> `User-Agent`.
+        constants[text]? || (TreeSitterJavaParameterExtractor.normalise_http_header_constant(text) if text.starts_with?("HttpHeaders."))
       when "binary_expression"
         return unless Noir::TreeSitter.node_text(node, source).includes?("+")
         left = Noir::TreeSitter.field(node, "left")
@@ -822,22 +796,73 @@ module Noir
                                       dto_index : Hash(String, Array(TreeSitterJavaParameterExtractor::FieldInfo)),
                                       bean_index : Hash(String, Array(Param)),
                                       constants : Hash(String, String),
-                                      current_class : String) : Array(Param)
+                                      current_class : String,
+                                      injected : Set(Int32)? = nil) : Array(Param)
       params = [] of Param
-      formal = formal_parameters_node(method)
-      return params unless formal
-
       multipart_fields = multipart_form_fields(method, source)
-      Noir::TreeSitter.each_named_child(formal) do |param|
-        next unless Noir::TreeSitter.node_type(param) == "formal_parameter"
+      formal_params(method).each_with_index do |param, index|
+        # Injected through the implementing method's own annotation.
+        next if injected.try(&.includes?(index))
         emit_param_for(param, source, verb, method_format, dto_index, bean_index, constants, current_class, params, multipart_fields)
       end
       params
     end
 
-    private def formal_parameters_node(method : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
-      Noir::TreeSitter.each_named_child(method) do |child|
-        return child if Noir::TreeSitter.node_type(child) == "formal_parameters"
+    private def formal_params(method : LibTreeSitter::TSNode) : Array(LibTreeSitter::TSNode)
+      list = [] of LibTreeSitter::TSNode
+      formal_parameters_node(method).try do |formal|
+        Noir::TreeSitter.each_named_child(formal) do |param|
+          list << param if Noir::TreeSitter.node_type(param) == "formal_parameter"
+        end
+      end
+      list
+    end
+
+    # Formal parameters of the method in `impl_decl` that overrides
+    # `name`/`arity` (same name, same parameter count), nil when none.
+    private def overriding_params(impl_decl : LibTreeSitter::TSNode, impl_source : String,
+                                  name : String, arity : Int32) : Array(LibTreeSitter::TSNode)?
+      body = class_body_node(impl_decl) || return
+      Noir::TreeSitter.each_named_child(body) do |member|
+        next unless Noir::TreeSitter.node_type(member) == "method_declaration"
+        next unless method_name_of(member, impl_source) == name
+        params = formal_params(member)
+        return params if params.size == arity
+      end
+      nil
+    end
+
+    private def injected_positions(params : Array(LibTreeSitter::TSNode), source : String) : Set(Int32)
+      positions = Set(Int32).new
+      params.each_with_index do |param, index|
+        each_annotation(param, source) { |name, _, _| positions << index if INJECTION_ANNOTATIONS.includes?(name) }
+      end
+      positions
+    end
+
+    # The first parameter carrying `@Auth`, on the declaring method or (at
+    # the same position) on the implementing one.
+    private def auth_param_of(method : LibTreeSitter::TSNode, source : String, current_file : String?,
+                              impl_params : Array(LibTreeSitter::TSNode)?, impl : Impl?) : AuthParam?
+      formal_params(method).each_with_index do |param, index|
+        if found = auth_param_on(param, source, current_file)
+          return found
+        end
+        if impl && (impl_param = impl_params.try(&.[index]?))
+          if found = auth_param_on(impl_param, impl[1], impl[2])
+            return found
+          end
+        end
+      end
+      nil
+    end
+
+    private def auth_param_on(param : LibTreeSitter::TSNode, source : String, file : String?) : AuthParam?
+      each_annotation(param, source) do |name, _, ann|
+        next unless name == "Auth"
+        written = Noir::TreeSitter.field(ann, "name").try { |node| Noir::TreeSitter.node_text(node, source) } || name
+        type_text = Noir::TreeSitter.field(param, "type").try { |node| Noir::TreeSitter.node_text(node, source) } || ""
+        return AuthParam.new(written, type_text, file)
       end
       nil
     end
@@ -866,7 +891,8 @@ module Noir
           ann_arg = first_string_arg(args, source, constants, current_class)
         elsif name == "BeanParam"
           ann_kind = :bean
-        elsif name == "Context" || name == "Suspended"
+        elsif INJECTION_ANNOTATIONS.includes?(name)
+          # `@Auth` is Dropwizard's authenticated-principal injection.
           ann_kind = :context
         elsif name == "DefaultValue"
           default_value = first_string_arg(args, source, constants, current_class)
@@ -897,6 +923,13 @@ module Noir
         return
       end
 
+      # A class whose fields carry parameter annotations is a bean even
+      # without `@BeanParam` (Quarkus REST makes the annotation optional).
+      if (fields = bean_index[type_name]?) && !fields.empty?
+        fields.each { |field| sink << Param.new(field.name, field.value, field.param_type) }
+        return
+      end
+
       # Un-annotated parameter — request body. Expand DTO fields when
       # we know them, otherwise emit a single `body` param so the
       # caller still sees something.
@@ -915,6 +948,7 @@ module Noir
       if fields = dto_index[type_name]?
         fields.each do |field|
           next unless field.access_modifier == "public" || field.has_setter?
+          next if format == "json" && field.json_ignored?
           sink << Param.new(field.name_for(format), field.init_value, format)
         end
       else

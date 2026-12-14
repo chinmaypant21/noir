@@ -151,6 +151,22 @@ describe "Endpoint equality" do
   end
 
   describe "#push_param" do
+    it "adds schema evidence without replacing a recorded value" do
+      endpoint = Endpoint.new("/books", "GET")
+      endpoint.push_param(Param.new("limit", "10", "query"))
+      typed = Param.new("limit", "", "query")
+      typed.schema = ParamSchema.new("integer", enum_values: [10_i64, 20_i64] of ParamSchema::Scalar)
+      typed.required = false
+      endpoint.push_param(typed)
+
+      merged = endpoint.params.first
+      endpoint.params.size.should eq(1)
+      merged.value.should eq("10")
+      merged.required.should be_false
+      Param.from_json(merged.to_json).schema.not_nil!.enum_values.should eq(typed.schema.not_nil!.enum_values)
+      Param.from_yaml(merged.to_yaml).schema.not_nil!.data_type.should eq("integer")
+    end
+
     it "dedups by (name, request_type) but keeps distinct params" do
       endpoint = Endpoint.new("/p", "GET")
       endpoint.push_param(Param.new("id", "", "query"))
@@ -184,6 +200,57 @@ describe "Endpoint equality" do
 
       endpoint.tags.size.should eq 3
       endpoint.tags.count { |t| t.name == "auth" && t.tagger == "django_auth" }.should eq 1
+    end
+
+    role = Access::Clause.new([Access::Atom.new(:role, "ADMIN")], "@PreAuthorize(\"hasRole('ADMIN')\")")
+    signed_in = Access::Clause.new([Access::Atom.new(:authenticated)], "authenticated()")
+
+    it "ANDs a second tag's requirement onto the kept tag, keeping its text" do
+      endpoint = Endpoint.new("/admin", "GET")
+      endpoint.add_tag(Tag.new("auth", "annotation", "spring_auth", "A.java", 3, [role]))
+      endpoint.add_tag(Tag.new("auth", "chain", "spring_auth", "B.java", 9, [signed_in, role]))
+
+      endpoint.tags.size.should eq 1
+      tag = endpoint.tags[0]
+      {tag.description, tag.path, tag.line}.should eq({"annotation", "A.java", 3})
+      tag.requires.should eq([role, signed_in])
+    end
+
+    it "keeps the default reading of a tag without a requirement when it joins one that has it" do
+      unread = ->(text : String) { [[Access::Atom.new(:authenticated)], [Access::Atom.new(:unresolved, text)]] }
+      endpoint = Endpoint.new("/admin", "GET")
+      endpoint.add_tag(Tag.new("auth", "first", "php_auth"))
+      endpoint.add_tag(Tag.new("auth", "second", "php_auth", requires: [role]))
+
+      endpoint.tags[0].description.should eq("first")
+      endpoint.tags[0].requires.not_nil!.map(&.any_of).should eq(unread.call("first") + [role.any_of])
+
+      endpoint = Endpoint.new("/admin", "GET")
+      endpoint.add_tag(Tag.new("auth", "first", "php_auth", requires: [role]))
+      endpoint.add_tag(Tag.new("auth", "second", "php_auth"))
+
+      endpoint.tags[0].requires.not_nil!.map(&.any_of).should eq([role.any_of] + unread.call("second"))
+      Access.cell(Access.of(endpoint), Access::Atom.new(:role, "ADMIN")).should be_nil
+    end
+
+    it "tells apart two tags that differ only in their requirement" do
+      plain = Tag.new("auth", "guard", "spring_auth", "A.java", 3)
+      with_role = Tag.new("auth", "guard", "spring_auth", "A.java", 3, [role])
+
+      (plain == with_role).should be_false
+      [plain, with_role].uniq.size.should eq 2
+      (with_role == Tag.new("auth", "guard", "spring_auth", "A.java", 3, [role])).should be_true
+    end
+
+    it "serializes a tag without a requirement as before" do
+      endpoint = Endpoint.new("/plain", "GET")
+      endpoint.add_tag(Tag.new("auth", "first", "django_auth", "a.py", 4))
+      endpoint.add_tag(Tag.new("auth", "second", "django_auth"))
+
+      endpoint.tags.size.should eq 1
+      endpoint.tags[0].requires.should be_nil
+      endpoint.tags[0].to_json.should eq(%({"name":"auth","description":"first","tagger":"django_auth","path":"a.py","line":4}))
+      endpoint.tags[0].to_yaml.should_not contain("requires")
     end
   end
 end
@@ -384,5 +451,56 @@ describe "Details#detached_copy" do
     copy.add_technology("beta")
     original.code_paths.size.should eq(1)
     original.technologies.should eq(["zeta", "", "alpha", "zeta", "mid"])
+  end
+end
+
+describe "Details project" do
+  it "is omitted from JSON and YAML until it is set, and round-trips once it is" do
+    details = Details.new(PathInfo.new("mono/services/orders/app.py", 7))
+    details.technology = "python_flask"
+    endpoint = Endpoint.new("/items", "POST", details)
+    unset_json = endpoint.to_json
+
+    JSON.parse(unset_json)["details"].as_h.has_key?("project").should be_false
+    YAML.parse(endpoint.to_yaml)["details"].as_h.has_key?("project").should be_false
+
+    details.project = "services/orders"
+    endpoint = Endpoint.new("/items", "POST", details)
+    JSON.parse(endpoint.to_json)["details"]["project"].should eq("services/orders")
+    YAML.parse(endpoint.to_yaml)["details"]["project"].should eq("services/orders")
+    Endpoint.from_json(endpoint.to_json).details.project.should eq("services/orders")
+    Endpoint.from_json(unset_json).details.project.should eq("")
+  end
+end
+
+describe "Endpoint resolution (#3567)" do
+  it "is absent from JSON and YAML when nothing is marked" do
+    endpoint = Endpoint.new("/status", "GET", Details.new(PathInfo.new("api.go", 4)))
+    [nil, {} of String => String].each do |marks|
+      endpoint.resolution = marks
+      JSON.parse(endpoint.to_json).as_h.has_key?("resolution").should be_false
+      YAML.parse(endpoint.to_yaml).as_h.has_key?("resolution").should be_false
+    end
+  end
+
+  it "round-trips a marked claim through JSON and YAML" do
+    endpoint = Endpoint.new("/status", "GET", Details.new(PathInfo.new("api.go", 4)))
+    endpoint.resolution = {"prefix" => Endpoint::RESOLUTION_UNRESOLVED, "handler" => Endpoint::RESOLUTION_HEURISTIC, "guard" => Endpoint::RESOLUTION_HEURISTIC}
+    JSON.parse(endpoint.to_json)["resolution"].should eq(JSON.parse(%({"prefix":"unresolved","handler":"heuristic","guard":"heuristic"})))
+    Endpoint.from_json(endpoint.to_json).resolution.should eq({"prefix" => "unresolved", "handler" => "heuristic", "guard" => "heuristic"})
+    Endpoint.from_yaml(endpoint.to_yaml).resolution.should eq({"prefix" => "unresolved", "handler" => "heuristic", "guard" => "heuristic"})
+    Endpoint::RESOLUTION_VALUES.should eq(["heuristic", "unresolved"])
+  end
+
+  it "survives detached_copy and takes part in equality" do
+    details = Details.new(PathInfo.new("a.py", 1))
+    details.project = "services/orders"
+    details.detached_copy.project.should eq("services/orders")
+
+    other = details.detached_copy
+    other.project = "services/users"
+    (details == other).should be_false
+    other.project = "services/orders"
+    (details == other).should be_true
   end
 end

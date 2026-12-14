@@ -1,8 +1,13 @@
 require "../../engines/javascript_engine"
 require "../../../miniparsers/js_callee_extractor"
+require "../../../miniparsers/js_handler_table"
 require "../../../miniparsers/js_route_extractor"
+require "../../../miniparsers/js_request_method_scope"
 require "../../../miniparsers/import_graph"
 require "../../../miniparsers/js_handler_resolver"
+require "../../../miniparsers/js_serverless_function_extractor"
+require "../../../miniparsers/next_config_routes"
+require "../../../utils/route_matcher"
 require "../../../utils/top_level_split"
 
 module Analyzer::Javascript
@@ -20,9 +25,8 @@ module Analyzer::Javascript
     # `export const { POST } = serve<Input>(...)` — handler(s) destructured
     # from a factory call (e.g. @upstash/workflow/nextjs). The plain brace
     # regex misses it because `const` sits between `export` and `{`.
-    EXPORT_VERB_CONST_BRACE_RES  = HTTP_METHODS.map { |m| {m, /export\s+const\s+\{[^}]*\b#{m}\b[^}]*\}\s*=/} }.to_h
-    EXPORT_VERB_FUNCTION_SIG_RES = HTTP_METHODS.map { |m| {m, /export\s+(?:async\s+)?function\s+#{m}\b\s*\([^)]*\)/} }.to_h
-    EXPORT_VERB_CONST_ARROW_RES  = HTTP_METHODS.map { |m| {m, /export\s+const\s+#{m}\s*=\s*(?:async\s*)?(?:\([^)]*\)|\w+)(?:\s*:\s*[^=]+?)?\s*=>/} }.to_h
+    EXPORT_VERB_CONST_BRACE_RES = HTTP_METHODS.map { |m| {m, /export\s+const\s+\{[^}]*\b#{m}\b[^}]*\}\s*=/} }.to_h
+    EXPORT_VERB_CONST_ARROW_RES = HTTP_METHODS.map { |m| {m, /export\s+const\s+#{m}\s*=\s*(?:async\s*)?(?:\([^)]*\)|\w+)(?:\s*:\s*[^=]+?)?\s*=>/} }.to_h
 
     # Pages Router method checks. The receiver is `req.method` /
     # `request.method`, or a bare `method` once the file binds it from the
@@ -38,6 +42,9 @@ module Analyzer::Javascript
     METHOD_SWITCH_BARE       = /switch\s*\(\s*(?:(?:req|request)\.)?method\s*\)/
     METHOD_INCLUDES          = /\[\s*([^\]]+)\]\s*\.includes\s*\(\s*(?:req|request)\.method/
     METHOD_INCLUDES_BARE     = /\[\s*([^\]]+)\]\s*\.includes\s*\(\s*(?:(?:req|request)\.)?method\b/
+    # `helper<T>(HttpMethod.GET, req, res, ...)`: a method-pinned helper that
+    # answers 405 for any other verb (hedgedoc's mock API).
+    METHOD_PINNED_CALL = /\b\w+(?:<[^()]*>)?\(\s*(?:\w+\.)?['"]?(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)['"]?\s*,\s*(?:req|request)\s*,\s*(?:res|response)\b/
     # `if (<cond>)` followed by its consequent: an immediate `throw`, the
     # block up to its first brace (captured in a lookahead, so a guard
     # nested in that block is still scanned), or a `return` statement.
@@ -63,14 +70,32 @@ module Analyzer::Javascript
     FUNCTION_DEFINITION_LINE = /\bfunction\b|=>|=\s*(?:async\s*)?\(/
     DYNAMIC_IMPORT           = /\A(?:await\s+)?import\s*\(\s*['"`]([^'"`]+)['"`]\s*\)\z/
 
+    CONFIG_BASENAMES = ["next.config.js", "next.config.ts", "next.config.mjs", "next.config.cjs"]
+    BASE_PATH_RE     = /\bbasePath\s*:\s*(['"`])(\/[^'"`$]*)\1/
+    # `{ basePath }` / `basePath: IDENT`, as a property key (not `assetPrefix: basePath`).
+    BASE_PATH_IDENT_RE = /[{,]\s*basePath\b(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*(?=[,}])/
+
+    # Next.js's default `pageExtensions`; `.mjs` serves route handlers only.
+    PAGE_EXTENSIONS = [".tsx", ".ts", ".jsx", ".js"]
+    # A page module must default-export its component.
+    PAGE_DEFAULT_EXPORT = /^[ \t]*export\s+default\b|\bexport\s*\{[^}]*\bdefault\b[^}]*\}/m
+    # Top-level Pages Router files that render error pages, not routes.
+    PAGES_ERROR_PAGES = Set{"404", "500"}
+
+    # Config directory => its `basePath`, which prefixes every route below it.
+    @next_base_paths = {} of String => String
+    @project_roots = [] of String
+    # Config directories that set `pageExtensions`: which files are pages
+    # there is not the default, so no page is reported below them.
+    @custom_page_extension_dirs = Set(String).new
+
     def analyze
       result = [] of Endpoint
       mutex = Mutex.new
       include_callee = callees_needed?
-      project_roots = discover_js_project_roots(
-        ["\"next\""],
-        ["next.config.js", "next.config.ts", "next.config.mjs", "next.config.cjs"]
-      )
+      project_roots = @project_roots = discover_js_project_roots(["\"next\""], CONFIG_BASENAMES)
+      @next_base_paths = collect_base_paths
+      config_routes = collect_config_routes
 
       parallel_file_scan(EXTENSIONS) do |path|
         next unless path_under_project_roots?(path, project_roots)
@@ -82,10 +107,167 @@ module Analyzer::Javascript
           analyze_pages_router_file(path, result, mutex, include_callee)
         else
           analyze_server_actions_file(path, result, mutex, include_callee)
+          analyze_page_file(path, result, mutex)
         end
       end
 
+      emit_config_routes(config_routes, result)
       result
+    end
+
+    # Config directory => its file and the rewrites and redirects it
+    # declares. Also records the directories with custom `pageExtensions`.
+    private def collect_config_routes : Hash(String, {String, Array(Noir::NextConfigRoutes::Rule)})
+      configs = {} of String => {String, Array(Noir::NextConfigRoutes::Rule)}
+      CONFIG_BASENAMES.each do |basename|
+        get_files_by_basename(basename).each do |file|
+          content = read_file_content(file)
+          dir = File.dirname(Noir::PathScope.expand(file))
+          @custom_page_extension_dirs << dir if Noir::JSRouteExtractor.strip_js_comments(content).includes?("pageExtensions")
+          # A test or e2e harness config: its routes are dropped like its pages.
+          next if ignored_next_path?(file) || Noir::JSRouteExtractor.test_file?(file, content)
+          rules = Noir::NextConfigRoutes.extract(content, file)
+          configs[dir] = {file, rules} unless rules.empty? || configs.has_key?(dir)
+        rescue IO::Error
+          next
+        end
+      end
+      configs
+    end
+
+    # The closest `next.config.*` directory above `path`.
+    private def config_dir_for(path : String) : String?
+      dir = File.dirname(Noir::PathScope.expand(path))
+      loop do
+        return dir if @next_base_paths.has_key?(dir)
+        parent = File.dirname(dir)
+        return if parent == dir
+        dir = parent
+      end
+    end
+
+    # An App Router `page.*`, or a Pages Router page outside `pages/api`:
+    # served as GET at the URL its place in the router tree gives. Parallel
+    # `@slot` and intercepting `(.)x` folders only render inside another
+    # route, so they are left out.
+    private def analyze_page_file(path : String, result : Array(Endpoint), mutex : Mutex)
+      ext = PAGE_EXTENSIONS.find { |e| path.ends_with?(e) } || return
+      return if path.ends_with?(".d.ts") || config_dir_for(path).try { |dir| @custom_page_extension_dirs.includes?(dir) }
+      if File.basename(path) == "page#{ext}" && (relative = project_router_relative(path, "app"))
+        dir = (parent = File.dirname(relative)) == "." ? "" : parent
+        return if dir.split("/").any? { |seg| seg.starts_with?('@') || seg.starts_with?("(.") }
+        url = app_route_url(path, dir) || return
+        urls = catch_all_urls(url.size > 1 ? url.rstrip('/') : url, dir)
+      elsif (relative = project_router_relative(path, "pages")) && !relative.starts_with?("api/")
+        stem = relative[0, relative.size - ext.size]
+        return if PAGES_ERROR_PAGES.includes?(stem) || stem.split("/").any?(&.starts_with?("_"))
+        urls = catch_all_urls(normalize_url("#{base_path_for(path)}/" + convert_segments(stem)), stem)
+      else
+        return
+      end
+
+      content = (read_file_content(path) rescue nil) || return
+      return if Noir::JSRouteExtractor.test_file?(path, content)
+      sanitized = Noir::JSRouteExtractor.strip_js_comments(content)
+      export = sanitized.match(PAGE_DEFAULT_EXPORT) || return
+      line = line_number_for_index(sanitized, export.begin(0))
+      urls.each do |served|
+        endpoint = Endpoint.new(served, "GET")
+        endpoint.kind = "page"
+        endpoint.details = Details.new(PathInfo.new(path, line))
+        Noir::URLPath.add_params(endpoint, served, Noir::URLPath::BRACE_CATCH_ALL)
+        mutex.synchronize { result << endpoint }
+      end
+    end
+
+    # A config rule's source, served at the methods of the one route its
+    # destination reaches in the same project (a redirect answers GET). An
+    # afterFiles or fallback source a file route answers is left out, as is
+    # one an earlier rule matches (redirects first): that rule applies instead.
+    private def emit_config_routes(configs : Hash(String, {String, Array(Noir::NextConfigRoutes::Rule)}), result : Array(Endpoint))
+      return if configs.empty?
+      served = result.map { |endpoint| {endpoint.method, endpoint.url} }.to_set
+      configs.each do |dir, (file, rules)|
+        routes = result.select do |endpoint|
+          endpoint.kind.in?("", "page") && endpoint.details.code_paths.first?.try { |info| config_dir_for(info.path) == dir }
+        end
+        earlier = [] of Endpoint
+        rules.each_with_index.to_a.sort_by! { |(rule, index)| {rule.table == "redirects" ? 0 : 1, index} }.each do |(rule, _)|
+          base = rule.base_path ? base_path_for(file) : ""
+          # An unconditional source it cannot write as a route may match any later one.
+          alternatives = Noir::NextConfigRoutes.alternatives(rule.source) || (rule.conditional ? next : break)
+          alternatives.each do |url, present|
+            source = base + (Noir::NextConfigRoutes.sample_path(rule.source, present) || next)
+            next unless matching_routes(source, earlier).empty?
+            next if rule.phase.in?("afterFiles", "fallback") && !matching_routes(source, routes).empty?
+            methods = rule.table == "redirects" ? ["GET"] : destination_methods(base, Noir::NextConfigRoutes.sample_path(rule.destination, present), routes)
+            full = base.empty? || url != "/" ? base + url : base
+            (methods || next).each do |method|
+              next unless served.add?({method, full})
+              endpoint = Endpoint.new(full, method)
+              endpoint.kind = rule.table.rchop('s')
+              endpoint.details = Details.new(PathInfo.new(file, rule.line))
+              Noir::URLPath.add_params(endpoint, full, Noir::URLPath::BRACE_CATCH_ALL)
+              endpoint.add_tag(Tag.new("conditional", "Applies only when the rule's has/missing conditions match", "analyzer")) if rule.conditional
+              result << endpoint
+            end
+          end
+          alternatives.each { |url, _| earlier << Endpoint.new(base.empty? || url != "/" ? base + url : base, "GET") } unless rule.conditional
+        end
+      end
+    end
+
+    # The methods of the one most specific route serving `sample`.
+    private def destination_methods(base : String, sample : String?, routes : Array(Endpoint)) : Array(String)?
+      matched = matching_routes(base + (sample || return), routes)
+      return if matched.empty?
+      best = matched.min_of { |endpoint| Noir::RouteMatcher.specificity(endpoint.url) }
+      top = matched.select { |endpoint| Noir::RouteMatcher.specificity(endpoint.url) == best }
+      return unless top.map(&.url).uniq!.size == 1
+      HTTP_METHODS.select { |method| top.any? { |endpoint| endpoint.method == method } }
+    end
+
+    # Matched as Next.js routes: `{*x}` (`[...x]`) takes one or more segments.
+    private def matching_routes(sample : String, routes : Array(Endpoint)) : Array(Endpoint)
+      routes.select do |endpoint|
+        details = endpoint.details
+        details.technology = "js_nextjs"
+        endpoint.details = details
+        Noir::RouteMatcher.route_regex(endpoint).try(&.matches?(sample))
+      end
+    end
+
+    # Every config is recorded, a missing `basePath` as "": a nested app
+    # without one must not inherit its parent's.
+    private def collect_base_paths : Hash(String, String)
+      base_paths = {} of String => String
+      CONFIG_BASENAMES.each do |basename|
+        get_files_by_basename(basename).each do |file|
+          content = Noir::JSRouteExtractor.strip_js_comments(read_file_content(file))
+          dir = File.dirname(Noir::PathScope.expand(file))
+          base_paths[dir] = config_base_path(content) || base_paths[dir]? || ""
+        rescue IO::Error
+          next
+        end
+      end
+      base_paths
+    end
+
+    # A string literal, or an identifier bound to one in the same file; anything
+    # else (env lookup, call, template) stays unresolved.
+    private def config_base_path(content : String) : String?
+      if literal = content.match(BASE_PATH_RE)
+        return literal[2].rstrip('/')
+      end
+      name = content.match(BASE_PATH_IDENT_RE).try { |m| m[1]? || "basePath" } || return
+      decl = /\b(?:const|let|var)\s+#{Regex.escape(name)}\s*(?::\s*string)?\s*=\s*(['"`])(\/[^'"`$\n]*)\1\s*(?:;|\n|\z)/
+      content.match(decl).try(&.[2].rstrip('/'))
+    end
+
+    # `basePath` of the closest `next.config.*` above `path`.
+    private def base_path_for(path : String) : String
+      return "" if @next_base_paths.values.all?(&.empty?)
+      config_dir_for(path).try { |dir| @next_base_paths[dir] } || ""
     end
 
     private def ignored_next_path?(path : String) : Bool
@@ -120,18 +302,29 @@ module Analyzer::Javascript
       base_relative_path(path).includes?("/pages/api/")
     end
 
-    private def analyze_pages_router_file(path : String, result : Array(Endpoint), mutex : Mutex, include_callee : Bool)
-      scoped = base_relative_path(path)
-      idx = scoped.index("/pages/api/")
-      return if idx.nil?
+    # `path` below `router_dir` (`app`, `pages/api`), which sits at the top
+    # of the closest Next.js project or in its `src/`: a project directory
+    # itself named `app` is not the router. Nil when no project root is that
+    # shape, and the caller falls back to the first marker in the path.
+    private def project_router_relative(path : String, router_dir : String) : String?
+      expanded = Noir::PathScope.expand(path)
+      root = @project_roots.select { |r| Noir::PathScope.under_normalized_root?(expanded, r) }.max_by?(&.size) || return
+      relative = Noir::PathScope.base_relative(expanded, root)
+      relative.lchop?("/#{router_dir}/") || relative.lchop?("/src/#{router_dir}/")
+    end
 
-      relative = scoped[(idx + "/pages/api/".size)..-1]
-      relative = strip_extension(relative)
+    private def analyze_pages_router_file(path : String, result : Array(Endpoint), mutex : Mutex, include_callee : Bool)
+      relative = project_router_relative(path, "pages/api") || begin
+        scoped = base_relative_path(path)
+        idx = scoped.index("/pages/api/") || return
+        scoped[(idx + "/pages/api/".size)..-1]
+      end
+      relative = strip_extension(relative, EXTENSIONS)
 
       # Skip private folders/files (leading underscore)
       return if relative.split("/").any?(&.starts_with?("_"))
 
-      url = "/api/" + convert_segments(relative)
+      url = "#{base_path_for(path)}/api/" + convert_segments(relative)
       url = normalize_url(url)
 
       begin
@@ -146,20 +339,32 @@ module Analyzer::Javascript
       methods = detect_pages_router_methods(sanitized)
       # Comments are blanked in place, so lines and callee positions still
       # match the file.
-      default_body_info = extract_default_export_body(sanitized)
-      default_source_line = default_body_info.try(&.[1]) || 1
+      table = Noir::JSHandlerTable.for(sanitized, path, include_callee)
+      default_body_info = table.default.try { |fn| fn if fn.direct }
 
+      scoped = Noir::JSRequestMethodScope.new(sanitized, methods).sources(path)
+
+      catch_all_urls(url, relative).each do |served|
+        emit_pages_router_endpoints(path, served, methods, sanitized, scoped, table, default_body_info, result, mutex, include_callee)
+      end
+    end
+
+    private def emit_pages_router_endpoints(path : String, url : String, methods : Array(String), sanitized : String,
+                                            scoped : Hash(String, String), table : Noir::JSHandlerTable::Table,
+                                            default_body_info : Noir::JSHandlerTable::Fn?, result : Array(Endpoint),
+                                            mutex : Mutex, include_callee : Bool)
+      default_source_line = default_body_info.try(&.body_line) || 1
       methods.each do |method|
         endpoint = Endpoint.new(url, method)
         handler = verb_export_handler(sanitized, path, method) || default_export_handler(sanitized, path, method)
-        body_info = extract_exported_method_body(sanitized, method) || default_body_info || same_file_body(sanitized, path, handler)
-        endpoint.details = Details.new(PathInfo.new(path, body_info.try(&.[1]) || default_source_line))
+        body_info = exported_method_fn(table, method) || default_body_info || same_file_fn(table, path, handler)
+        endpoint.details = Details.new(PathInfo.new(path, body_info.try(&.body_line) || default_source_line))
         endpoint.handler = handler
 
-        extract_path_params(url, endpoint)
-        extract_pages_router_params(sanitized, endpoint)
+        Noir::URLPath.add_params(endpoint, url, Noir::URLPath::BRACE_CATCH_ALL)
+        extract_pages_router_params(scoped[method], body_info.try(&.params) || "", endpoint)
         if include_callee
-          attach_callees(endpoint, path, body_info) if body_info
+          attach_js_callees(endpoint, body_info.callees) if body_info
         end
 
         mutex.synchronize { result << endpoint }
@@ -167,11 +372,11 @@ module Analyzer::Javascript
     end
 
     private def analyze_app_router_file(path : String, result : Array(Endpoint), mutex : Mutex, include_callee : Bool)
-      scoped = base_relative_path(path)
-      idx = scoped.index("/app/")
-      return if idx.nil?
-
-      relative = scoped[(idx + "/app/".size)..-1]
+      relative = project_router_relative(path, "app") || begin
+        scoped = base_relative_path(path)
+        idx = scoped.index("/app/") || return
+        scoped[(idx + "/app/".size)..-1]
+      end
       # Drop /route.ext
       EXTENSIONS.each do |ext|
         if relative.ends_with?("/route#{ext}")
@@ -183,15 +388,19 @@ module Analyzer::Javascript
         end
       end
 
-      # Skip private folders (leading underscore)
+      url = app_route_url(path, relative) || return
+      catch_all_urls(normalize_url(url), relative).each do |served|
+        analyze_route_handler_file(path, served, result, mutex, include_callee)
+      end
+    end
+
+    # The URL an `app/` directory serves below its config's basePath: route
+    # groups dropped, `[x]` as `{x}`. Nil inside a private `_folder`.
+    private def app_route_url(path : String, relative : String) : String?
       return if relative.split("/").any?(&.starts_with?("_"))
-
-      # Strip route groups (parenthesized segments)
       segments = relative.split("/").reject { |seg| seg.empty? || (seg.starts_with?("(") && seg.ends_with?(")")) }
-      converted = segments.map { |seg| convert_segment(seg) }
-
-      url = "/" + converted.join("/")
-      analyze_route_handler_file(path, normalize_url(url), result, mutex, include_callee)
+      converted = segments.map { |seg| Noir::URLPath.bracket_segment(seg, catch_all: true) }
+      "#{base_path_for(path)}/" + converted.join("/")
     end
 
     # Verb-exported Web `Request` handlers in one module, served at `url`.
@@ -205,28 +414,32 @@ module Analyzer::Javascript
       end
       sanitized = Noir::JSRouteExtractor.strip_js_comments(content)
 
-      methods = extract_app_router_methods(sanitized)
+      methods = extract_app_router_methods(sanitized, path, include_callee)
       methods = methods_from_reexport(path, sanitized) if methods.empty?
       return if methods.empty?
 
+      table = Noir::JSHandlerTable.for(sanitized, path, include_callee)
       methods.each do |method|
         endpoint = Endpoint.new(url, method)
         # Read from the blanked text: `export {\n  list as GET, // x\n}` hid
         # the alias, and the line fell back to 1.
         handler = verb_export_handler(sanitized, path, method)
-        method_body_info = extract_exported_method_body(sanitized, method)
-        # A wrapped handler's own body misses the helpers it calls
-        # (`validateRequest(req)` reading `apiKey`), so params keep reading
-        # the whole file there; the line and callees are the handler's.
-        param_source = method_body_info.try(&.[0]) || sanitized
-        method_body_info ||= same_file_body(sanitized, path, handler)
-        endpoint.details = Details.new(PathInfo.new(path, method_body_info.try(&.[1]) || 1))
+        method_body_info = exported_method_fn(table, method)
+        param_source = method_body_info.try(&.body)
+        method_body_info ||= same_file_fn(table, path, handler)
+        # A wrapped handler (`export const PUT = withErrors(async (req) =>
+        # …)`, or `withAuth(getHandler)` declared here) reads its own closure
+        # plus the same-file helpers it calls (`validateRequest(req)` reading
+        # `apiKey`); not the whole file, which holds the sibling verbs too.
+        param_source ||= wrapped_param_source(sanitized, table, method, method_body_info.try(&.body)) || verb_export_slice(sanitized, method)
+        same_file_line = handler.try { |h| h.line if h.path == path }
+        endpoint.details = Details.new(PathInfo.new(path, method_body_info.try(&.body_line) || same_file_line || 1))
         endpoint.handler = handler
 
-        extract_path_params(url, endpoint)
+        Noir::URLPath.add_params(endpoint, url, Noir::URLPath::BRACE_CATCH_ALL)
         extract_app_router_params(param_source, endpoint)
         if include_callee
-          attach_callees(endpoint, path, method_body_info) if method_body_info
+          attach_js_callees(endpoint, method_body_info.callees) if method_body_info
         end
 
         mutex.synchronize { result << endpoint }
@@ -246,19 +459,20 @@ module Analyzer::Javascript
       sanitized = Noir::JSRouteExtractor.strip_js_comments(content)
 
       seen = Set(String).new
+      table = Noir::JSHandlerTable.for(sanitized, path, include_callee)
 
       # export async function NAME(args) { ... }
       sanitized.scan(/export\s+async\s+function\s+(\w+)\s*\(([^)]*)\)/) do |match|
         action_name = match[1]
         next unless seen.add?(action_name)
-        register_server_action(path, action_name, match[2], sanitized, match, result, mutex, include_callee)
+        register_server_action(path, action_name, match[2], sanitized, table, match, result, mutex, include_callee)
       end
 
       # export const NAME = async (args) => { ... }
       sanitized.scan(/export\s+const\s+(\w+)\s*=\s*async\s*\(([^)]*)\)/) do |match|
         action_name = match[1]
         next unless seen.add?(action_name)
-        register_server_action(path, action_name, match[2], sanitized, match, result, mutex, include_callee)
+        register_server_action(path, action_name, match[2], sanitized, table, match, result, mutex, include_callee)
       end
 
       # Note: `export default` actions are unaddressable by name, and
@@ -266,48 +480,23 @@ module Analyzer::Javascript
     end
 
     private def register_server_action(path : String, action_name : String, args : String,
-                                       sanitized : String, match : Regex::MatchData,
-                                       result : Array(Endpoint), mutex : Mutex, include_callee : Bool)
-      param_body_info = extract_action_body(sanitized, match)
-      body = param_body_info.try(&.[0]) || ""
+                                       sanitized : String, table : Noir::JSHandlerTable::Table,
+                                       match : Regex::MatchData, result : Array(Endpoint), mutex : Mutex, include_callee : Bool)
+      param_body_info = table.exports[action_name]?.try { |fn| fn if fn.direct && fn.block }
+      body = param_body_info.try(&.body) || ""
 
       url = "/" + action_name
       endpoint = Endpoint.new(url, "POST")
       endpoint.kind = "server-action"
-      endpoint.details = Details.new(PathInfo.new(path, param_body_info.try(&.[1]) || line_number_for_index(sanitized, match.begin(0) || 0)))
+      endpoint.details = Details.new(PathInfo.new(path, param_body_info.try(&.body_line) || line_number_for_index(sanitized, match.begin(0) || 0)))
       endpoint.handler = Handler.new(action_name, path, line_number_for_index(sanitized, match.begin(0) || 0))
 
       extract_server_action_params(args, body, endpoint)
       # The blanked body: a commented-out declaration of the same name no
       # longer lends its callees.
-      attach_callees(endpoint, path, param_body_info) if include_callee && param_body_info
+      attach_js_callees(endpoint, param_body_info.callees) if include_callee && param_body_info
 
       mutex.synchronize { result << endpoint }
-    end
-
-    # Return the text and opening line for the braced function body that starts
-    # after the match's args list.
-    private def extract_action_body(content : String, match : Regex::MatchData) : Tuple(String, Int32)?
-      match_end = match.end(0)
-      return if match_end.nil?
-      extract_braced_body(content, match_end)
-    end
-
-    private def extract_default_export_body(content : String) : Tuple(String, Int32)?
-      match = content.match(/export\s+default\s+(?:async\s+)?function(?:\s+\w+)?\s*\([^)]*\)/)
-      if match
-        match_end = match.end(0)
-        return extract_braced_body(content, match_end) if match_end
-      end
-
-      arrow_match = content.match(/export\s+default\s+(?:async\s*)?(?:\([^)]*\)|\w+)(?:\s*:\s*[^=]+?)?\s*=>/)
-      if arrow_match
-        match_end = arrow_match.end(0)
-        return extract_braced_body(content, match_end) if match_end
-      end
-
-      alias_match = content.match(/export\s+default\s+([A-Za-z_$][\w$]*)\s*;?/)
-      extract_named_function_body(content, alias_match[1]) if alias_match
     end
 
     # The function serving `method` when the module exports the verb: the
@@ -323,14 +512,59 @@ module Analyzer::Javascript
         return function_handler(local, content, path) || Handler.new(local, path, line)
       end
       if m = content.match(EXPORT_VERB_CONST_RES[method])
-        wrapped_handler(content, m.end(0), path, method, line_number_for_index(content, m.begin(0)))
+        return wrapped_handler(content, m.end(0), path, method, line_number_for_index(content, m.begin(0)))
       end
+      # `export const { GET, POST } = handlers` (Auth.js v5)
+      if m = content.match(EXPORT_VERB_CONST_BRACE_RES[method])
+        Handler.new(method, path, line_number_for_index(content, m.begin(0)))
+      end
+    end
+
+    LOCAL_CALL_RE = /(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(/
+
+    # The wrapped function's body, else the wrapper call holding the inline
+    # closure, plus the bodies of the same-file functions it hands the
+    # request to (`validateRequest(req)`; one hop, never a sibling verb).
+    # Nil when the export is not a wrapper call.
+    private def wrapped_param_source(content : String, table : Noir::JSHandlerTable::Table, method : String, wrapped_body : String?) : String?
+      source = wrapped_body || begin
+        m = content.match(EXPORT_VERB_CONST_RES[method]) || return
+        rest = content[m.end(0)..]
+        call = rest.match(WRAPPER_CALL) || return
+        close = Noir::JSRouteExtractor.find_matching_paren(rest, call.end(0) - 1) || return
+        rest[0..close]
+      end
+      parts = [source]
+      seen = Set(String).new
+      source.scan(LOCAL_CALL_RE) do |local_call|
+        name = local_call[1]
+        next if HTTP_METHODS.includes?(name) || seen.includes?(name)
+        close = Noir::JSRouteExtractor.find_matching_paren(source, local_call.end(0) - 1) || next
+        args = split_top_level_commas(source[local_call.end(0)...close]).map(&.strip)
+        next unless args.any?(&.matches?(Noir::JSRouteExtractor::REQUEST_RECEIVER_NAME))
+        seen << name
+        local_block_fn(table, name).try { |fn| parts << fn.body }
+      end
+      parts.join("\n")
     end
 
     # `export const GET = withAuth(getHandler)`: the wrapped function's body
     # when it is declared in this file, for the line, params and callees.
-    private def same_file_body(content : String, path : String, handler : Handler?) : Tuple(String, Int32)?
-      extract_named_function_body(content, handler.name) if handler && handler.path == path
+    private def same_file_fn(table : Noir::JSHandlerTable::Table, path : String, handler : Handler?) : Noir::JSHandlerTable::Fn?
+      local_block_fn(table, handler.name) if handler && handler.path == path
+    end
+
+    # The function the module exports as `method`, written in place or
+    # aliased to a local (`export { list as GET }`); not one reached through
+    # a wrapper call.
+    private def exported_method_fn(table : Noir::JSHandlerTable::Table, method : String) : Noir::JSHandlerTable::Fn?
+      table.exports[method]?.try { |fn| fn if fn.direct }
+    end
+
+    # A top-level function with a braced body: `const norm = (s) => s.trim()`
+    # has none to read.
+    private def local_block_fn(table : Noir::JSHandlerTable::Table, name : String) : Noir::JSHandlerTable::Fn?
+      table.locals[name]?.try { |fn| fn if fn.direct && fn.block }
     end
 
     # The pages-router default export: a function declared in place, or the
@@ -412,46 +646,6 @@ module Analyzer::Javascript
       nil
     end
 
-    private def extract_exported_method_body(content : String, method : String) : Tuple(String, Int32)?
-      if body_info = extract_direct_exported_method_body(content, method)
-        return body_info
-      end
-
-      if local_name = exported_alias_for_method(content, method)
-        extract_named_function_body(content, local_name)
-      end
-    end
-
-    private def extract_direct_exported_method_body(content : String, method : String) : Tuple(String, Int32)?
-      # `method` is always one of HTTP_METHODS here, so the per-verb
-      # precompiled tables apply.
-      function_match = content.match(EXPORT_VERB_FUNCTION_SIG_RES[method])
-      if function_match
-        match_end = function_match.end(0)
-        return extract_braced_body(content, match_end) if match_end
-      end
-
-      const_match = content.match(EXPORT_VERB_CONST_ARROW_RES[method])
-      if const_match
-        match_end = const_match.end(0)
-        extract_braced_body(content, match_end) if match_end
-      end
-    end
-
-    private def extract_named_function_body(content : String, name : String) : Tuple(String, Int32)?
-      function_match = content.match(cached_regex("nextjs:named_fn:#{name}") { /(?:^|[^\w$])(?:async\s+)?function\s+#{Regex.escape(name)}\b\s*\([^)]*\)/ })
-      if function_match
-        match_end = function_match.end(0)
-        return extract_braced_body(content, match_end) if match_end
-      end
-
-      const_match = content.match(cached_regex("nextjs:named_const:#{name}") { /(?:const|let|var)\s+#{Regex.escape(name)}\s*=\s*(?:async\s*)?(?:\([^)]*\)|\w+)(?:\s*:\s*[^=]+?)?\s*=>/ })
-      if const_match
-        match_end = const_match.end(0)
-        extract_braced_body(content, match_end) if match_end
-      end
-    end
-
     private def exported_alias_for_method(content : String, method : String) : String?
       content.scan(/export\s+\{([^}]+)\}/) do |match|
         split_top_level_commas(match[1]).each do |part|
@@ -469,44 +663,6 @@ module Analyzer::Javascript
         end
       end
       nil
-    end
-
-    private def extract_braced_body(content : String, start_pos : Int32) : Tuple(String, Int32)?
-      open_pos = content.index('{', start_pos)
-      return if open_pos.nil?
-      depth = 1
-      i = open_pos + 1
-      # `content[i]` re-decodes UTF-8 from byte 0 on every call once the
-      # string isn't single_byte_optimizable? (any non-ASCII char), making
-      # this depth-scan O(n^2) on a large non-ASCII handler body. Index a
-      # pre-materialized Char array instead — same char-by-char semantics,
-      # O(1) per lookup.
-      chars = content.chars
-      while i < chars.size && depth > 0
-        case chars[i]
-        when '{'
-          depth += 1
-        when '}'
-          depth -= 1
-          break if depth == 0
-        end
-        i += 1
-      end
-      return if depth > 0
-
-      {content[(open_pos + 1)...i], line_number_for_index(content, open_pos)}
-    end
-
-    private def attach_callees(endpoint : Endpoint, path : String, body_info : Tuple(String, Int32))
-      body, open_brace_line = body_info
-      language = typescript_source?(path) ? :typescript : :javascript
-      Noir::JSCalleeExtractor.callees_for_function_body(body, path, open_brace_line, language: language).each do |name, callee_path, line|
-        endpoint.push_callee(Callee.new(name, path: callee_path, line: line))
-      end
-    end
-
-    private def typescript_source?(path : String) : Bool
-      path.ends_with?(".ts") || path.ends_with?(".tsx")
     end
 
     private def detect_pages_router_methods(content : String) : Array(String)
@@ -550,6 +706,10 @@ module Analyzer::Javascript
             end
           end
         end
+      end
+
+      Noir::JSRouteExtractor.strip_js_comments(content).scan(METHOD_PINNED_CALL) do |m|
+        inferred << m[1] unless inferred.includes?(m[1])
       end
 
       infer_switch_method_cases(content, bare).each do |method|
@@ -627,17 +787,29 @@ module Analyzer::Javascript
       methods
     end
 
-    private def extract_app_router_methods(content : String) : Array(String)
-      methods = [] of String
-      HTTP_METHODS.each do |m|
-        if content.match(EXPORT_VERB_FUNCTION_RES[m]) ||
-           content.match(EXPORT_VERB_CONST_RES[m]) ||
-           content.match(EXPORT_VERB_BRACE_RES[m]) ||
-           content.match(EXPORT_VERB_CONST_BRACE_RES[m])
-          methods << m
-        end
+    # The verbs the module exports, in any form the table sees (a verb named
+    # only inside a string or template is not one). A file that does not
+    # parse cleanly falls back to the export-shaped text.
+    private def extract_app_router_methods(content : String, path : String, include_callee : Bool = false) : Array(String)
+      table = Noir::JSHandlerTable.for(content, path, include_callee)
+      return HTTP_METHODS.select { |m| table.export_names.includes?(m) } unless table.parse_error?
+
+      HTTP_METHODS.select do |m|
+        content.matches?(EXPORT_VERB_FUNCTION_RES[m]) ||
+          content.matches?(EXPORT_VERB_CONST_RES[m]) ||
+          content.matches?(EXPORT_VERB_BRACE_RES[m]) ||
+          content.matches?(EXPORT_VERB_CONST_BRACE_RES[m])
       end
-      methods
+    end
+
+    # Param source for a verb whose function the table could not open: its
+    # own export up to the next one, never the whole file (which holds the
+    # sibling verbs too). A file with no verb token at all (wholesale
+    # `export * from`) is its own source.
+    private def verb_export_slice(content : String, method : String) : String
+      start = [EXPORT_VERB_FUNCTION_RES, EXPORT_VERB_CONST_RES, EXPORT_VERB_BRACE_RES, EXPORT_VERB_CONST_BRACE_RES]
+        .compact_map { |patterns| content.index(patterns[method]) }.min? || return content
+      content[start...(content.index(/\bexport\s/, start + 6) || content.size)]
     end
 
     # An app-router `route.ts` may re-export its verb handlers wholesale
@@ -661,64 +833,26 @@ module Analyzer::Javascript
         rescue
           next
         end
-        found = extract_app_router_methods(target_content)
+        found = extract_app_router_methods(target_content, target)
         found = methods_from_reexport(target, target_content, depth + 1) if found.empty?
         methods.concat(found)
       end
       methods.uniq
     end
 
-    private def extract_pages_router_params(content : String, endpoint : Endpoint)
-      # req.query.X and req.query["X"]
-      content.scan(/req\.query\.(\w+)/) do |m|
-        add_param(endpoint, m[1], "query")
-      end
-      content.scan(/req\.query\[['"]([^'"]+)['"]\]/) do |m|
-        add_param(endpoint, m[1], "query")
-      end
-
-      # Destructured query: const { foo, bar } = req.query
-      content.scan(/(?:const|let|var)\s*\{\s*([^}]+?)\s*\}\s*=\s*req\.query/) do |m|
-        extract_simple_destructure_params(m[1]).each do |name|
-          add_param(endpoint, name, "query")
-        end
-      end
-
-      # req.body.X and req.body["X"]
-      content.scan(/req\.body\.(\w+)/) do |m|
-        add_param(endpoint, m[1], "body")
-      end
-      content.scan(/req\.body\[['"]([^'"]+)['"]\]/) do |m|
-        add_param(endpoint, m[1], "body")
-      end
-
-      # Destructured body: const { foo, bar } = req.body
-      content.scan(/(?:const|let|var)\s*\{\s*([^}]+?)\s*\}\s*=\s*req\.body/) do |m|
-        extract_simple_destructure_params(m[1]).each do |name|
-          add_param(endpoint, name, "body")
-        end
-      end
-
-      # Headers — Pages Router (req object)
-      content.scan(/req\.headers\[['"]([^'"]+)['"]\]/) do |m| # req.headers["x-token"]
-        add_param(endpoint, m[1], "header")
-      end
-      content.scan(/req\.headers\[([A-Za-z_$]\w*)\]/) do |m| # req.headers[CONST] — unresolved
-        add_unresolved_param(endpoint, m[1], "header")
-      end
-      content.scan(/req\.headers\.(\w+)/) do |m| # req.headers.authorization
-        add_param(endpoint, m[1], "header")
-      end
-
-      # Cookies — Pages Router (req object)
-      content.scan(/req\.cookies\[['"]([^'"]+)['"]\]/) do |m| # req.cookies["session"]
-        add_param(endpoint, m[1], "cookie")
-      end
-      content.scan(/req\.cookies\[([A-Za-z_$]\w*)\]/) do |m| # req.cookies[CONST] — unresolved
-        add_unresolved_param(endpoint, m[1], "cookie")
-      end
-      content.scan(/req\.cookies\.(\w+)/) do |m| # req.cookies.session
-        add_param(endpoint, m[1], "cookie")
+    # The handler's reads through the request reader the serverless
+    # adapters share, which renames its first parameter to `req`. The Pages
+    # Router parses the body per its content type, so a field stays `body`.
+    private def extract_pages_router_params(content : String, params : String, endpoint : Endpoint)
+      handler = Noir::JSServerlessFunctionExtractor::Handler.new("default", params, content, 1, 1, [] of Noir::JSCalleeExtractor::Entry, [] of String)
+      Noir::JSServerlessFunctionExtractor.extract_request_params(handler, endpoint, :request)
+      # A dynamic segment's value is what `req.query.id` reads under `[id]`:
+      # it is the path parameter, not a query string key.
+      path_names = endpoint.params.select(&.param_type.==("path")).map(&.name)
+      endpoint.params.reject! { |param| param.param_type == "query" && path_names.includes?(param.name) }
+      endpoint.params.map! do |param|
+        param.param_type = "body" if param.param_type == "json"
+        param
       end
     end
 
@@ -726,6 +860,12 @@ module Analyzer::Javascript
       # request.nextUrl.searchParams.get("X") or searchParams.get("X")
       content.scan(/(?:searchParams|nextUrl\.searchParams)\.(?:get|getAll|has)\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |m|
         add_param(endpoint, m[1], "query")
+      end
+      # `const sp = request.nextUrl.searchParams; sp.get("X")`
+      content.scan(/(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[\w$.]+|new\s+URL\s*\([^()]*\))\.searchParams\s*(?:[;\n]|\z)/) do |m|
+        content.scan(cached_regex("nextjs:var_query:#{m[1]}") { /(?<![\w$.])#{Regex.escape(m[1])}\.(?:get|getAll|has)\s*\(\s*['"]([^'"]+)['"]\s*\)/ }) do |mm|
+          add_param(endpoint, mm[1], "query")
+        end
       end
 
       # await request.json() — body present; try to extract field access patterns
@@ -756,7 +896,7 @@ module Analyzer::Javascript
           form_vars << m[1] unless form_vars.includes?(m[1])
         end
         form_vars.each do |varname|
-          content.scan(cached_regex("nextjs:var_get:#{varname}") { /\b#{Regex.escape(varname)}\.get\s*\(\s*['"]([^'"]+)['"]\s*\)/ }) do |m|
+          content.scan(cached_regex("nextjs:var_form:#{varname}") { /\b#{Regex.escape(varname)}\.(?:get|getAll|has)\s*\(\s*['"]([^'"]+)['"]\s*\)/ }) do |m|
             add_param(endpoint, m[1], "form")
           end
         end
@@ -770,28 +910,29 @@ module Analyzer::Javascript
         add_unresolved_param(endpoint, m[1], "header")
       end
 
-      # Headers — Next.js server API: headers() from "next/headers"
-      content.scan(/headers\(\)\.get\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |m| # .get("literal")
-        add_param(endpoint, m[1], "header")
-      end
-      content.scan(/headers\(\)\.get\s*\(\s*([A-Za-z_$]\w*)\s*\)/) do |m| # .get(CONST) — unresolved
-        add_unresolved_param(endpoint, m[1], "header")
-      end
-
-      # Cookies — Next.js server API: cookies() from "next/headers"
-      content.scan(/cookies\(\)\.get\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |m| # .get("literal")
+      # Request cookies — NextRequest: request.cookies.get("session")
+      content.scan(/(?:request|req)\.cookies\.(?:get|has)\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |m|
         add_param(endpoint, m[1], "cookie")
       end
-      content.scan(/cookies\(\)\.get\s*\(\s*([A-Za-z_$]\w*)\s*\)/) do |m| # .get(CONST) — unresolved
-        add_unresolved_param(endpoint, m[1], "cookie")
-      end
-      content.scan(/(?:const|let|var)\s+(\w+)\s*=\s*(?:await\s+)?cookies\s*\(\s*\)/) do |m|
-        varname = m[1]
-        content.scan(cached_regex("nextjs:var_get:#{varname}") { /\b#{Regex.escape(varname)}\.get\s*\(\s*['"]([^'"]+)['"]\s*\)/ }) do |mm| # store.get("literal")
-          add_param(endpoint, mm[1], "cookie")
+
+      # headers() / cookies() from "next/headers", read in place
+      # (`headers().get`, Next 15's `(await headers()).get`) or through a
+      # variable (`const store = await cookies(); store.get`).
+      {"headers" => "header", "cookies" => "cookie"}.each do |fn, type|
+        content.scan(cached_regex("nextjs:call_get:#{fn}") { /#{fn}\(\)\)?\.get\s*\(\s*['"]([^'"]+)['"]\s*\)/ }) do |m| # .get("literal")
+          add_param(endpoint, m[1], type)
         end
-        content.scan(cached_regex("nextjs:var_get_ident:#{varname}") { /\b#{Regex.escape(varname)}\.get\s*\(\s*([A-Za-z_$]\w*)\s*\)/ }) do |mm| # store.get(CONST) — unresolved
-          add_unresolved_param(endpoint, mm[1], "cookie")
+        content.scan(cached_regex("nextjs:call_get_ident:#{fn}") { /#{fn}\(\)\)?\.get\s*\(\s*([A-Za-z_$]\w*)\s*\)/ }) do |m| # .get(CONST) — unresolved
+          add_unresolved_param(endpoint, m[1], type)
+        end
+        content.scan(cached_regex("nextjs:call_var:#{fn}") { /(?:const|let|var)\s+(\w+)\s*=\s*(?:await\s+)?#{fn}\s*\(\s*\)/ }) do |m|
+          varname = m[1]
+          content.scan(cached_regex("nextjs:var_get:#{varname}") { /\b#{Regex.escape(varname)}\.get\s*\(\s*['"]([^'"]+)['"]\s*\)/ }) do |mm| # store.get("literal")
+            add_param(endpoint, mm[1], type)
+          end
+          content.scan(cached_regex("nextjs:var_get_ident:#{varname}") { /\b#{Regex.escape(varname)}\.get\s*\(\s*([A-Za-z_$]\w*)\s*\)/ }) do |mm| # store.get(CONST) — unresolved
+            add_unresolved_param(endpoint, mm[1], type)
+          end
         end
       end
     end
@@ -806,6 +947,14 @@ module Analyzer::Javascript
       split_top_level_commas(args).each do |arg|
         arg = arg.strip
         next if arg.empty?
+        # `({ id, name: title = "" }: Input)`: the object's keys are the fields.
+        if arg.starts_with?('{') && (close = Noir::JSRouteExtractor.find_matching_brace(arg, 0))
+          split_top_level_commas(arg[1...close]).each do |prop|
+            key = prop.strip.split(/[:=]/, 2).first.strip
+            add_param(endpoint, key, "body") if key.matches?(/\A\w+\z/)
+          end
+          next
+        end
         # Strip type annotation (everything after `:`)
         name_part = arg.split(":").first.strip
         # Skip destructures, generics, default values, nested calls
@@ -854,10 +1003,12 @@ module Analyzer::Javascript
       destructure.split(",").map(&.strip).select(&.match(/^\w+$/))
     end
 
-    private def extract_path_params(url : String, endpoint : Endpoint)
-      url.scan(/\{(\w+)\}/) do |m|
-        add_param(endpoint, m[1], "path")
-      end
+    # `[[...seed]]` also serves the URL without the segment (`/api/og`).
+    private def catch_all_urls(url : String, relative : String) : Array(String)
+      m = url.match(/\/\{\*(\w+)\}\z/) || return [url]
+      return [url] unless relative.includes?("[[...#{m[1]}]]")
+      bare = url[0, url.size - m[0].size]
+      [bare.empty? ? "/" : bare, url]
     end
 
     private def add_param(endpoint : Endpoint, name : String, type : String)
@@ -872,32 +1023,9 @@ module Analyzer::Javascript
       endpoint.push_param(param)
     end
 
-    private def strip_extension(path : String) : String
-      EXTENSIONS.each do |ext|
-        return path[0..(path.size - ext.size - 1)] if path.ends_with?(ext)
-      end
-      path
-    end
-
     private def convert_segments(relative : String) : String
       segments = relative.split("/").reject(&.empty?)
-      segments.map { |seg| convert_segment(seg) }.join("/")
-    end
-
-    private def convert_segment(seg : String) : String
-      # Optional catch-all: [[...slug]]
-      if m = seg.match(/^\[\[\.\.\.(\w+)\]\]$/)
-        return "{#{m[1]}}"
-      end
-      # Catch-all: [...slug]
-      if m = seg.match(/^\[\.\.\.(\w+)\]$/)
-        return "{#{m[1]}}"
-      end
-      # Dynamic: [id]
-      if m = seg.match(/^\[(\w+)\]$/)
-        return "{#{m[1]}}"
-      end
-      seg
+      segments.map { |seg| Noir::URLPath.bracket_segment(seg, catch_all: true) }.join("/")
     end
 
     private def has_use_server_directive?(content : String) : Bool

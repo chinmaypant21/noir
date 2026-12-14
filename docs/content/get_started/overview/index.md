@@ -12,11 +12,11 @@ next_page_label = "Install Noir"
 Hi! I'm Hak, the Noir mascot. Here's what Noir does.
 {% end %}
 
-Noir is an open-source SAST tool. It reads source code and extracts the endpoints an application exposes: paths, methods, parameters, headers, cookies, and the source files behind them. Shadow APIs and undocumented routes come out as part of the same inventory; they aren't a separate mode.
+Noir is an open-source SAST tool. It reads source code and extracts the endpoints an application exposes: paths, methods, parameters, headers, cookies, and the source files behind them. Shadow APIs and undocumented routes come out as part of the same inventory.
 
 That inventory feeds three audiences:
 
-- **Human reviewers.** Security engineers and code auditors get a focused list of attacker-reachable entry points and the files, parameters, and tags around them, instead of having to skim the whole repository.
+- **Human reviewers.** Security engineers and code auditors get a focused list of attacker-reachable entry points and the files, parameters, and tags around them, instead of skimming the whole repository.
 - **AI auditors.** LLM-based SAST agents get the same focused list, plus per-endpoint review context (`--include callee` for 1-hop callees in plain output; `--ai-context` for guards, callees, sources, sinks, validators, and signals).
 - **DAST tools.** ZAP, Burp Suite, and Caido get a real route list to scan, including paths they would never have reached by crawling.
 
@@ -26,7 +26,7 @@ That inventory feeds three audiences:
 
 **Extract endpoints.** Static analysis pulls endpoints, parameters, headers, and cookies out of source, including the ones nobody documented.
 
-**Cover the stack.** A single binary supports 261 frameworks across 32 languages, including Crystal, Go, Java, JavaScript, Kotlin, PHP, Python, Ruby, Rust, and Swift. No plugins or per-language setup.
+**Cover the stack.** A single binary supports 277 frameworks across 32 languages, including Crystal, Go, Java, JavaScript, Kotlin, PHP, Python, Ruby, Rust, and Swift. No plugins or per-language setup.
 
 **Fall back to an LLM.** When a framework isn't natively supported, or its routing is too custom for static rules, point Noir at an LLM (OpenAI, Ollama, and so on) to fill the gap.
 
@@ -86,17 +86,7 @@ flowchart LR
     %% 4.67:1, the same pairing the primary CTA uses.
 {% end %}
 
-## Contributing
-
-Noir is open source and takes contributions. See the [Contributing Guide](https://github.com/owasp-noir/noir/blob/main/.github/CONTRIBUTING.md) for details.
-
-### Core team
-
-![The OWASP Noir co-leads.](https://raw.githubusercontent.com/owasp-noir/noir/refs/heads/main/docs/static/CORETEAM.svg)
-
-### Contributors
-
-![Avatars of the people who have contributed to OWASP Noir.](https://raw.githubusercontent.com/owasp-noir/noir/refs/heads/main/docs/static/CONTRIBUTORS.svg)
+<a id="contributing" href="../../contributing/">Contribute to OWASP Noir</a>
 
 ---
 

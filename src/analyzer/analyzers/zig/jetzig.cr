@@ -83,9 +83,10 @@ module Analyzer::Zig
 
       prepared = Noir::ZigCalleeExtractor.prepare(content)
       stripped = prepared[:non_code]
+      line_starts = prepared[:line_starts]
       # Strings preserved — `params.get("foo")` reads need the literal name.
       comment_stripped = prepared[:comments]
-      table = Noir::ZigCalleeExtractor.function_table_from(prepared[:non_code_chars], path)
+      table = Noir::ZigCalleeExtractor.function_table_from(prepared[:non_code_chars], path, line_starts)
       by_name = {} of String => Noir::ZigCalleeExtractor::FunctionInfo
       table.each { |info| by_name[info[:name]] ||= info }
 
@@ -96,7 +97,7 @@ module Analyzer::Zig
         method, suffix, has_id = spec
 
         url = build_url(resource, suffix)
-        line = Noir::ZigCalleeExtractor.line_at(stripped, match.begin(0) || 0)
+        line = Noir::ZigCalleeExtractor.line_at(line_starts, match.begin(0) || 0)
         details = Details.new(PathInfo.new(path, line))
 
         params = [] of Param
@@ -125,7 +126,9 @@ module Analyzer::Zig
     # function in the imported view module (which lives outside `app/views/`,
     # so it is resolved cross-file here).
     private def process_custom_routes(path : String, content : String, include_callee : Bool)
-      text = Noir::ZigCalleeExtractor.strip_comments(content)
+      prepared = Noir::ZigCalleeExtractor.prepare(content)
+      text = prepared[:comments]
+      line_starts = prepared[:line_starts]
       dir = File.dirname(path)
 
       text.scan(CUSTOM_ROUTE_RE) do |m|
@@ -134,8 +137,8 @@ module Analyzer::Zig
         import_rel = m[3]
         action = m[4]
 
-        line = Noir::ZigCalleeExtractor.line_at(text, m.begin(0) || 0)
-        endpoint = Endpoint.new(url, method, path_params(url), Details.new(PathInfo.new(path, line)))
+        line = Noir::ZigCalleeExtractor.line_at(line_starts, m.begin(0) || 0)
+        endpoint = Endpoint.new(url, method, Noir::URLPath.params(url, Noir::URLPath::COLON_IDENT), Details.new(PathInfo.new(path, line)))
 
         if include_callee
           view_path = Noir::PathScope.expand(File.join(dir, import_rel))
@@ -158,10 +161,6 @@ module Analyzer::Zig
         return Noir::ZigCalleeExtractor.callees_for_body(body[:body], body[:path], body[:start_line])
       end
       [] of Noir::ZigCalleeExtractor::Entry
-    end
-
-    private def path_params(url : String) : Array(Param)
-      url.scan(/:([A-Za-z_]\w*)/).map { |m| Param.new(m[1], "", "path") }
     end
 
     # Resource path = the view file path below `app/views/`, extension

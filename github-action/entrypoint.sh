@@ -14,7 +14,7 @@
 # (quotes, semicolons, backticks) cannot inject extra commands.
 
 error_exit() {
-    echo "Error: $1" >&2
+    printf 'Error: %s\n' "$1" >&2
     exit "$2"
 }
 
@@ -31,11 +31,14 @@ url="${INPUT_URL:-}"
 format="${INPUT_FORMAT:-json}"
 output_file="${INPUT_OUTPUT_FILE:-/tmp/noir_output.json}"
 techs="${INPUT_TECHS:-}"
+only_techs="${INPUT_ONLY_TECHS:-}"
 exclude_techs="${INPUT_EXCLUDE_TECHS:-}"
+exclude_path="${INPUT_EXCLUDE_PATH:-}"
 passive_scan="${INPUT_PASSIVE_SCAN:-false}"
 passive_scan_severity="${INPUT_PASSIVE_SCAN_SEVERITY:-high}"
 use_all_taggers="${INPUT_USE_ALL_TAGGERS:-false}"
 use_taggers="${INPUT_USE_TAGGERS:-}"
+tagger_rules="${INPUT_TAGGER_RULES:-}"
 include_path="${INPUT_INCLUDE_PATH:-false}"
 verbose="${INPUT_VERBOSE:-false}"
 debug="${INPUT_DEBUG:-false}"
@@ -69,7 +72,9 @@ set -- noir -b "$base_path" -f "$format" -o "$output_file"
 [ "$no_log" = "true" ]  && set -- "$@" --no-log
 [ -n "$url" ]           && set -- "$@" -u "$url"
 [ -n "$techs" ]         && set -- "$@" -t "$techs"
+[ -n "$only_techs" ]    && set -- "$@" --only-techs "$only_techs"
 [ -n "$exclude_techs" ] && set -- "$@" --exclude-techs "$exclude_techs"
+[ -n "$exclude_path" ]  && set -- "$@" --exclude-path "$exclude_path"
 
 if [ "$passive_scan" = "true" ]; then
     set -- "$@" -P
@@ -78,6 +83,7 @@ fi
 
 [ "$use_all_taggers" = "true" ]  && set -- "$@" -T
 [ -n "$use_taggers" ]            && set -- "$@" --use-taggers "$use_taggers"
+[ -n "$tagger_rules" ]           && set -- "$@" --tagger-rules "$tagger_rules"
 [ "$include_path" = "true" ]     && set -- "$@" --include-path
 [ "$verbose" = "true" ]          && set -- "$@" --verbose
 [ "$debug" = "true" ]            && set -- "$@" -d
@@ -111,19 +117,20 @@ fi
 # Execute
 # ==============================================================================
 
-# GitHub masks only `secrets.*` values, so an ai_key from `vars.*` or a
-# literal was printed here. Mask it for GitHub, and redact both secret flags
-# (a webhook URL carries its token in the path) for any other runner.
-[ -n "$ai_key" ] && echo "::add-mask::$ai_key"
-log_cmd=""
-prev=""
-for arg in "$@"; do
-    shown=$arg
-    case $prev in --ai-key|--export-webhook) shown="***" ;; esac
-    log_cmd="${log_cmd:+$log_cmd }$shown"
-    prev=$arg
-done
-echo "Executing command: $log_cmd"
+# GitHub already masks secrets.*. Register keys supplied through other inputs
+# as well, escaping workflow command data in the order the runner expects.
+if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "$ai_key" ]; then
+    awk 'BEGIN {
+        key = ENVIRON["INPUT_AI_KEY"]
+        gsub(/%/, "%25", key)
+        gsub(/\r/, "%0D", key)
+        gsub(/\n/, "%0A", key)
+        printf "::add-mask::%s\n", key
+    }'
+fi
+
+# Arguments can contain credentials anywhere in a URL or other input value.
+echo "Running Noir analysis"
 "$@"
 exit_code=$?
 
@@ -136,15 +143,14 @@ if [ $exit_code -eq 3 ] && [ -n "$fail_on" ]; then
 elif [ $exit_code -ne 0 ]; then
     error_exit "Noir command failed with exit code $exit_code" $exit_code
 fi
-[ ! -f "$output_file" ] && error_exit "Output file $output_file not found" 1
+[ ! -f "$output_file" ] && error_exit "Noir did not create the output file" 1
 
 # ==============================================================================
 # Process Output
 # ==============================================================================
 
 # GITHUB_OUTPUT may be absent when this image is run outside a GitHub
-# Action (e.g. ad-hoc `docker run`). Fall back to /dev/null so the
-# script still finishes cleanly with the scan results on disk.
+# Action (e.g. ad-hoc `docker run`). The scan results are still on disk.
 github_output="${GITHUB_OUTPUT:-/dev/null}"
 
 if [ "$format" = "json" ] || [ "$format" = "jsonl" ]; then
@@ -167,12 +173,12 @@ if [ "$format" = "json" ] || [ "$format" = "jsonl" ]; then
             passive_results=$(jq -c '.passive_results // []' "$output_file")
         fi
 
-        echo "endpoints=$endpoints_output" >> "$github_output"
-        echo "passive_results=$passive_results" >> "$github_output"
+        # Preserve the JSON escapes. Debian's /bin/sh echo expands sequences
+        # such as \n into real newlines, breaking GitHub's name=value format.
+        printf 'endpoints=%s\npassive_results=%s\n' "$endpoints_output" "$passive_results" >> "$github_output"
     else
         endpoints_output=$(tr -d '\n' < "$output_file")
-        echo "endpoints=$endpoints_output" >> "$github_output"
-        echo "passive_results=[]" >> "$github_output"
+        printf 'endpoints=%s\npassive_results=[]\n' "$endpoints_output" >> "$github_output"
     fi
 else
     # Non-JSON formats (plain, yaml, oas3, mermaid, ...) don't fit
@@ -189,12 +195,8 @@ fi
 # ==============================================================================
 
 if [ "$fail_on_matched" = "true" ]; then
-    echo "::error title=OWASP Noir::The diff matched fail_on ($fail_on)"
-    echo "Output format: $format"
-    echo "Output file:   $output_file"
+    echo "::error title=OWASP Noir::The diff matched fail_on"
     exit 3
 fi
 
 echo "Noir analysis completed successfully"
-echo "Output format: $format"
-echo "Output file:   $output_file"

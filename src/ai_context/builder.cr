@@ -1,9 +1,11 @@
 require "../models/endpoint"
 require "../utils/media_filter"
 require "../utils/http_symbols"
+require "../utils/js_literal_scanner"
 require "./patterns"
 require "./pattern_matcher"
 require "./source_reader"
+require "./transitive_sinks"
 
 module NoirAIContext
   # Builds an AIContext for each endpoint by running every populate
@@ -30,6 +32,11 @@ module NoirAIContext
     @reader : SourceReader
     @declared_types = {} of Tuple(String, String) => String?
     @repository_types = {} of String => Bool
+    @definition_headers = {} of String => Regex
+    @definition_lines = {} of Tuple(String, String) => Array(Int32)
+    @imported_names = {} of String => Set(String)
+    @helper_verdicts = {} of Tuple(String, Int32, String) => Bool
+    @inert_call_patterns = {} of Array(String) => Regex
 
     def initialize
       @reader = SourceReader.new
@@ -77,8 +84,9 @@ module NoirAIContext
       add_mobile_deep_link_source(context, endpoint, anchor, route_snippet)
       add_tag_entries(context, endpoint, anchor, route_snippet)
       add_graphql_resolver_signal(context, endpoint)
-      add_callee_entries(context, endpoint)
-      add_source_scan_entries(context, endpoint)
+      inert_helpers = add_callee_entries(context, endpoint)
+      add_source_scan_entries(context, endpoint, inert_helpers)
+      add_transitive_callee_sinks(context, endpoint)
       add_credential_from_source_signal(context, endpoint, anchor)
       add_missing_guard_signal(context, endpoint, anchor, route_snippet)
       add_combination_signals(context, endpoint, anchor, route_snippet)
@@ -298,6 +306,122 @@ module NoirAIContext
     # same word in regex.
     MUTATING_CALLEE_PATTERN = /\b(create|destroy|delete|update|save|insert|remove|drop|truncate|persist|flush|commit|rollback|set_)\w*/i
 
+    # Receivers whose mutating-named methods touch only a local value: a
+    # URL or search-param bag (`params.delete`, `redirSearchParams.delete`),
+    # headers, a bare Map/Set, a hash module, and a hash/HMAC built by a
+    # call (`crypto.createHash().update()`, `hashlib.sha256().update`).
+    # Case-sensitive: `Url.create` and `Digest.create` are model classes.
+    PURE_CALLEE_RECEIVER  = /\A(?:crypto|hashlib|hmac|hash|hasher|digest|\w*SearchParams|searchParams|params|urlParams|queryParams|headers|url|URI|ModelState|map|set)\z/
+    CRYPTO_FACTORY_CALLEE = /\A(?:create(?:Hash|Hmac|Cipheriv|Decipheriv|Sign|Verify)|md5|sha\d*)\z/
+    MUTATING_VERB_SEGMENT = /\A(?:create|destroy|delete|update|save|insert|remove|drop|truncate|persist|flush|commit|rollback|set_)/i
+    # Receiverless text helpers are identified by name alone because their definitions may be
+    # unavailable.
+    PURE_TEXT_HELPER_CALLEE = /\Aremove_?\w*?(?:links|html|markup|whitespace|spaces|newlines|accents|diacritics|emojis?|punctuation|chars|characters|ansi|prefix|suffix|quotes|markdown|formatting|trailing_?slash(?:es)?|slashes|extension|indent(?:ation)?)\z/i
+
+    # A state the name reports, not an action it takes: `SearchCondition.Deleted`,
+    # `saved_change_to_name?`, `persisted?`. Lowercase `ed` only, so
+    # `deleteDB` / `updateDNS` stay verbs.
+    STATE_NAMED_CALLEE = /\A(?:(?i:create|delete|update|remove|save|truncate)d|(?i:destroy|insert|persist|flush)ed|(?i:drop)ped|(?i:commit)ted)(?:[A-Z_]|\z)|\?\z/
+    # What a `create…` call builds when it only builds a value in memory:
+    # `createFormBuilder`, `CreateContext`, `CreateAPIError`,
+    # `createNotFoundException`, `createAuthUri`. Deliberately without
+    # `client` / `url` / `node`: an OAuth server's `createClient` and a
+    # shortener's `createUrl` write a record.
+    VALUE_FACTORY_NOUNS = Set{"builder", "context", "error", "exception", "uri"}
+    # Writing the audit trail is bookkeeping, not the state change a safe
+    # method must not make nor the object write a path identifier scopes:
+    # `auditLog.createAuditLog`, `Audit.create`, `downloadLogService.save`.
+    # Only for a verb that adds an entry (`auditLogs.delete` still mutates),
+    # and only for a log of that kind: a `timeLog` / `workoutLog` is the
+    # product's own record, and so is what an `analytics` / `metrics`
+    # service creates (`analytics.createDashboard`).
+    RECORD_NOUNS         = Set{"audit", "audits", "logger"}
+    RECORD_LOG_KINDS     = Set{"audit", "access", "action", "activity", "event", "download", "request", "error", "system", "operation", "login"}
+    RECORD_HOLDER_SUFFIX = Set{"service", "repository", "repo", "dao", "mapper", "store"}
+    RECORDING_VERBS      = Set{"create", "save", "insert", "persist"}
+    # What runs a command object, or hands it on to be run: `.call`, `.run!`,
+    # `.perform_later`, `.Execute`, `.new` (`CreateUser.new(params).call`),
+    # `.set` (`Job.set(wait: 5).perform_later`), Celery `.delay`.
+    INVOKER_CALLEE = /\A(?:call|new|set|bind|run|execute|invoke|handle|dispatch|process|delay|apply_async|perform(?:_\w+)?)(?:async)?[!?]?(?:\(\))?\z/i
+
+    # A callee changes state when a call in its chain is a mutating verb
+    # whose immediate receiver is not a known pure value. Judging the
+    # segment with its receiver keeps `crypto.createHash().update().digest`
+    # and `params.delete('debug')` out while `User.destroy`,
+    # `db.session.commit` and `doc.set().save` stay in.
+    def self.mutating_callee?(name : String) : Bool
+      return false unless name.matches?(MUTATING_CALLEE_PATTERN)
+      # Empty call arguments first: in `User.find(req.params.id).destroy`
+      # the `params` is an argument, not the receiver of `destroy`.
+      bare = name
+      loop do
+        stripped = bare.gsub(/\([^()]+\)/, "()")
+        break if stripped == bare
+        bare = stripped
+      end
+      # `/` splits Clojure's `user.service/create!`.
+      segments = bare.split(/\.|->|::|\//).map(&.strip.lstrip("$&*"))
+      segments.each_with_index.any? do |segment, idx|
+        # A name the chain passes through is a property or a namespace, not
+        # a call: `services.updateCheck.getVersion`, `book.createdDate.toUTC`,
+        # `PersistenceUtil.escapeLikePattern`. Unless what follows only runs
+        # it: `Templates::CreateAttachments.call`, `DestroyAppJob.perform_later`.
+        next false unless idx == segments.size - 1 || segment.ends_with?("()") ||
+                          (idx == segments.size - 2 && segments.last.matches?(INVOKER_CALLEE))
+        verb = segment.rchop("()")
+        next false unless verb.matches?(MUTATING_VERB_SEGMENT)
+        next false if verb.matches?(CRYPTO_FACTORY_CALLEE) || verb.matches?(STATE_NAMED_CALLEE)
+        words = name_words(verb)
+        receiver = idx == 0 ? nil : segments[idx - 1]
+        next false if value_type?(words) || value_factory?(words, receiver) || recording?(words, receiver)
+        next !verb.matches?(PURE_TEXT_HELPER_CALLEE) if receiver.nil?
+        if call = receiver.rchop?("()")
+          !call.matches?(CRYPTO_FACTORY_CALLEE)
+        else
+          !receiver.matches?(PURE_CALLEE_RECEIVER)
+        end
+      end
+    end
+
+    # `createAuditLog` / `CreateAsync` / `update_attribute!` as lowercase words.
+    private def self.name_words(identifier : String) : Array(String)
+      words = identifier.rstrip("!").underscore.split('_', remove_empty: true)
+      words.pop if words.size > 1 && words.last == "async"
+      words
+    end
+
+    # A data class or a factory: `UpdatePaymentViewModel(...)` constructs one.
+    private def self.value_type?(words : Array(String)) : Bool
+      words.last?.in?("dto", "factory") || words.last(2) == ["view", "model"]
+    end
+
+    # `create…` that builds a value in memory: by what it builds
+    # (`createFormBuilder`, `CreateAPIError`) or by what builds it
+    # (`CsrfTokenDto.create`, `StoreBrandingViewModel.CreateAsync`,
+    # `DbContextFactory.CreateContext`). Any other verb on such a receiver
+    # (`sessionFactory.save`) still mutates.
+    private def self.value_factory?(words : Array(String), receiver : String?) : Bool
+      return false unless words.first? == "create"
+      return true if VALUE_FACTORY_NOUNS.includes?(words.last) || words[1..] == ["read", "stream"]
+      return false if receiver.nil?
+      # Symfony's controller helper; `forms.createForm` in a form-builder
+      # product is a record.
+      return true if words.last == "form" && receiver.in?("this", "self")
+      !receiver.ends_with?("()") && value_type?(name_words(receiver))
+    end
+
+    private def self.recording?(words : Array(String), receiver : String?) : Bool
+      return false unless RECORDING_VERBS.includes?(words.first?)
+      record_noun?(words) || (!receiver.nil? && record_noun?(name_words(receiver)))
+    end
+
+    private def self.record_noun?(words : Array(String)) : Bool
+      return false unless idx = words.rindex { |word| !RECORD_HOLDER_SUFFIX.includes?(word) }
+      subject = words[idx]
+      return true if RECORD_NOUNS.includes?(subject)
+      subject.in?("log", "logs") && idx > 0 && RECORD_LOG_KINDS.includes?(words[idx - 1])
+    end
+
     # Suppression for unsafe_method: route handlers that branch on
     # `request.method` (Flask / Django) or `req.method` (Express,
     # Node, Go's r.Method, Java's request.getMethod()) typically
@@ -305,7 +429,8 @@ module NoirAIContext
     # split that into one endpoint per method but share the
     # callees list. The mutating callee in the GET endpoint is
     # often the POST branch's call, not actually reachable via GET.
-    METHOD_DISPATCH_PATTERN = /(?:request\.method\s*==|req\.method\s*==|r\.Method\s*==|request\.getMethod\(\)\s*\.equals|\.match\(\s*['"](?:GET|POST|PUT|PATCH|DELETE|QUERY)['"])/i
+    METHOD_DISPATCH_PATTERN  = /(?:request\.method\s*==|req\.method\s*==|r\.Method\s*==|request\.getMethod\(\)\s*\.equals|\.match\(\s*['"](?:GET|POST|PUT|PATCH|DELETE|QUERY)['"])/i
+    FORM_SUBMIT_CHECK_CALLEE = /(?:\.|->)(?:isSubmitted|isMethod|validate_on_submit)\z/
 
     private def add_unsafe_method_signal(context : AIContext, endpoint : Endpoint, anchor : PathInfo?, route_snippet : String?)
       return if endpoint.mobile?
@@ -314,8 +439,13 @@ module NoirAIContext
       return unless SAFE_METHODS.includes?(endpoint.method.upcase)
       return if context.signals.any? { |s| s.kind == "unsafe_method" }
 
-      mutating = endpoint.callees.find(&.name.matches?(MUTATING_CALLEE_PATTERN))
+      mutating = endpoint.callees.find { |callee| Builder.mutating_callee?(callee.name) }
       return unless mutating
+      # The same dispatch, spelled as a form check: the write sits behind
+      # `$form->isSubmitted()` / `form.validate_on_submit()` /
+      # `$request->isMethod('POST')`, which a GET never passes. Not Django's
+      # `form.is_valid()`: a form bound to `request.GET` passes it.
+      return if endpoint.callees.any?(&.name.matches?(FORM_SUBMIT_CHECK_CALLEE))
 
       # If the handler dispatches on HTTP method internally, we
       # can't tell from the callee list alone which branch the
@@ -682,7 +812,7 @@ module NoirAIContext
       return unless state_changing_endpoint?(endpoint)
       return unless endpoint.params.any? { |p| p.param_type == "path" && identifier_like?(p.name) }
 
-      mutating = endpoint.callees.find(&.name.matches?(MUTATING_CALLEE_PATTERN))
+      mutating = endpoint.callees.find { |callee| Builder.mutating_callee?(callee.name) }
       return unless mutating
 
       context.push_signal(AIContextEntry.new(
@@ -765,7 +895,7 @@ module NoirAIContext
         "route_definition",
         "#{endpoint.method} #{endpoint.url}",
         source: "route",
-        description: "Primary route registration or controller entrypoint",
+        description: endpoint.internal ? "Outbound client request declaration" : "Primary route registration or controller entrypoint",
         path: anchor.try(&.path),
         line: anchor.try(&.line),
         confidence: 100,
@@ -809,6 +939,8 @@ module NoirAIContext
     end
 
     private def add_method_signal(context : AIContext, endpoint : Endpoint, anchor : PathInfo?, route_snippet : String?)
+      # A client stub's verb changes the other service's state, not this one's.
+      return if endpoint.internal
       return unless state_changing_endpoint?(endpoint)
       return if graphql_read_endpoint?(endpoint)
       return if read_only_post_endpoint?(endpoint)
@@ -889,7 +1021,7 @@ module NoirAIContext
         "internal_endpoint",
         "#{endpoint.method} #{endpoint.url}",
         source: "endpoint",
-        description: "Analyzer marked this endpoint as internal-only or non-public",
+        description: "Outbound client declaration; the application sends requests to this endpoint rather than serving it",
         path: anchor.try(&.path),
         line: anchor.try(&.line),
         confidence: 78,
@@ -1103,7 +1235,15 @@ module NoirAIContext
 
     private def skip_param_signal?(endpoint : Endpoint, param : Param, pattern : PatternDefinition) : Bool
       return true if pattern.kind == "file_input" && param.param_type == "header"
+      # On a guarded route an `Authorization` / `X-API-Key` header or a
+      # session cookie is what that guard reads, and the guard is already
+      # reported. Without one the handler checks the secret itself
+      # (`X-Gitlab-Token` on a webhook), which is worth the signal.
+      if pattern.kind == "credential_input" && presented_credential_slot?(param.param_type)
+        return endpoint.tags.any?(&.guard?)
+      end
       return false unless pattern.kind == "identifier_input"
+      return true if endpoint.internal
       return !header_identifier_like?(param.name) if param.param_type == "header"
       return true if safe_kotlin_query_identifier_without_lookup?(endpoint, param)
       return false unless BODY_LIKE_PARAM_TYPES.includes?(param.param_type)
@@ -1145,6 +1285,7 @@ module NoirAIContext
 
     private def skip_param_tag_signal?(endpoint : Endpoint, param : Param, tag : Tag) : Bool
       return false unless tag.name == "idor" && tag.tagger == "Hunt"
+      return true if endpoint.internal
       return false unless endpoint.details.technology == "kotlin_spring"
       return false unless endpoint.method == "GET"
       return false unless param.param_type == "query" && identifier_like?(param.name)
@@ -1182,7 +1323,7 @@ module NoirAIContext
       endpoint.tags.each do |tag|
         next if skip_tag_signal?(context, endpoint, tag)
 
-        is_guard = guard_tag?(tag)
+        is_guard = tag.guard?
         # `authz` tags (NestJS @Roles, Rails authorize*, …) must become
         # authz_guard, not auth_guard — otherwise role checks look like
         # authentication and trigger false authz_absence.
@@ -1193,17 +1334,21 @@ module NoirAIContext
                       else
                         tag.name
                       end
-        signal_name = is_guard ? guard_name_from_tag(tag) : tag_signal_name(tag)
+        signal_name = is_guard ? tag.guard_name : tag_signal_name(tag)
         confidence = (tag.name == "auth" || tag.name == "authz") ? 86 : 74
+        tag_path = tag.path
+        entry_path = tag_path || anchor.try(&.path)
+        entry_line = tag_path ? tag.line : anchor.try(&.line)
+        entry_snippet = tag_path ? @reader.snippet_for(tag_path, tag.line, ROUTE_SNIPPET_RADIUS) : route_snippet
         entry = AIContextEntry.new(
           signal_kind,
           signal_name,
           source: tag.tagger,
           description: tag_ai_context_description(tag),
-          path: anchor.try(&.path),
-          line: anchor.try(&.line),
+          path: entry_path,
+          line: entry_line,
           confidence: confidence,
-          snippet: route_snippet
+          snippet: entry_snippet
         )
 
         if is_guard
@@ -1220,10 +1365,10 @@ module NoirAIContext
               signal_name,
               source: tag.tagger,
               description: tag.description,
-              path: anchor.try(&.path),
-              line: anchor.try(&.line),
+              path: entry_path,
+              line: entry_line,
               confidence: confidence,
-              snippet: route_snippet
+              snippet: entry_snippet
             ))
           end
         else
@@ -1335,8 +1480,12 @@ module NoirAIContext
       endpoint.mobile? ? SINK_PATTERNS : NON_MOBILE_SINK_PATTERNS
     end
 
-    private def add_callee_entries(context : AIContext, endpoint : Endpoint)
+    # Returns the names of project helpers judged inert (see
+    # `inert_project_helper`), so the source scan does not re-read their
+    # call in the handler as the sink their name suggests.
+    private def add_callee_entries(context : AIContext, endpoint : Endpoint) : Array(String)
       sink_patterns = sink_patterns_for(endpoint)
+      inert_helpers = [] of String
       endpoint.callees.each do |callee|
         callee_snippet = @reader.snippet_for(callee.path, callee.line, CALLEE_SNIPPET_RADIUS)
 
@@ -1351,22 +1500,116 @@ module NoirAIContext
           snippet: callee_snippet
         ))
 
-        if type = repository_call_type(callee.name, callee.path)
-          context.push_sink(repository_sink(callee.name, type, callee.path, callee.line, callee_snippet))
-        elsif handle_sink = file_handle_sink(callee, callee_snippet)
-          context.push_sink(handle_sink)
-        elsif (raw_sink = PatternMatcher.detect_from_patterns(callee.name, callee_snippet, sink_patterns, callee.path, callee.line, "callee")) &&
-              !in_memory_send_file?(raw_sink, callee)
-          sink = normalize_mobile_sink(endpoint, raw_sink)
-          context.push_sink(enrich_callee_sink(sink, callee, callee_snippet))
+        callee_sink(callee, callee_snippet, endpoint, sink_patterns, inert_helpers).try do |entry|
+          context.push_sink(entry)
         end
         unless context.sinks.any? { |entry| entry.kind == "sql" }
           helper_repository_sink(callee).try { |entry| context.push_sink(entry) }
         end
 
-        if validator = PatternMatcher.detect_from_patterns(callee.name, callee_snippet, VALIDATOR_PATTERNS, callee.path, callee.line, "callee")
+        if caller_check?(endpoint, callee)
+          add_caller_check_guards(context, callee, callee_snippet)
+        elsif named_guard_helper?(context, callee)
+          # Already a guard; not also an input validator.
+        elsif validator = PatternMatcher.detect_from_patterns(callee.name, callee_snippet, VALIDATOR_PATTERNS, callee.path, callee.line, "callee")
           context.push_validator(validator)
         end
+      end
+      inert_helpers
+    end
+
+    private def callee_sink(callee : Callee,
+                            callee_snippet : String?,
+                            endpoint : Endpoint,
+                            sink_patterns : Array(PatternDefinition),
+                            inert_helpers : Array(String)? = nil) : AIContextEntry?
+      if type = repository_call_type(callee.name, callee.path)
+        return repository_sink(callee.name, type, callee.path, callee.line, callee_snippet)
+      elsif handle_sink = file_handle_sink(callee, callee_snippet)
+        return handle_sink
+      elsif (raw_sink = PatternMatcher.detect_from_patterns(callee.name, callee_snippet, sink_patterns, callee.path, callee.line, "callee")) &&
+            !in_memory_send_file?(raw_sink, callee) && !ktor_data_respond?(raw_sink, callee, callee_snippet)
+        if helper = inert_project_helper(raw_sink, callee, endpoint, sink_patterns)
+          inert_helpers << helper if inert_helpers
+          return
+        else
+          sink = normalize_mobile_sink(endpoint, raw_sink)
+          return enrich_callee_sink(sink, callee, callee_snippet)
+        end
+      elsif select_sink = built_select_sink(callee, callee_snippet)
+        return select_sink
+      end
+      nil
+    end
+
+    # A handler that calls `validateSession(req, res)` or
+    # `principal.validate_admin_session()` is guarded by that call, wherever
+    # in the body it sits; the route-scope scan only reads the first lines.
+    #
+    # Not when the name cannot be taken at its word, in which case the
+    # callee stays the validator it was read as before: the framework said
+    # the route admits anonymous callers; the route is a login step
+    # (`/login`, `/verify`, `/reset-password`) that takes the credential
+    # itself, so `validate_auth(username, password)` is the login and not a
+    # guard on it; or the callee is the route's own handler. A bare `/auth/`
+    # prefix is not such a step: a whole API can be mounted under it.
+    private def caller_check?(endpoint : Endpoint, callee : Callee) : Bool
+      return false unless callee.name.matches?(CALLER_CHECK)
+      return false if endpoint.tags.any? { |tag| tag.name == "anonymous" }
+      return false if endpoint.url.matches?(AUTH_LIFECYCLE_SEGMENT_PATTERN) && takes_credential?(endpoint)
+
+      !handler_reference?(endpoint, callee)
+    end
+
+    # A secret the route checks itself (body / query / form / path:
+    # password, reset token, …). An `Authorization` header or session
+    # cookie is the caller presenting an already-issued credential to the
+    # auth layer, which every guarded route inherits.
+    private def takes_credential?(endpoint : Endpoint) : Bool
+      endpoint.params.any? do |param|
+        !presented_credential_slot?(param.param_type) &&
+          PatternMatcher.matches_any?(param.name, CREDENTIAL_INPUT_NAME_PATTERNS)
+      end
+    end
+
+    # The route's own handler, which some analyzers list among its callees:
+    # by name, or as what the line that registers it names
+    # (`r.POST("/session", h.ValidateSession)`).
+    private def handler_reference?(endpoint : Endpoint, callee : Callee) : Bool
+      name = callee.name.split(/\.|->|::/).last
+      return true if endpoint.handler.try(&.name.split(/[.#:@]/).last) == name
+      return false unless (path = callee.path) && (line = callee.line)
+
+      !!@reader.lines_for(path)[line - 1]?.try(&.matches?(CALLER_CHECK_AS_HANDLER))
+    end
+
+    # The helper a framework tagger already names as the route's auth check
+    # (`Protected by Next.js helper \`verifyUser()\``): its `verify…` name
+    # is about the caller, not the input.
+    private def named_guard_helper?(context : AIContext, callee : Callee) : Bool
+      guard_helper_names(context).includes?(callee.name.split(/\.|->|::/).last)
+    end
+
+    private def guard_helper_names(context : AIContext) : Array(String)
+      context.guards.compact_map { |guard| guard.name.match(/`([A-Za-z_$][\w$]*)\(\)`/).try(&.[1]) }
+    end
+
+    private def add_caller_check_guards(context : AIContext, callee : Callee, snippet : String?)
+      { {AUTH_GUARD_PATTERNS, CALLER_AUTH_CHECK}, {AUTHZ_GUARD_PATTERNS, CALLER_ACCESS_CHECK} }.each do |patterns, check|
+        pattern = patterns.first
+        next unless callee.name.matches?(check)
+        next if context.guards.any? { |guard| guard.kind == pattern.kind }
+
+        context.push_guard(AIContextEntry.new(
+          pattern.kind,
+          callee.name,
+          source: "callee",
+          description: pattern.description,
+          path: callee.path,
+          line: callee.line,
+          confidence: pattern.confidence,
+          snippet: snippet
+        ))
       end
     end
 
@@ -1404,13 +1647,312 @@ module NoirAIContext
 
     SEND_IN_MEMORY_BUFFER = /\bsend_?file\s*\(\s*#{IN_MEMORY_BUFFER}/i
 
+    # Ktor's `call.respond(x)` serializes `x` through content negotiation. It
+    # renders a template only for a template plugin's content
+    # (`FreeMarkerContent(...)`, `ThymeleafContent(...)`), which the file
+    # either names at the call or imports from the plugin's package.
+    KTOR_TEMPLATE_CONTENT = /\b(?:FreeMarker|Thymeleaf|Mustache|Velocity|VelocityTools|Pebble|Jte|Kte)Content\b/
+    KTOR_TEMPLATE_IMPORT  = /\A\s*import\s+io\.ktor\.(?:server\.)?(?:freemarker|thymeleaf|mustache|velocity|pebble|jte)\b/
+
+    private def ktor_data_respond?(sink : AIContextEntry, callee : Callee, snippet : String?) : Bool
+      return false unless sink.kind == "template_render" && callee.name == "call.respond"
+      return false unless (path = callee.path) && path.ends_with?(".kt")
+      return false if snippet.try(&.matches?(KTOR_TEMPLATE_CONTENT))
+      @reader.lines_for(path).none?(&.matches?(KTOR_TEMPLATE_IMPORT))
+    end
+
+    # Sink kinds whose callee names are words a project reuses for its own
+    # helpers (`render`, `unserialize`). The other kinds keep the name match:
+    # their catalogs miss common body forms (Python `open(`, Django
+    # `HttpResponseRedirect`), so judging a helper's body would drop real ones.
+    BODY_JUDGED_SINK_KINDS = Set{"template_render", "deserialization"}
+
+    # What a helper's body does when it renders or revives, beyond the kind's
+    # own catalog: Django `render_to_string`, Go `tpls.ExecuteTemplate(w, ...)`,
+    # Thymeleaf `engine.process(view, c)`, a PHP `include` of a variable view
+    # path; `from pickle import loads` + bare `loads(d)`, `yaml.unsafe_load`,
+    # `cloudpickle.loads`, `pickle.Unpickler(...).load()`, Ruby
+    # `Marshal.restore`. Body-only: the callee-name catalog stays as narrow as
+    # it was.
+    HELPER_BODY_SINK_CALLS = {
+      "template_render" => /\brender_to_string\b|\bExecute(?:Template)?\s*\(|\b\w*(?:engine|template|tpl|tmpl|view)\w*\.(?:process|render|execute|evaluate|merge|fill)\w*\s*\(|\bget_template\b|\bTemplateResponse\b|\bModelAndView\b|\b(?:include|require)(?:_once)?\b[^;|]*\$|(?<![\w.>])view\s*\(|\b(?:ERB|Erubi|Liquid|Handlebars|Mustache|Jinja2?|Velocity|Twig)\b/i,
+      "deserialization" => /\b\w*pickle\.\w*load|\b(?:dill|shelve|marshal|jsonpickle)\.\w*load|\bUnpickler\b|(?<![\w.])loads?\s*\(|\b(?:yaml|YAML|Psych)\.(?:unsafe_|full_)?load\b|\bMarshal\.(?:load|restore)\b|\bObjectInputStream\b|\breadObject\b|\b(?:BinaryFormatter|SoapFormatter|LosFormatter|NetDataContractSerializer)\b|\bunserialize\s*\(/,
+    }
+
+    # A call in a helper's body the judge cannot follow but that may well be
+    # the render / revive, by the call's last segment, qualified or not
+    # (`torch.load(b)`, `Oj.load`, `$smarty->display($tpl)`,
+    # `ERB.new(src).result(binding)`, `cfg.getTemplate(n).process(m, out)`):
+    # such a helper keeps its sink.
+    SINKISH_CALL_NAME = {
+      "template_render" => /render|template|tpl|tmpl|view|display|fetch|result|process|merge|evaluate|compile/i,
+      "deserialization" => /load|restore|deserial|unserial|unmarshal|unpickle|decode|revive|thaw/i,
+    }
+
+    # Receivers whose `loads` / `decode` revive no objects: the JSON
+    # modules, byte codecs, and a name bound in the body to itsdangerous'
+    # signed-JSON serializers (CTFd: `s = URLSafeTimedSerializer(secret)`
+    # then `s.loads(...)`). Ruby's `JSON.load` / `JSON.restore` are the
+    # exception: they honour `create_additions` and revive objects.
+    SAFE_DECODE_RECEIVER  = /\A(?:json|simplejson|ujson|orjson|JSON|base64|binascii|codecs)\z/
+    SAFE_SERIALIZER_CLASS = /\b(?:URLSafe)?(?:Timed)?(?:JSONWebSignature)?Serializer\b|\b(?:Timestamp)?Signer\b|\bJSONDecoder\b/
+
+    # Every call in a helper body: an optional receiver (`torch`, `$smarty`,
+    # none after `)`), the operator, and the called name.
+    HELPER_BODY_CALL     = /(?:(?<recv>\$?\w+)?(?<op>\.|->|::)\s*)?(?<![\w$\\])(?<name>\w+)\s*\(/
+    HELPER_BODY_KEYWORDS = Set{"if", "elif", "for", "while", "switch", "catch", "return", "def", "fun", "function", "func", "fn", "sub", "new", "not", "and", "or", "in", "print", "super", "lambda", "with", "match", "when", "unless", "until"}
+
+    # Extensions where a bare call reaches a method of the caller's own class
+    # (Kotlin `render(id)` inside the controller, a Ruby private method).
+    # Elsewhere a bare name is a module-level function.
+    OWN_CLASS_CALL_EXTS = Set{".java", ".kt", ".cs", ".scala", ".groovy", ".swift", ".dart", ".rb", ".cr"}
+
+    CLASS_HEADER = /\A\s*(?:(?:public|private|protected|internal|static|final|abstract|sealed|open|data|partial|export|default|inner)\s+)*(?:class|object|module|struct|interface|trait|impl|enum|record|defmodule)\b/
+    # A Kotlin `companion object` belongs to its class: a bare call reaches it.
+    COMPANION_HEADER = /\A\s*(?:(?:private|internal|public)\s+)?companion\s+object\b/
+
+    # Lines that bring names in from elsewhere: Python `from x import a as
+    # render`, `import` / `use` statements, `require(...)`.
+    IMPORT_LINE = /\A\s*(?:from\s+\S+\s+import|import|use)\b|\brequire\s*\(/
+
+    # A callee the project defines itself (Kotlin `private fun render(id)`
+    # returning a Map, a `def unserialize` wrapping itsdangerous `loads`): the
+    # name is the project's choice, so the sink stands only when the
+    # definition's body reaches that kind's call (`render_template(`,
+    # `pickle.loads(`, `engine.process(`), directly or through a same-file
+    # helper it calls. A framework `render` / PHP `unserialize` has no
+    # definition in the project and keeps the name match, and so does any
+    # case the judge is unsure of. Returns the helper's name when it is inert.
+    # Use the reported definition line or an indentation-scoped definition in the call-site file.
+    # Call-site-only evidence cannot locate a definition in another file.
+    private def inert_project_helper(sink : AIContextEntry, callee : Callee, endpoint : Endpoint, patterns : Array(PatternDefinition)) : String?
+      return unless BODY_JUDGED_SINK_KINDS.includes?(sink.kind)
+      return unless pattern = patterns.find { |entry| entry.kind == sink.kind }
+      return unless (path = callee.path) && (line = callee.line)
+      return unless match = callee.name.match(/\A((?:self|this)\.|\$this->|@)?(\w+)\z/)
+      name = match[2]
+      return if imported_names(path).includes?(name)
+
+      lines = @reader.lines_for(path)
+      if lines[line - 1]?.try(&.matches?(definition_header(name)))
+        candidates = [line]
+        caller_line = caller_line_in(endpoint, path)
+      else
+        candidates = definition_lines(path, name)
+        caller_line = line
+      end
+      self_call = !match[1]?.nil?
+      return unless def_line = candidates.find { |candidate| definition_in_scope?(path, lines, candidate, caller_line, self_call) }
+
+      name unless helper_reaches_kind?(path, def_line, name, pattern)
+    end
+
+    # Whether the body of `name` (defined at `def_line`) reaches a call of
+    # `pattern`'s kind. Unsure answers are `true`. Memoized per definition
+    # and kind; a definition already being judged further up a call cycle
+    # counts as reaching it (unsure), so recursion keeps the sink.
+    private def helper_reaches_kind?(path : String, def_line : Int32, name : String, pattern : PatternDefinition) : Bool
+      key = {path, def_line, pattern.kind}
+      cached = @helper_verdicts[key]?
+      return cached unless cached.nil?
+
+      @helper_verdicts[key] = true
+      @helper_verdicts[key] = judge_helper_body(path, def_line, name, pattern)
+    end
+
+    private def judge_helper_body(path : String, def_line : Int32, name : String, pattern : PatternDefinition) : Bool
+      return true unless body = @reader.route_scope_snippet_for(path, def_line, 40, 4000)
+
+      body = body.sub(definition_header(name), "")
+      return true if (pattern.source_patterns + pattern.name_patterns).any? { |regex| body.matches?(regex) }
+      return true if HELPER_BODY_SINK_CALLS[pattern.kind]?.try { |regex| body.matches?(regex) }
+
+      sinkish = SINKISH_CALL_NAME[pattern.kind]
+      lines = @reader.lines_for(path)
+      body.scan(HELPER_BODY_CALL) do |call|
+        called = call["name"]
+        next if HELPER_BODY_KEYWORDS.includes?(called) || called == name
+        receiver = call["recv"]?
+        self_call = receiver == "self" || receiver == "this"
+
+        if call["op"]?.nil? || self_call
+          found = definition_lines(path, called).find do |candidate|
+            definition_in_scope?(path, lines, candidate, def_line, self_call)
+          end
+          if found
+            return true if helper_reaches_kind?(path, found, called, pattern)
+            next
+          end
+        end
+        next unless called.matches?(sinkish)
+        next if receiver && safe_decode_receiver?(receiver, called, body)
+        return true
+      end
+      false
+    end
+
+    private def safe_decode_receiver?(receiver : String, called : String, body : String) : Bool
+      if receiver.matches?(SAFE_DECODE_RECEIVER)
+        return !(receiver == "JSON" && (called == "load" || called == "restore"))
+      end
+
+      !!body.match(/\b#{Regex.escape(receiver)}\s*=\s*([^|\n]+)/).try(&.[1].matches?(SAFE_SERIALIZER_CLASS))
+    end
+
+    # The handler's line in `path`, when the endpoint's handler or route
+    # declaration is in that file.
+    private def caller_line_in(endpoint : Endpoint, path : String) : Int32?
+      if (handler = endpoint.handler) && handler.path == path && (line = handler.line)
+        return line
+      end
+      endpoint.details.code_paths.find { |info| info.path == path }.try(&.line)
+    end
+
+    private def definition_lines(path : String, name : String) : Array(Int32)
+      @definition_lines[{path, name}] ||= begin
+        header = definition_header(name)
+        result = [] of Int32
+        @reader.lines_for(path).each_with_index { |text, idx| result << idx + 1 if text.includes?(name) && text.matches?(header) }
+        result
+      end
+    end
+
+    # A self-qualified call (`self.render`) reaches a method of the caller's
+    # own class. A bare one reaches a function outside any class, or, in
+    # OWN_CLASS_CALL_EXTS, a method of the caller's own class: Tornado's
+    # `self.render` does not reach a sibling `UIModule.render`, Django's bare
+    # `render` not a `Badge.render` method.
+    private def definition_in_scope?(path : String, lines : Array(String), def_line : Int32, caller_line : Int32?, self_call : Bool) : Bool
+      def_class = enclosing_class_line(lines, def_line - 1)
+      caller_class = caller_line.try { |line| enclosing_class_line(lines, line - 1) }
+      return !def_class.nil? && def_class == caller_class if self_call
+
+      def_class.nil? || (OWN_CLASS_CALL_EXTS.includes?(File.extname(path)) && def_class == caller_class)
+    end
+
+    # Find the enclosing class or module by indentation. A body aligned with its header is read
+    # as top-level code.
+    private def enclosing_class_line(lines : Array(String), idx : Int32) : Int32?
+      return unless text = lines[idx]?
+      indent = text.size - text.lstrip.size
+      return if indent == 0
+
+      (idx - 1).downto(0) do |i|
+        line = lines[i]
+        next if line.strip.empty?
+        line_indent = line.size - line.lstrip.size
+        next unless line_indent < indent
+        indent = line_indent
+        return i if line.matches?(CLASS_HEADER) && !line.matches?(COMPANION_HEADER)
+        return if line_indent == 0
+      end
+      nil
+    end
+
+    # Every identifier on the file's import lines (`from django.shortcuts
+    # import render`, `from flask import render_template as render`,
+    # `use crate::views::render`, `const { render } = require(...)`, a
+    # parenthesized Python import list): a call to one of them is not to a
+    # local helper.
+    private def imported_names(path : String) : Set(String)
+      @imported_names[path] ||= begin
+        names = Set(String).new
+        open_list = false
+        @reader.lines_for(path).each do |line|
+          next unless open_list || line.matches?(IMPORT_LINE)
+          line.scan(/\w+/) { |word| names << word[0] }
+          open_list = line.includes?('(') && !line.includes?(')') if line.matches?(/\A\s*from\s/)
+          open_list = false if open_list && line.includes?(')')
+        end
+        names
+      end
+    end
+
+    # `def name`, `fun name`, `function name`, `func (r *T) name`, `fn name`,
+    # `sub name`, `const name = `, or a modifier-led JVM / .NET method
+    # (`private Map<String, Object> name(`).
+    private def definition_header(name : String) : Regex
+      @definition_headers[name] ||= /(?:\b(?:def|defp|fun|function|func|fn|sub)\s+(?:\([^)]*\)\s*)?(?:self\.)?|\b(?:const|let|var)\s+|\b(?:public|private|protected|internal|static)\s+(?:[\w<>\[\],.?]+\s+)*)#{Regex.escape(name)}\b(?!\s*\.)/
+    end
+
+    # `User.select("#{params[:col]}")`, `Report.where("title LIKE '%#{q}%'")`,
+    # `Report.all.order("created_at #{dir}")`, SQLAlchemy `select(text(...))`:
+    # a query-builder method whose first argument is built at run time is SQL
+    # whatever the receiver. Fixed column/hash arguments and bound placeholder
+    # calls (`Report.where("title LIKE ?", "%#{q}%")`) stay out, as do lambdas
+    # and data-frame column picks (`df.select(f"col_{i}")`).
+    SELECT_BUILT_ARGUMENT  = /#\{|\$\{|\bf["']|["']\s*(?:\+|%|\.\s*\$)|\+\s*["']|\btext\s*\(|\bArel\.sql\b|\bSprintf\b|\.format\s*\(/
+    SELECT_LAMBDA_ARGUMENT = /\A\s*(?:\(?[\w\s,]*\)?\s*=>|&:|\{\s*\||lambda\b|->|fn\b|function\b|\|)/
+    DATA_FRAME_RECEIVER    = /(?:\A|\.)(?:\w*_?df|\w*[fF]rame|pl|pd)\.select\z/i
+    BUILT_QUERY_CALLEE     = /(?:\A|[.:>])select\z|(?:\.|->|::)(?:where(?:\.not)?|order|reorder|having|joins|group|pluck)\z/i
+
+    private def built_select_sink(callee : Callee, snippet : String?) : AIContextEntry?
+      return unless callee.name.matches?(BUILT_QUERY_CALLEE)
+      return if callee.name.matches?(DATA_FRAME_RECEIVER)
+      return unless (path = callee.path) && (line = callee.line)
+      return unless text = @reader.lines_for(path)[line - 1, 4]?.try(&.join('\n'))
+      method = callee.name.split(/\.|->|::/).last
+      return unless call = text.match(/\b#{Regex.escape(method)}\s*\(/i)
+      open_idx = call.end - 1
+      close_idx = Noir::JSLiteralScanner.find_matching_paren(text, open_idx) || text.size
+      argument = first_call_argument(text[open_idx + 1...close_idx])
+      return if argument.matches?(SELECT_LAMBDA_ARGUMENT)
+      return unless argument.matches?(SELECT_BUILT_ARGUMENT)
+
+      AIContextEntry.new(
+        "sql",
+        callee.name,
+        source: "callee",
+        description: "SQL query method whose argument is built from run-time values",
+        path: path,
+        line: line,
+        confidence: 78,
+        snippet: snippet
+      )
+    end
+
+    # The first top-level argument of a call's parameter list, so bound-value
+    # arguments after a static placeholder (`where("x LIKE ?", "%#{q}%")`) are
+    # not mistaken for an interpolated SQL fragment.
+    private def first_call_argument(args : String) : String
+      quote : Char? = nil
+      escaped = false
+      paren_depth = 0
+      bracket_depth = 0
+      brace_depth = 0
+      args.each_char_with_index do |ch, idx|
+        if q = quote
+          if escaped
+            escaped = false
+          elsif ch == '\\'
+            escaped = true
+          elsif ch == q
+            quote = nil
+          end
+          next
+        end
+
+        case ch
+        when '"', '\'' then quote = ch
+        when '('       then paren_depth += 1
+        when ')'       then paren_depth -= 1 if paren_depth > 0
+        when '['       then bracket_depth += 1
+        when ']'       then bracket_depth -= 1 if bracket_depth > 0
+        when '{'       then brace_depth += 1
+        when '}'       then brace_depth -= 1 if brace_depth > 0
+        when ','
+          return args[0...idx] if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0
+        end
+      end
+      args
+    end
+
     # Whether the nearest binding of `name` at or above `line` takes its value
     # from `value`: `name = value`, `name, err := value`, `with value as name`,
     # `value do |name|`, Go's `name *os.File`. Any other binding of the name
     # (an assignment, a typed parameter, a loop variable) ends the walk.
-    # ponytail: a textual walk up the file, not scope-aware; an untyped
-    # parameter (`def h(f)`) is not seen as a binding, so the walk can run
-    # on into an earlier function's `f = open(...)`.
+    # The backward scan can cross function boundaries when an untyped parameter hides an earlier
+    # binding.
     private def bound_to?(path : String, line : Int32, name : String, value : Regex) : Bool
       from = /\b#{name}(?:\s*(?:,\s*\w+\s*)?:?=\s*(?:await\s+)?|\s+)#{value}|#{value}.*(?:\bas\s+|\|\s*)#{name}\b/
       other = /\b#{name}\s*(?:,\s*\w+\s*)?:=|\b#{name}\s*=(?!=)|\bas\s+#{name}\b|\|\s*#{name}\s*[|,]|\b#{name}\s*:\s*[A-Za-z_]|\bfor\b.*\b#{name}\b.*\b(?:in|of|range)\b/
@@ -1435,9 +1977,8 @@ module NoirAIContext
 
     # `private final OwnerRepository owners;`, `(OwnerRepository owners)`,
     # Kotlin `owners: OwnerRepository`.
-    # ponytail: the first declaration of the name in the file wins (fields
-    # sit above the methods); a same-named local of another type in some
-    # other method is not told apart.
+    # The first declaration of a name in the file wins, even when another method defines a local
+    # with the same name.
     private def declared_type(path : String, variable : String) : String?
       key = {path, variable}
       return @declared_types[key] if @declared_types.has_key?(key)
@@ -1613,11 +2154,172 @@ module NoirAIContext
       nil
     end
 
-    private def add_source_scan_entries(context : AIContext, endpoint : Endpoint)
+    ROUTE_PATH_LITERAL = /(["'`])\/[^"'`\n]*\1/
+
+    # A route path written as a constant, a qualified name, a literal or a
+    # symbol; a list of them (`@GetMapping({A, B})`); and a handler string
+    # after it (Rails `get 'authorize' => 'oauth#authorize'`, Laravel
+    # `Route::get('authorize', 'OAuthController@authorize')`).
+    ROUTE_ARG           = /(?:"[^"\n]*"|'[^'\n]*'|`[^`\n]*`|:?[A-Za-z_][\w$]*(?:(?:\.|::)[A-Za-z_][\w$]*)*)/
+    ROUTE_ARG_LIST      = /#{ROUTE_ARG.source}(?:\s*,\s*#{ROUTE_ARG.source})*/
+    ROUTE_HANDLER_STR   = /(?:"[\w\\:\/]+[@#]\w+"|'[\w\\:\/]+[@#]\w+')/
+    ROUTE_DECL_HEAD     = /(?:[@#]\[?|\[)?(?:[\w$]+(?:\.|::))*(?:get|post|put|patch|delete|path|\w*mapping|http(?:get|post|put|patch|delete)|route(?:\s*\(?\s*:\w+\s*,)?)/
+    ROUTE_DECL_ARG_TAIL = /(?=\s*(?:[,)\]}+]|=>|do\b|\z))/
+
+    # Mask the route path in the first argument, including constants, `value =`, `path =`, and
+    # segments with no leading slash. Later arguments can still contain middleware evidence.
+    ROUTE_DECL_FIRST_ARG = /\A(\d+: #{ROUTE_DECL_HEAD.source}(?:\s*\(\s*|\s+)(?:(?:value|path)\s*=\s*)?)(?:\[\s*#{ROUTE_ARG_LIST.source}\s*\]|\{\s*#{ROUTE_ARG_LIST.source}\s*\}|arrayOf\s*\(\s*#{ROUTE_ARG_LIST.source}\s*\)|#{ROUTE_ARG.source}(?:\s*(?:=>|,)\s*#{ROUTE_HANDLER_STR.source})?)#{ROUTE_DECL_ARG_TAIL.source}/i
+
+    HASH_COMMENT_EXTENSIONS = {".rb", ".rake", ".ru", ".cr", ".ex", ".exs", ".py", ".pl", ".pm"}
+    PERL_HASH_DELIMITED_OP  = /(?<![\w$@%])(?:s|m|y|tr|q|qq|qw|qr)\z/
+
+    SCOPE_SEGMENT_LINE   = /\A(\d+): /
+    ANNOTATION_SEGMENT   = /\A\d+: (?:@|#\[|\[)/
+    QUOTED_LITERAL       = /(["'])[^"'\n]*\1/
+    ROCKET_PARAM_BINDING = /<(\w+)(?:\.\.)?>/
+    TYPED_PARAM          = /\b([A-Za-z_]\w*)\s*:\s*((?:&(?:'\w+\s+)?)?(?:\w+::)*\w+(?:<[^()|]*?>)?)/
+    TYPE_NAME            = /\b[A-Z]\w*\b/
+
+    # `@PostAuthorize(...)` up to the scope's next line: Spring evaluates it
+    # after the handler returns, so on a write it guards nothing.
+    POST_AUTHORIZE_ANNOTATION = /@PostAuthorize\b[^|]*/
+
+    # The route's own path literal and its handler's declared name are not
+    # guards: `@PostMapping("/authenticate") … authorize(LoginVM vm)` names
+    # the login endpoint, it does not protect it. The same goes for a route
+    # table naming its handler (`post "/x", StatsController,
+    # :authenticate_shared_link`): in a file other than the handler's, the
+    # route's own line is masked. Only the guard scan sees the masked scope;
+    # sinks and signals still read the route as written.
+    private def without_self_names(scope : String, endpoint : Endpoint, path_info : PathInfo) : String
+      segments = scope.split(" | ")
+      decl = route_declaration_flags(segments, path_info.line)
+      bound_types = bound_param_types(scope, segments, decl)
+      segments = without_hash_comments(segments) if HASH_COMMENT_EXTENSIONS.includes?(File.extname(path_info.path || ""))
+      segments = segments.map_with_index do |seg, idx|
+        seg = seg.gsub(TYPE_NAME) { |t| bound_types.includes?(t) ? "" : t } unless bound_types.empty?
+        seg = seg.gsub(ROUTE_PATH_LITERAL, "\"\"")
+        decl[idx] ? seg.sub(ROUTE_DECL_FIRST_ARG) { "#{$1}\"\"" } : seg
+      end
+      handler = endpoint.handler
+      line = handler && (handler.path == path_info.path ? handler.line : path_info.line)
+      name = handler.try(&.name.split(/[.#:@]/).last) || ""
+      if line && !name.empty?
+        prefix = "#{line}:"
+        self_name = /(?<!\w)#{Regex.escape(name)}(?!\w)/
+        segments = segments.map { |seg| seg.starts_with?(prefix) ? seg.sub(self_name, "") : seg }
+      end
+      segments.join(" | ")
+    end
+
+    # Which scope segments are the route's own declaration: the lines up to
+    # the route line (the decorators and annotations the scope leads with)
+    # and the annotation/attribute lines right after it. A body line such
+    # as `get(authenticate)` or `route(authorizeRequest)` is not.
+    private def route_declaration_flags(segments : Array(String), decl_line : Int32?) : Array(Bool)
+      line_no = nil
+      tail_open = true
+      # Brackets a route annotation leaves open: the lines that close a
+      # multi-line `#[post(\n "/x",\n data = "<data>"\n)]` belong to it. A
+      # route call's open handler (`app.get('/x', (req, res) => {`) does not.
+      depth = 0
+      segments.map do |seg|
+        if m = seg.match(SCOPE_SEGMENT_LINE)
+          line_no = m[1].to_i
+          if decl_line && line_no > decl_line
+            tail_open &&= depth > 0 || seg.matches?(ANNOTATION_SEGMENT)
+          end
+        end
+        if decl_line && line_no && line_no >= decl_line && tail_open && (depth > 0 || seg.matches?(ANNOTATION_SEGMENT))
+          code = seg.gsub(QUOTED_LITERAL, "")
+          depth += code.count('(') + code.count('[') - code.count(')') - code.count(']')
+        end
+        # A segment without a `N: ` prefix is the rest of the previous line
+        # (the code itself held ` | `).
+        !!(decl_line && line_no && (line_no <= decl_line || tail_open))
+      end
+    end
+
+    # Strip `#` comments before collecting evidence. Quote tracking resets on each line, so a `#`
+    # inside a multiline string or heredoc can be read as a comment.
+    private def without_hash_comments(segments : Array(String)) : Array(String)
+      in_comment = false
+      segments.map do |seg|
+        prefix = seg[SCOPE_SEGMENT_LINE]?
+        if prefix.nil?
+          next "" if in_comment
+          prefix = ""
+        end
+        code = seg[prefix.size..]
+        cut = hash_comment_start(code)
+        in_comment = !cut.nil?
+        code = code[0, cut] if cut
+        prefix + code
+      end
+    end
+
+    private def hash_comment_start(code : String) : Int32?
+      quote = nil
+      escaped = false
+      prev = ' '
+      code.each_char_with_index do |char, idx|
+        if quote
+          if escaped
+            escaped = false
+          elsif char == '\\'
+            escaped = true
+          elsif char == quote
+            quote = nil
+          end
+        elsif char == '"' || char == '\'' || char == '`'
+          quote = char
+        elsif char == '#' && prev != '$' && code[idx + 1]? != '{' # Perl `$#array`, `#{interpolation}`
+          # Perl `s#a#b#` / `m#x#`: `#` delimits the operator, the rest of
+          # the line is code.
+          return if PERL_HASH_DELIMITED_OP.matches?(code[0, idx])
+          return idx
+        end
+        prev = char
+      end
+      nil
+    end
+
+    # A Rocket handler parameter the route binds from the request
+    # (`#[get("/x?<data..>")] fn authorize(data: AuthorizeData)`,
+    # `data = "<data>"`) is form/query/body input, so its type names a
+    # payload, not a guard, there and where the body destructures it
+    # (`let AuthorizeData { .. } = data`). The bindings are read from the
+    # route's own declaration only, and a type that an unbound parameter
+    # also has (`user: AuthUser`, a request guard) stays.
+    private def bound_param_types(scope : String, segments : Array(String), decl : Array(Bool)) : Set(String)
+      types = Set(String).new
+      return types unless scope.includes?('<')
+      bound = Set(String).new
+      segments.each_with_index do |seg, idx|
+        next unless decl[idx]
+        seg.scan(QUOTED_LITERAL) { |lit| lit[0].scan(ROCKET_PARAM_BINDING) { |m| bound << m[1] } }
+      end
+      return types if bound.empty?
+      guard_types = Set(String).new
+      scope.scan(TYPED_PARAM) do |m|
+        target = bound.includes?(m[1]) ? types : guard_types
+        m[2].scan(TYPE_NAME) { |t| target << t[0] }
+      end
+      types - guard_types
+    end
+
+    private def add_source_scan_entries(context : AIContext, endpoint : Endpoint, inert_helpers : Array(String))
       return if endpoint.details.code_paths.empty?
+      unless inert_helpers.empty?
+        inert_call = @inert_call_patterns[inert_helpers] ||= Regex.union(inert_helpers.map { |name| /(?<![\w.:>$\\])#{Regex.escape(name)}\s*\(/ })
+      end
 
       source_scan_paths(endpoint).each do |path_info|
         route_scope = @reader.route_scope_snippet_for(path_info.path, path_info.line)
+        guard_scope = route_scope && without_self_names(route_scope, endpoint, path_info)
+        guard_scope = guard_scope.gsub(POST_AUTHORIZE_ANNOTATION, "") if guard_scope && !SAFE_METHODS.includes?(endpoint.method.upcase)
+        guard_scope = guard_scope.gsub(/@(?:Pre|Post)Authorize\s*\(\s*["']\s*denyAll\s*\(\s*\)\s*["']\s*\)/, "") if guard_scope
+        guard_scope = guard_scope.try(&.gsub(CALLER_CHECK_AS_HANDLER, "()"))
 
         # Try each guard category independently — a route can be
         # protected by authn, authz, csrf, and rate-limit at once,
@@ -1629,7 +2331,9 @@ module NoirAIContext
           # The framework said the route admits anonymous callers; a name
           # match in its source must not overrule that.
           next if (kind == "auth_guard" || kind == "authz_guard") && endpoint.tags.any? { |t| t.name == "anonymous" }
-          if guard = PatternMatcher.detect_from_patterns("", route_scope, patterns, path_info.path, path_info.line, "route_source")
+          if guard = PatternMatcher.detect_from_patterns("", guard_scope, patterns, path_info.path, path_info.line, "route_source")
+            # Matched on the masked scope, quoted as written.
+            guard.snippet = route_scope
             context.push_guard(guard)
           end
         end
@@ -1640,7 +2344,7 @@ module NoirAIContext
         # Explicit CSRF bypass is a negative signal. CSRF only
         # protects state-changing methods, so suppress it on safe
         # endpoints split out from multi-method handlers.
-        unless SAFE_METHODS.includes?(endpoint.method.upcase)
+        unless endpoint.internal || SAFE_METHODS.includes?(endpoint.method.upcase)
           CSRF_EXEMPT_PATTERNS.each do |pattern|
             next if context.signals.any? { |s| s.kind == "csrf_exempt" }
             if entry = PatternMatcher.detect_single_pattern(pattern, "", snippet, path_info.path, path_info.line, "route_source")
@@ -1683,17 +2387,32 @@ module NoirAIContext
         # double-emit but a route that's both `xss` and `sql` will
         # surface both. Previously we capped the whole route at one
         # sink, which silently dropped the second / third class.
+        # An unqualified call to an inert project helper in the handler's own
+        # scope is blanked for the kinds its name would match
+        # (`env.get_template(t).render(...)` is not that call); the entry
+        # still quotes the source as written.
+        helper_free = inert_call && route_scope ? snippet.gsub(inert_call, "(") : snippet
         sink_patterns_for(endpoint).each do |pattern|
           next if context.sinks.any? { |s| s.kind == pattern.kind }
-          if raw_sink = PatternMatcher.detect_single_pattern(pattern, "", snippet, path_info.path, path_info.line, "route_source")
+          scan = BODY_JUDGED_SINK_KINDS.includes?(pattern.kind) ? helper_free : snippet
+          if raw_sink = PatternMatcher.detect_single_pattern(pattern, "", scan, path_info.path, path_info.line, "route_source")
+            raw_sink.snippet = snippet
             context.push_sink(normalize_mobile_sink(endpoint, raw_sink))
           end
         end
         add_spring_mvc_template_render_sink(context, endpoint, path_info, snippet)
 
+        # A caller check (`onRequest: verifyAuth([...])`), or the helper a
+        # framework tagger named as the guard, is the guard scan's to report,
+        # not an input validator.
+        validator_scope = snippet.gsub(CALLER_CHECK, "")
+        guard_helper_names(context).each do |name|
+          validator_scope = validator_scope.gsub(/(?<![\w$.])#{Regex.escape(name)}\s*\(/, "(")
+        end
         VALIDATOR_PATTERNS.each do |pattern|
           next if context.validators.any? { |v| v.kind == pattern.kind }
-          if validator = PatternMatcher.detect_single_pattern(pattern, "", snippet, path_info.path, path_info.line, "route_source")
+          if validator = PatternMatcher.detect_single_pattern(pattern, "", validator_scope, path_info.path, path_info.line, "route_source")
+            validator.snippet = snippet
             context.push_validator(validator)
           end
         end
@@ -1937,6 +2656,7 @@ module NoirAIContext
     end
 
     private def add_missing_guard_signal(context : AIContext, endpoint : Endpoint, anchor : PathInfo?, route_snippet : String?)
+      return if endpoint.internal
       return unless state_changing_endpoint?(endpoint)
       return if graphql_read_endpoint?(endpoint)
       return if read_only_post_endpoint?(endpoint)
@@ -1975,10 +2695,7 @@ module NoirAIContext
       # session cookie is the caller presenting an already-issued
       # credential to the auth layer, which every guarded route
       # inherits, so it says nothing about brute force on this route.
-      credential_param = endpoint.params.any? do |p|
-        !presented_credential_slot?(p.param_type) &&
-          PatternMatcher.matches_any?(p.name, CREDENTIAL_INPUT_NAME_PATTERNS)
-      end
+      credential_param = takes_credential?(endpoint)
       credential_signal = context.signals.any? do |s|
         s.kind == "credential_input" && !presented_credential_slot?(s.name.split('.', 2).first)
       end
@@ -2093,23 +2810,10 @@ module NoirAIContext
       end
     end
 
-    private def guard_tag?(tag : Tag) : Bool
-      return true if tag.name == "auth" || tag.name == "authz"
-      # A framework's statement that the route admits anonymous callers.
-      return false if tag.name == "anonymous"
-      tag.tagger.downcase.ends_with?("_auth")
-    end
-
-    private def guard_name_from_tag(tag : Tag) : String
-      description = tag.description
-      return description.sub(/^Protected by\s+/, "") if description.starts_with?("Protected by ")
-      tag.name
-    end
-
     private def spring_authorization_annotation_tag?(tag : Tag) : Bool
       tag.name == "auth" &&
         tag.tagger == "spring_auth" &&
-        tag.description.matches?(/@(PreAuthorize|Secured|RolesAllowed)\b/)
+        tag.description.matches?(/@(PreAuthorize|PostAuthorize|Secured|RolesAllowed)\b/)
     end
 
     # Resolved once from the catalog instead of re-scanning PARAM_PATTERNS

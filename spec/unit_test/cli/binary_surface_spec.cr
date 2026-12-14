@@ -3,6 +3,7 @@ require "file_utils"
 require "json"
 require "http/server"
 require "../../../src/cli/catalog"
+require "../../../src/models/endpoint"
 
 # End-to-end specs for the CLI front door, driven through the *built
 # binary*.
@@ -92,6 +93,51 @@ describe "noir CLI surface (built binary)" do
     next
   end
 
+  it "reports an invalid reach line before loading the report" do
+    %w[0 2147483648 999999999999999999999].each do |line|
+      result = run_noir(["reach", "src/a.go:#{line}", "--from", "/nonexistent/report.json", "--no-color"])
+      result.exit_code.should eq(2)
+      result.stdout.should be_empty
+      result.stderr.should contain("line must be between 1 and #{Int32::MAX}")
+      result.stderr.should_not contain("Unhandled exception")
+      result.stderr.should_not contain("report.json")
+    end
+  end
+
+  it "keeps the reach target after --ai-context with or without a feature list" do
+    fixture = File.join(REPO_ROOT, "spec", "functional_test", "fixtures", "javascript", "fastify_route_handler_ref")
+    [[] of String, ["guards,", "sinks"]].each do |features|
+      result = run_noir(["reach", "--ai-context"] + features + ["controllers/orders.js", fixture, "--no-log", "--count"])
+      result.exit_code.should eq(0)
+      result.stdout.strip.should eq("2")
+    end
+  end
+
+  it "reaches Rails guards from a scan report without AI context" do
+    fixture = File.join(REPO_ROOT, "spec", "functional_test", "fixtures", "ruby", "rails_auth")
+    scan = run_noir(["scan", fixture, "-T", "-f", "json", "--no-log"])
+    scan.exit_code.should eq(0)
+
+    report = File.tempfile("noir-reach-guards", ".json")
+    report.print(scan.stdout)
+    report.close
+
+    result = run_noir(["reach", "application_controller.rb:20", "--from", report.path])
+    result.exit_code.should eq(0)
+    result.stderr.should be_empty
+    rows = result.stdout.lines.map { |row| JSON.parse(row) }
+    rows.map { |row| "#{row["method"].as_s} #{row["url"].as_s}" }.sort!.should eq(
+      ["DELETE /posts/:id", "GET /articles/feed", "GET /posts/:id", "POST /posts"]
+    )
+    rows.each do |row|
+      evidence = row["via"].as_a
+      evidence.map { |entry| {entry["kind"].as_s, entry["line"].as_i} }.should eq([{"guard", 20}])
+      row["nearest_line"].as_i.should eq(20)
+    end
+  ensure
+    report.try &.delete
+  end
+
   describe "terminal-flag rewriting" do
     it "leaves a subcommand's own -v alone" do
       # `noir rules update -v` used to print the version and exit 0 —
@@ -125,6 +171,152 @@ describe "noir CLI surface (built binary)" do
       result = run_noir(["-b", FIXTURE, "--build-info"])
       result.stdout.should contain("Crystal:")
       result.exit_code.should eq(0)
+    end
+  end
+
+  it "rejects a non-array endpoints field in saved reports without a backtrace" do
+    report = File.tempfile("noir-report-shape", ".json")
+    report.close
+    ["null", "false", "42", %q("wrong"), "{}"].each do |value|
+      File.write(report.path, %({"endpoints":#{value}}))
+      [["query"], ["trace", "GET /x"], ["reach", "a.go"]].each do |command|
+        result = run_noir(command + ["--from", report.path, "--no-color"])
+        result.exit_code.should eq(2)
+        result.stdout.should be_empty
+        result.stderr.should contain("expected `endpoints` to be an array")
+        result.stderr.should_not contain("Unhandled exception")
+      end
+    end
+  ensure
+    report.try &.delete
+  end
+
+  it "rejects malformed saved-report endpoint rows and empty access clauses" do
+    report = File.tempfile("noir-report-endpoint-shape", ".json")
+    report.close
+    invalid_rows = [
+      %({"endpoints":[#{Endpoint.new("/ok", "GET").to_json},{"url":"/missing-method"}]}),
+    ]
+    guarded = JSON.parse(Endpoint.new("/guarded", "GET").to_json)
+    guarded.as_h["tags"] = JSON.parse(%([{"name":"auth","description":"guard","tagger":"test","requires":[{"any_of":[],"source":"malformed"}]}]))
+    invalid_rows << {"endpoints" => [guarded]}.to_json
+    invalid_rows.each do |body|
+      File.write(report.path, body)
+      [["query"], ["trace", "GET /x"], ["reach", "a.go"]].each do |command|
+        result = run_noir(command + ["--from", report.path, "--no-color"])
+        result.exit_code.should eq(2)
+        result.stdout.should be_empty
+        result.stderr.should contain("--from #{report.path}:")
+        result.stderr.should contain("at least one atom") if body.includes?("any_of")
+        result.stderr.should_not contain("Unhandled exception")
+      end
+    end
+    File.write(report.path, %({"endpoints":[#{Endpoint.new("/ok", "GET").to_json},{}]}))
+    result = run_noir(["query", "--from", report.path, "--no-color"])
+    result.stderr.should contain("endpoints[1]")
+
+    File.write(report.path, %({"added":[{"url":"/broken"}],"changed":[],"removed":[],"changes":[],"errors":[]}))
+    result = run_noir(["query", "--change", "added", "--from", report.path, "--no-color"])
+    result.exit_code.should eq(2)
+    result.stderr.should contain("added[0]")
+
+    File.write(report.path, %({"added":[{"url":"/broken"}],"changed":[],"removed":[#{Endpoint.new("/gone", "GET").to_json}],"changes":[],"errors":[]}))
+    result = run_noir(["query", "--change", "removed", "--from", report.path, "--no-color"])
+    result.exit_code.should eq(0)
+    result.stdout.should contain("/gone")
+    result.stderr.should be_empty
+  ensure
+    report.try &.delete
+  end
+
+  it "accepts an empty endpoints array in a saved report" do
+    report = File.tempfile("noir-report-empty", ".json")
+    report.close
+    File.write(report.path, %({"endpoints":[]}))
+    result = run_noir(["query", "--from", report.path, "--no-color"])
+    result.exit_code.should eq(1)
+    result.stdout.should be_empty
+    result.stderr.should be_empty
+  ensure
+    report.try &.delete
+  end
+
+  it "names a mistyped query filter as a query filter, not a scan flag" do
+    report = File.tempfile("noir-report-typo", ".json")
+    report.close
+    File.write(report.path, %({"endpoints":[]}))
+    scanning = run_noir(["query", "--no-gaurd", "/nonexistent/app", "--no-color"])
+    scanning.exit_code.should eq(2)
+    scanning.stderr.should contain("--no-gaurd is not a query filter or a scan flag (did you mean --no-guard?)")
+    scanning.stderr.should contain("`noir query --help`")
+
+    from = run_noir(["query", "--methods", "GET", "--from", report.path, "--no-color"])
+    from.exit_code.should eq(2)
+    from.stderr.should contain("--methods is not a query filter (did you mean --method?). Run `noir query --help`.")
+    from.stderr.should_not contain("scans nothing")
+    from.stderr.should_not contain("noir scan --help")
+  ensure
+    report.try &.delete
+  end
+
+  describe "noir explain" do
+    it "treats --format as a topic and accepts global flags" do
+      result = run_noir(%w[--no-color explain --format --no-spinner])
+      result.exit_code.should eq(0)
+      result.stdout.should contain("noir list formats")
+      result.stderr.should be_empty
+    end
+
+    it "lists topics without an argument and rejects unknown or extra topics" do
+      run_noir(["explain"]).stdout.should contain("exit-codes")
+      [%w[explain bogus], %w[explain config extra]].each do |args|
+        result = run_noir(args)
+        result.exit_code.should eq(1)
+        result.stdout.should be_empty
+        result.stderr.should contain("topic")
+      end
+    end
+  end
+
+  describe "terminal usability" do
+    # spellchecker:off
+    it "offers corrections on stderr without running the suggested command" do
+      {
+        %w[--no-color vesrion] => "version",
+        %w[help lsit]          => "list",
+        %w[config shwo]        => "show",
+        %w[explain confgi]     => "config",
+        %w[completion bahs]    => "bash",
+        %w[list formtas]       => "formats",
+      }.each do |args, expected|
+        result = run_noir(args)
+        result.exit_code.should eq(1)
+        result.stdout.should be_empty
+        result.stderr.should contain("Did you mean '#{expected}'?")
+      end
+    end
+
+    it "keeps path-like input and distant words out of typo suggestions" do
+      %w[./vesrion unrelated].each do |arg|
+        result = run_noir([arg])
+        result.exit_code.should_not eq(0)
+        result.stderr.should_not contain("Did you mean")
+      end
+    end
+
+    # spellchecker:on
+    it "fits the banner and every help page to COLUMNS without losing text" do
+      Noir::CLI::Catalog::NAMES.each do |command|
+        args = ["help", command, "--no-color"]
+        narrow = run_noir(args, env: {"COLUMNS" => "40"})
+        wide = run_noir(args, env: {"COLUMNS" => "invalid"})
+        narrow.exit_code.should eq(0)
+        narrow.stdout.gsub(/\s/, "").should eq(wide.stdout.gsub(/\s/, ""))
+        [narrow.stdout, narrow.stderr].each do |stream|
+          stream.should_not contain("\e[")
+          stream.each_line(&.size.should(be <= 40))
+        end
+      end
     end
   end
 
@@ -190,6 +382,111 @@ describe "noir CLI surface (built binary)" do
       result = run_noir(["--no-color"])
       result.stderr.should contain("No path to scan was given")
       result.exit_code.should eq(1)
+    end
+  end
+
+  describe "noir doctor" do
+    it "reports a fresh installation without creating a home" do
+      home = File.join(Dir.tempdir, "noir-doctor-#{Random.new.hex(8)}")
+      result = run_noir(%w[--no-color doctor], env: {"NOIR_HOME" => home})
+      result.exit_code.should eq(0)
+      result.stdout.should contain("[OK] Noir")
+      result.stdout.should contain("Crystal")
+      result.stdout.should contain("not created yet")
+      File.exists?(home).should be_false
+    end
+
+    {% unless flag?(:windows) %}
+      it "reports unreadable cache entries but ignores unrelated files" do
+        home = File.tempname("noir-doctor")
+        cache = File.join(home, "cache", "ai")
+        Dir.mkdir_p(cache)
+        begin
+          env = {"NOIR_HOME" => home, "NOIR_CACHE_DISABLE" => "0"}
+          file = File.join(cache, "unrelated.txt")
+          File.write(file, "private-example")
+          File.chmod(file, 0o000)
+          next if File::Info.readable?(file)
+          run_noir(["doctor"], env: env).exit_code.should eq(0)
+
+          entry = File.join(cache, "entry.json")
+          File.rename(file, entry)
+          result = run_noir(["doctor"], env: env)
+          result.exit_code.should eq(1)
+          result.stdout.should contain("[FAIL] Cache")
+          result.stdout.should contain("read permissions")
+          result.stdout.should_not contain("entry.json")
+
+          File.chmod(entry, 0o600)
+          run_noir(["doctor"], env: env).exit_code.should eq(0)
+        ensure
+          FileUtils.rm_rf(home)
+        end
+      end
+    {% end %}
+
+    it "reports independent failures and skips a disabled cache" do
+      home = File.join(Dir.tempdir, "noir-doctor-#{Random.new.hex(8)}")
+      cache = File.join(home, "cache", "ai")
+      Dir.mkdir_p(cache)
+      begin
+        config = File.join(home, "config.yaml")
+        File.write(config, "value: [private-example")
+        File.write(File.join(cache, "example.json.tmp-1"), "unfinished")
+        env = {"NOIR_HOME" => home, "NOIR_CACHE_DISABLE" => "0"}
+        result = run_noir(["doctor"], env: env)
+        result.exit_code.should eq(1)
+        result.stdout.should contain("[FAIL] Config")
+        result.stdout.should contain("noir cache info")
+        (result.stdout + result.stderr).should_not contain("private-example")
+        File.read(config).should eq("value: [private-example")
+
+        File.write(config, "{}")
+        env["NOIR_CACHE_DISABLE"] = "1"
+        skipped = run_noir(["doctor"], env: env)
+        skipped.exit_code.should eq(0)
+        skipped.stdout.should contain("[SKIP] Cache")
+      ensure
+        FileUtils.rm_rf(home)
+      end
+    end
+
+    it "rejects unexpected arguments before running checks" do
+      result = run_noir(%w[doctor extra])
+      result.exit_code.should eq(1)
+      result.stdout.should be_empty
+      result.stderr.should contain("Unexpected argument")
+    end
+  end
+
+  describe "rules update failure" do
+    it "suggests --debug unless --debug already printed the cause" do
+      home = File.join(Dir.tempdir, "noir-rules-#{Random.new.hex(8)}")
+      rules = File.join(home, "passive_rules")
+      Dir.mkdir_p(rules)
+      begin
+        # Nonempty, so the initial clone is skipped, but with no `.git` or
+        # `.revision`, so the update check fails without the network.
+        File.write(File.join(rules, "README"), "")
+        env = {"NOIR_HOME" => home}
+
+        [[] of String, ["-v"], ["--verbose"]].each do |flags|
+          result = run_noir(["--no-color", "rules", "update"] + flags, env: env)
+          result.exit_code.should eq(1)
+          result.stdout.should be_empty
+          result.stderr.should contain("Re-run `noir rules update --debug` for details.")
+          result.stderr.should_not contain("See the diagnostics above.")
+          result.stderr.should_not contain("No revision file found")
+        end
+
+        result = run_noir(["--no-color", "rules", "update", "--debug"], env: env)
+        result.exit_code.should eq(1)
+        result.stderr.should contain("No revision file found")
+        result.stderr.should contain("See the diagnostics above.")
+        result.stderr.should_not contain("Re-run `noir rules update --debug`")
+      ensure
+        FileUtils.rm_rf(home)
+      end
     end
   end
 
@@ -388,6 +685,24 @@ describe "noir CLI surface (built binary)" do
       result.stdout.should be_empty
       result.stderr.should contain("--status-codes needs a target URL")
       result.exit_code.should eq(1)
+    end
+
+    it "hides proxy credentials in --probe-via errors" do
+      # CI logs keep stderr. The proxy may carry credentials in its authority
+      # or query, so use a fixed example in validation errors.
+      {
+        {"http://proxy:proxy-leak-check@127.0.0.1:8080", "--probe-via needs a target URL"},
+        {"http://proxy:proxy-leak-check@burp.local", "--probe-via needs an explicit proxy port"},
+        {"http://[::1]:8080?token=proxy-leak-check", "--probe-via needs a target URL"},
+        {"http://[::1]?token=proxy-leak-check", "--probe-via needs an explicit proxy port"},
+      }.each do |(proxy, message)|
+        result = run_noir(["scan", FIXTURE, "--probe-via", proxy, "-f", "json", "--no-log"])
+        result.stdout.should be_empty
+        result.stderr.should contain(message)
+        result.stderr.should_not contain("proxy-leak-check")
+        result.stderr.should contain("--probe-via http://127.0.0.1:8080")
+        result.exit_code.should eq(1)
+      end
     end
 
     it "warns and carries on when the URL-dependent value came from a config file" do
@@ -628,6 +943,255 @@ describe "noir CLI surface (built binary)" do
                          "--no-color", "--no-log"])
       result.exit_code.should eq(1)
       result.stderr.should contain("pass one")
+    end
+  end
+
+  # `query` used to hand the diff flags to the scan and drop them, so the
+  # whole surface came back as if it were the diff.
+  describe "query over a diff" do
+    it "uses each revision's gateway rules for live and saved diff queries" do
+      base = File.tempname("noir-query-gateway-diff-")
+      old = File.join(base, "old")
+      current = File.join(base, "current")
+      begin
+        {old => {"/retired", "/current"}, current => {"/current", "/retired"}}.each do |side, (prefix, other)|
+          Dir.mkdir_p(side)
+          File.write(File.join(side, "Gemfile"), "source 'https://rubygems.org'\ngem 'sinatra'\n")
+          File.write(File.join(side, "app.rb"), <<-RUBY)
+            require 'sinatra'
+            get '#{prefix}/covered' do
+            end
+            get '#{other}/uncovered' do
+            end
+            get '/stable/unchanged-gateway-#{File.basename(side)}' do
+            end
+            get '/current/changed' do
+              #{side == current ? "params[:page]" : ":ok"}
+            end
+            RUBY
+          File.write(File.join(side, "nginx.conf"), <<-NGINX)
+            server {
+              listen 80;
+              location #{prefix}/ {
+                proxy_pass http://app;
+              }
+              location /stable/ {
+                proxy_pass http://app;
+              }
+            }
+            NGINX
+        end
+        live = [current, "--diff-path", old, "--no-color", "--no-log"]
+        filters = ["--seen-in", "code", "--change", "added,removed", "-f", "json"]
+        query = ->(source : Array(String), filter : String) do
+          result = run_noir(["query", filter] + filters + source)
+          result.exit_code.should eq(0), result.stderr
+          JSON.parse(result.stdout).as_a.map(&.["url"].as_s).sort!
+        end
+        query.call(live, "--behind-gateway").should eq(%w[/current/covered /retired/covered /stable/unchanged-gateway-current /stable/unchanged-gateway-old])
+        query.call(live, "--not-behind-gateway").should eq(%w[/current/uncovered /retired/uncovered])
+
+        diff = run_noir(["scan", "-f", "json"] + live)
+        diff.exit_code.should eq(0), diff.stderr
+        report = File.join(base, "diff.json")
+        File.write(report, diff.stdout)
+        query.call(["--from", report], "--behind-gateway").should eq(%w[/current/covered /retired/covered])
+        saved = run_noir(["query", "--behind-gateway", "--from", report] + filters)
+        saved.stderr.should contain("gateway coverage in a saved diff uses only the rules recorded on each side")
+        changed = run_noir(%w[query --behind-gateway --seen-in code --change changed -f json --from] + [report])
+        changed.exit_code.should eq(0), changed.stderr
+        JSON.parse(changed.stdout).as_a.map(&.["url"].as_s).should eq(["/current/changed"])
+      ensure
+        FileUtils.rm_rf(base)
+      end
+    end
+
+    it "queries only what the diff names and gates with --fail-on-match" do
+      removed = run_noir(["query", FIXTURE, "--diff-path", DIFF_FIXTURE, "--change", "removed",
+                          "--count", "--fail-on-match", "--no-color", "--no-log"])
+      removed.exit_code.should eq(3)
+      removed.stdout.strip.to_i.should be > 0
+      removed.stderr.should contain("--fail-on-match matched")
+
+      unchanged = run_noir(["query", FIXTURE, "--diff-path", FIXTURE, "--fail-on-match", "--no-color", "--no-log"])
+      unchanged.exit_code.should eq(0)
+      unchanged.stdout.should be_empty
+    end
+
+    it "is a usage error for --change without a diff, and for a diff flag on trace" do
+      run_noir(["query", FIXTURE, "--change", "added", "--no-color", "--no-log"]).exit_code.should eq(2)
+      trace = run_noir(["trace", "/", FIXTURE, "--diff-path", DIFF_FIXTURE, "--no-color", "--no-log"])
+      trace.exit_code.should eq(2)
+      trace.stderr.should contain("supported by `noir query`")
+      # Scan's gate, ignored here, would pass every match.
+      fail_on = run_noir(["query", FIXTURE, "--diff-path", DIFF_FIXTURE, "--fail-on", "added", "--no-color", "--no-log"])
+      fail_on.exit_code.should eq(2)
+      fail_on.stderr.should contain("--fail-on-match")
+    end
+  end
+
+  it "uses a Traefik PathPrefix for gateway coverage and keeps Path exact" do
+    base = File.tempname("noir-query-traefik-")
+    begin
+      Dir.mkdir(base)
+      File.write(File.join(base, "Gemfile"), "source 'https://rubygems.org'\ngem 'sinatra'\n")
+      paths = %w[/v1 /v1/users /v1beta /admin /admin/users /book/featured /book/other /excluded/users /literal/child]
+      File.write(File.join(base, "app.rb"), "require 'sinatra'\n" + paths.join { |path| "get '#{path}' do\nend\n" })
+      File.write(File.join(base, "dynamic.yml"), <<-TRAEFIK)
+        http:
+          routers:
+            exact-first:
+              rule: "Path(`/v1`)"
+            api:
+              rule: "Host(`api.example.com`) && PathPrefix(`/v1`)"
+            admin:
+              rule: "Path(`/admin`) && Method(`GET`)"
+            narrow:
+              rule: "PathPrefix(`/book`) && Path(`/book/featured`)"
+            negated:
+              rule: "!PathPrefix(`/excluded/`)"
+            literal-star:
+              rule: "Path(`/literal*`)"
+        TRAEFIK
+      flags = %w[query --seen-in code --behind-gateway -f json --no-color]
+      scan_flags = [base, "--no-color", "--no-log"]
+      scan = run_noir(%w[scan -f json] + scan_flags)
+      scan.exit_code.should eq(0), scan.stderr
+      report = File.join(base, "report.json")
+      File.write(report, scan.stdout)
+      [scan_flags, ["--from", report]].each do |source|
+        result = run_noir(flags + source)
+        result.exit_code.should eq(0), result.stderr
+        rows = JSON.parse(result.stdout).as_a
+        rows.map(&.["url"].as_s).sort!.should eq(%w[/admin /book/featured /v1 /v1/users /v1beta])
+        rows.find!(&.["url"].as_s.==("/v1beta"))["via"][0]["kind"].as_s.should eq("gateway_prefix")
+      end
+    ensure
+      FileUtils.rm_rf(base)
+    end
+  end
+
+  it "uses Envoy forwarding evidence for gateway coverage in live and saved scans" do
+    base = File.tempname("noir-query-envoy-")
+    begin
+      Dir.mkdir(base)
+      FileUtils.cp_r(File.join(REPO_ROOT, "spec", "functional_test", "fixtures", "specification", "envoy"), File.join(base, "existing"))
+      File.write(File.join(base, "Gemfile"), "source 'https://rubygems.org'\ngem 'sinatra'\n")
+      covered = %w[/v1/users-v2 /separated/list /admin /status /api-v2 /folded /mixed /mixed/child].map { |path| {"GET", path} }
+      covered << {"POST", "/folded/child"}
+      uncovered = %w[/separated-other /status/child / /legacy /local /conditional /conditional/child].map { |path| {"GET", path} }
+      uncovered.concat([{"POST", "/admin"}, {"POST", "/mixed/child"}])
+      routes = (covered + uncovered).join { |(method, path)| "#{method.downcase} '#{path}' do\nend\n" }
+      File.write(File.join(base, "app.rb"), "require 'sinatra'\n" + routes)
+      File.write(File.join(base, "regression.yaml"), <<-ENVOY)
+        virtual_hosts:
+          - name: regression
+            domains: ["*"]
+            routes:
+              - match: {prefix: /folded}
+                route: {cluster: app}
+              - match:
+                  prefix: /mixed
+                  headers: [{name: ":method", string_match: {exact: GET}}]
+                route: {cluster: app}
+              - match: {path: /mixed}
+                route: {cluster: app}
+              - match: {path: /legacy}
+                redirect: {path_redirect: /v1/users}
+              - match: {path: /local}
+                direct_response: {status: 200}
+              - match:
+                  prefix: /conditional
+                  query_parameters: [{name: enabled, present_match: true}]
+                route: {cluster: app}
+        ENVOY
+      live = [base, "--no-log"]
+      scan = run_noir(%w[scan --no-color -f json] + live)
+      scan.exit_code.should eq(0), scan.stderr
+      report = File.join(base, "scan.json")
+      File.write(report, scan.stdout)
+      flags = %w[query --seen-in code --no-color -f json]
+      [live, ["--from", report]].each do |source|
+        {"--behind-gateway" => covered, "--not-behind-gateway" => uncovered}.each do |flag, expected|
+          result = run_noir(flags + [flag] + source)
+          result.exit_code.should eq(0), result.stderr
+          rows = JSON.parse(result.stdout).as_a
+          rows.map { |row| {row["method"].as_s, row["url"].as_s} }.sort!.should eq(expected.sort)
+          if flag == "--behind-gateway"
+            via = rows.find!(&.["url"].as_s.==("/mixed/child"))["via"][0]
+            via["kind"].as_s.should eq("gateway_prefix")
+            via["name"].as_s.should eq("/mixed")
+            File.basename(via["path"].as_s).should eq("regression.yaml")
+          end
+        end
+      end
+    ensure
+      FileUtils.rm_rf(base)
+    end
+  end
+
+  it "uses Caddy's case-insensitive string prefixes for gateway coverage" do
+    base = File.tempname("noir-query-caddy-")
+    begin
+      Dir.mkdir(base)
+      File.write(File.join(base, "Gemfile"), "source 'https://rubygems.org'\ngem 'sinatra'\n")
+      covered = %w[/v1/users /admin/child /api/things /assets /assets/logo /assets-v2 /case/item /status].map { |path| {"GET", path} }
+      covered << {"POST", "/api/things"}
+      uncovered = %w[/api /v1 /admin /old /case /Casefold /status/child /glob/other].map { |path| {"GET", path} }
+      uncovered << {"DELETE", "/api/things"}
+      routes = (covered + uncovered).join { |(method, path)| "#{method.downcase} '#{path}' do\nend\n" }
+      File.write(File.join(base, "app.rb"), "require 'sinatra'\n" + routes)
+      fixture = File.read(File.join(REPO_ROOT, "spec", "functional_test", "fixtures", "specification", "caddy", "Caddyfile"))
+      File.write(File.join(base, "Caddyfile"), fixture.rstrip.rchop('}') + <<-CADDY)
+            reverse_proxy /assets* localhost:8080
+            reverse_proxy /Case/* localhost:8080
+            reverse_proxy /Status localhost:8080
+            reverse_proxy /glob/*/info localhost:8080
+        }
+        CADDY
+      live = [base, "--no-log"]
+      scan = run_noir(%w[scan --no-color -f json] + live)
+      scan.exit_code.should eq(0), scan.stderr
+      report = File.join(base, "scan.json")
+      File.write(report, scan.stdout)
+      flags = %w[query --seen-in code --no-color -f json]
+      [live, ["--from", report]].each do |source|
+        {"--behind-gateway" => covered, "--not-behind-gateway" => uncovered}.each do |flag, expected|
+          result = run_noir(flags + [flag] + source)
+          result.exit_code.should eq(0), result.stderr
+          rows = JSON.parse(result.stdout).as_a
+          rows.map { |row| {row["method"].as_s, row["url"].as_s} }.sort!.should eq(expected.sort)
+        end
+      end
+    ensure
+      FileUtils.rm_rf(base)
+    end
+  end
+
+  it "uses declared OpenAPI guard evidence in a report without AI context" do
+    fixture = File.join(REPO_ROOT, "spec", "functional_test", "fixtures", "specification", "oas3", "security_schemes")
+    report = File.tempname("noir-query-guard-")
+    begin
+      scan = run_noir(["scan", fixture, "--no-color", "--no-log", "-f", "json"])
+      scan.exit_code.should eq(0), scan.stderr
+      JSON.parse(scan.stdout)["endpoints"].as_a.none? { |row| row["ai_context"]? }.should be_true
+      File.write(report, scan.stdout)
+      source = ["--from", report, "--no-color", "-f", "json"]
+      guarded = run_noir(["query", "--guard"] + source)
+      guarded.exit_code.should eq(0), guarded.stderr
+      guarded.stderr.should be_empty
+      rows = JSON.parse(guarded.stdout).as_a
+      rows.map { |row| {row["method"].as_s, row["url"].as_s} }.sort!.should eq([{"GET", "/items"}, {"GET", "/search"}, {"POST", "/items"}])
+      rows.find!(&.["method"].as_s.==("POST"))["guards"][0].as_s.should eq("OAS security BearerAuth")
+      open_routes = run_noir(["query", "--no-guard"] + source)
+      open_routes.exit_code.should eq(0), open_routes.stderr
+      open_routes.stderr.should be_empty
+      JSON.parse(open_routes.stdout).as_a.map(&.["url"].as_s).should eq(["/public"])
+      gate = run_noir(%w[query --no-guard --url /items --fail-on-match] + source)
+      gate.exit_code.should eq(0), gate.stderr
+      JSON.parse(gate.stdout).as_a.should be_empty
+    ensure
+      File.delete?(report)
     end
   end
 

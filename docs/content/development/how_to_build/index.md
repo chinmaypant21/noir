@@ -9,7 +9,7 @@ sort_by = "weight"
 How to send a change, set up Crystal, build Noir, and run the tests and linter.
 
 {% mascot(mood="good") %}
-Fixes, features, docs, fixtures: every kind of contribution moves Noir forward. Thanks for being here.
+Fixes, features, docs, fixtures: every kind of contribution helps Noir. Thanks for being here.
 {% end %}
 
 ## How to Contribute
@@ -30,6 +30,12 @@ Fixes, features, docs, fixtures: every kind of contribution moves Noir forward. 
 See [CONTRIBUTING.md](https://github.com/owasp-noir/noir/blob/main/.github/CONTRIBUTING.md) for detailed guidelines.
 
 ## Development Setup
+
+### GitHub Codespaces
+
+To skip the local setup, open the repository in a codespace: on GitHub, **Code → Codespaces → Create codespace on main**, or go to [codespaces.new/owasp-noir/noir](https://codespaces.new/owasp-noir/noir). The dev container has Crystal, the build dependencies and `just`, and runs `shards install` for you. When it opens, `just build` and `just test` work as they are.
+
+It asks for a 4-core machine. The first build needs about 10 GB of memory and the test build about 13 GB, and the default 2-core, 8 GB machine has no swap, so the compiler is killed there. Expect roughly two minutes for the first build and five for the first test run.
 
 ### Installing Crystal
 
@@ -65,7 +71,9 @@ Build the project. The compiled binary ends up at `./bin/noir`.
 shards build
 ```
 
-For a production-grade build (slower compile, 2–3× faster runtime), pass `--release`. Use it when you run benchmarks or compare against a published release. Debug builds are noticeably slower and can make a healthy build look like a regression. The `just` recipe uses the same flags as the official release builds (`--release --no-debug --production`).
+On Linux, build with `just build` instead, or add `--link-flags=-Wl,--no-export-dynamic` to the command. A plain dynamic build exports too many symbols for the loader, and the binary exits at start with `symbol lookup error`. The `just` recipes add the flag for you.
+
+For a production-grade build (slower compile, 2 to 3× faster runtime), pass `--release`. Use it when you run benchmarks or compare against a published release. Debug builds are noticeably slower and can make a healthy build look like a regression. The `just` recipe uses the same flags as the official release builds (`--release --no-debug --production`).
 
 ```sh
 shards build --release

@@ -4,8 +4,9 @@ module Analyzer::Scala
   class ZioHttp < ScalaEngine
     analyzer_for "scala_zio_http"
 
-    HTTP_METHODS   = %w[GET POST PUT DELETE PATCH HEAD OPTIONS]
-    MATCHER_IDENTS = %w[int long string uuid boolean bool trailing]
+    HTTP_METHODS    = %w[GET POST PUT DELETE PATCH HEAD OPTIONS]
+    MATCHER_IDENTS  = %w[int long string uuid boolean bool trailing]
+    ROUTE_METHOD_RE = /(?<![.\w])Method\.([A-Z]+)(?=\s*\/)|\bRoutePattern\s*\.\s*fromMethod\s*\(\s*Method\.([A-Z]+)\s*\)/
 
     def analyze_file(path : String) : Array(Endpoint)
       content = read_file_content(path)
@@ -15,23 +16,25 @@ module Analyzer::Scala
     # Extract routes from ZIO HTTP DSL:
     #   Method.GET / "users" / int("id") -> handler { (id: Int, req: Request) => ... }
     private def extract_routes_from_content(path : String, content : String, include_callee : Bool) : Array(Endpoint)
+      # Same broad marker as the masked-line scan below. Comments/literals may
+      # pass this check but are still removed before route extraction.
+      return [] of Endpoint unless content.matches?(ROUTE_METHOD_RE)
+
       endpoints = [] of Endpoint
       lexer = scala_lexer(content)
-      lines = scala_code_text(lexer).split('\n')
       code_lines = lexer.code_lines
+      masked_lines = lexer.masked_lines
 
-      lines.each_with_index do |_line, index|
-        stripped = code_lines[index]? || ""
-
+      masked_lines.each_with_index do |line, index|
         offset = 0
-        while m = stripped.match(/(?<![.\w])Method\.([A-Z]+)/, offset)
-          method = m[1]
+        while m = line.match(ROUTE_METHOD_RE, offset)
+          method = m[1]? || m[2]
           method_end = m.end(0) || 0
           offset = method_end
 
           next unless HTTP_METHODS.includes?(method)
 
-          rest = stripped[method_end..]
+          rest = code_lines[index][method_end..]
           arrow_idx = rest.index("->")
           path_segments_str = arrow_idx ? rest[0...arrow_idx] : rest
 
@@ -43,7 +46,7 @@ module Analyzer::Scala
           end
 
           if arrow_idx
-            block_info = extract_handler_block(lines, index)
+            block_info = extract_handler_block(code_lines, masked_lines, index)
             if block_info
               block_content, block_start = block_info
               extract_params_from_block(endpoint, block_content)
@@ -181,12 +184,12 @@ module Analyzer::Scala
     # ZIO HTTP writes `-> handler { ... }` or `-> handler(...)` on the same line as
     # the route. To avoid bleeding state from neighbouring routes we only inspect
     # the route line itself (a one-line `handler(...)` has no body to look into).
-    private def extract_handler_block(lines : Array(String), start_index : Int32) : Tuple(String, Int32)?
-      structural = scala_structural_line(lines[start_index])
+    private def extract_handler_block(lines : Array(String), structural_lines : Array(String), start_index : Int32) : Tuple(String, Int32)?
+      structural = structural_lines[start_index]? || ""
       opening_match = structural.match(/(?<![.\w])handler\s*\{/) || structural.match(/->\s*\{/)
       return unless opening_match
       opening_brace_in_structural = (opening_match.end(0) || 1) - 1
-      block = extract_scala_brace_block_with_end_at(lines, start_index, opening_brace_in_structural)
+      block = extract_scala_brace_block_with_end_at(lines, structural_lines, start_index, opening_brace_in_structural)
       return unless block
       {block[0], block[1]}
     end

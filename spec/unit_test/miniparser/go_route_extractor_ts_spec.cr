@@ -128,6 +128,64 @@ describe Noir::TreeSitterGoRouteExtractor do
     routes.map(&.path).should eq(["/legit"])
   end
 
+  it "reads a struct-field receiver only when it is named Router or listed in router_fields" do
+    source = <<-GO
+      package main
+      func (s *Server) routes(c *gin.Context) {
+          s.router.GET("/lower", s.h)
+          s.Router.GET("/upper", s.h)
+          s.router.Group("/g").POST("/x", s.h)
+          s.client.Get("/client", s.h)
+          c.Request.Get("/request", s.h)
+      }
+      GO
+
+    Noir::TreeSitterGoRouteExtractor.extract_routes(source).map(&.path).should eq(["/upper"])
+    Noir::TreeSitterGoRouteExtractor.extract_routes(source, router_fields: Set{"router"}).map(&.path)
+      .should eq(["/lower", "/upper", "/g/x"])
+  end
+
+  it "reads an accessor-call receiver only when router_fields lists it, with its prefix from the group map" do
+    source = <<-GO
+      package main
+      func (s *Server) routes() {
+          router.V1().POST("/login", login)
+          router.Router().GET("/healthz", health)
+          V1().GET("/local", h)
+          s.Admin().Group("/users").GET("/:id", h)
+          config.Get().Get("/config", h)
+          router.V1("x").GET("/args", h)
+      }
+      GO
+
+    Noir::TreeSitterGoRouteExtractor.extract_routes(source).should be_empty
+    routes = Noir::TreeSitterGoRouteExtractor.extract_routes(source,
+      {"router.V1()" => "/api/v1", "V1()" => "/api/v1", ".Admin()" => "/admin"},
+      router_fields: Set{"router.V1()", "router.Router()", "V1()", ".Admin()"})
+    routes.map(&.path).should eq(["/api/v1/login", "/healthz", "/api/v1/local", "/admin/users/:id"])
+    routes.map(&.router_name).should eq(["router.V1()", "router.Router()", "V1()", ".Admin()"])
+  end
+
+  it "lists parameterless functions and methods with their declared result and returned name" do
+    source = <<-GO
+      package router
+      func V1() *gin.RouterGroup { return v1 }
+      func (s *Server) Admin() *gin.RouterGroup { return s.admin }
+      func Maybe() *gin.Engine {
+          if x { return nil }
+          return router
+      }
+      func Group(p string) *gin.RouterGroup { return router.Group(p) }
+      func Pair() (*gin.Engine, error) { return router, nil }
+      GO
+
+    Noir::TreeSitterGoRouteExtractor.router_accessors(source).map { |a| {a.name, a.method, a.result, a.returns} }.should eq([
+      {"V1", false, "*gin.RouterGroup", "v1"},
+      {"Admin", true, "*gin.RouterGroup", "s.admin"},
+      {"Maybe", false, "*gin.Engine", nil},
+    ])
+  end
+
   it "resolves string constants and concatenations used as paths" do
     source = <<-GO
       package main
@@ -143,6 +201,421 @@ describe Noir::TreeSitterGoRouteExtractor do
 
     routes = Noir::TreeSitterGoRouteExtractor.extract_routes(source)
     routes.map { |r| {r.verb, r.path} }.should eq([{"GET", "/api/users/:id"}])
+  end
+
+  it "keeps a dynamic Group prefix instead of dropping the chain" do
+    # pagoda: `entities.Group(fmt.Sprintf("/%s", strings.ToLower(name)))`.
+    # Treating the format as empty yielded `/add` and collapsed `GET ""`
+    # onto `/`, so the admin group's middleware matched the public home.
+    source = <<-GO
+      package main
+      import "fmt"
+      func mount(e *echo.Echo, name string, id int, n interface{ GetName() string }) {
+          e.GET("/", home)
+          ag := e.Group("/admin", RequireAdmin)
+          entities := ag.Group("/entity")
+          ng := entities.Group(fmt.Sprintf("/%s", strings.ToLower(name)))
+          ng.GET("", list)
+          ng.GET("/add", add)
+          ng.GET("/:id/edit", edit)
+          entities.Group(fmt.Sprintf("/%s", n.GetName())).GET("/show", show)
+          teams := e.Group(fmt.Sprintf("/teams/:%s", "team"))
+          teams.GET("/list", h)
+          pct := e.Group(fmt.Sprintf("/100%%/%s", name))
+          pct.GET("/z", h)
+          msg := fmt.Sprintf("title:%s", name)
+          e.GET(msg, h)
+          e.GET(fmt.Sprintf("/users/%d", id), h)
+      }
+      GO
+
+    routes = Noir::TreeSitterGoRouteExtractor.extract_routes(source, literal_join: true)
+    routes.map { |r| {r.verb, r.path} }.sort!.should eq([
+      {"GET", "/"},
+      {"GET", "/100%/{name}/z"},
+      {"GET", "/admin/entity/{GetName}/show"},
+      {"GET", "/admin/entity/{name}"},
+      {"GET", "/admin/entity/{name}/:id/edit"},
+      {"GET", "/admin/entity/{name}/add"},
+      {"GET", "/teams/:team/list"},
+      {"GET", "/users/{id}"},
+    ])
+  end
+
+  it "leaves Group(s.base) and other non-literal prefixes unresolved" do
+    # A config-driven base is not a format string. Inventing `/{base}`
+    # would add a path param and change which slots
+    # `GoEngine.drop_unslotted_path_params` can see.
+    source = <<-GO
+      package main
+      func mount(e *echo.Echo, s *Server) {
+          g := e.Group(s.base)
+          g.GET("/list", h)
+          v1 := e.Group(cfg.APIBase + "/v1")
+          v1.GET("/users", h)
+          called := e.Group(helper())
+          called.GET("/k", h)
+          e.GET("/health", h)
+      }
+      GO
+
+    # The literal tail of `cfg.APIBase + "/v1"` is kept, as a route path's
+    # is, and every route behind an unread prefix is marked (#3567).
+    routes = Noir::TreeSitterGoRouteExtractor.extract_routes(source)
+    routes.map { |r| {r.verb, r.path, r.prefix_unresolved?} }.sort_by!(&.[1]).should eq([
+      {"GET", "/health", false},
+      {"GET", "/k", true},
+      {"GET", "/list", true},
+      {"GET", "/v1/users", true},
+    ])
+  end
+
+  it "keeps the literal tail of a route path behind a runtime base" do
+    # oapi-codegen's chi server: `r.Get(options.BaseURL+"/status", ...)`
+    # for every operation. Only an operand that is all runtime value is
+    # dropped; a literal on either side of a gap is not a known path.
+    source = <<-GO
+      package api
+      const apiPrefix = "/v1"
+      func HandlerWithOptions(si ServerInterface, options ChiServerOptions, id string) http.Handler {
+          r := chi.NewRouter()
+          r.Group(func(r chi.Router) {
+              r.Get(options.BaseURL+"/status", si.GetStatus)
+          })
+          r.Post(options.BaseURL+"/items", si.CreateItem)
+          base := options.BaseURL
+          r.Get(base+"/local", si.Local)
+          r.Get(options.Host+options.BaseURL+"/two", si.Two)
+          r.Get((options.BaseURL + "/paren"), si.Paren)
+          r.Get(options.BaseURL+apiPrefix+"/mixed", si.Mixed)
+          r.Get(apiPrefix+"/const", si.Const)
+          r.MethodFunc("PATCH", options.BaseURL+"/mf", si.MF)
+          r.Handle(options.BaseURL+"/handle", si.Handle)
+          r.Get(options.BaseURL, si.Root)
+          r.Get(options.BaseURL+id, si.All)
+          r.Get(options.BaseURL+"rel", si.Rel)
+          r.Get("/users/"+id, si.User)
+          r.Get("/a/"+id+"/b", si.Gap)
+          r.Get(options.BaseURL+"/x/"+id+"/y", si.Gap2)
+          r.Get(apiPrefix+id+"/z", si.Gap3)
+          r.Get(options.BaseURL+"/nohandler")
+          c.httpClient.Post(c.baseURL+"/client", "application/json", body)
+      }
+      GO
+
+    routes = Noir::TreeSitterGoRouteExtractor.extract_chi_routes(source)
+    routes.map { |r| {r.verb, r.path} }.sort!.should eq([
+      {"ANY", "/handle"},
+      {"GET", "/local"},
+      {"GET", "/paren"},
+      {"GET", "/status"},
+      {"GET", "/two"},
+      {"GET", "/v1/const"},
+      {"GET", "/v1/mixed"},
+      {"PATCH", "/mf"},
+      {"POST", "/items"},
+    ])
+    # Only the constant path was read in full (#3567).
+    routes.reject(&.prefix_unresolved?).map(&.path).should eq(["/v1/const"])
+    routes.find!(&.prefix_unresolved?).resolution.should eq({"prefix" => "unresolved"})
+    routes.find! { |r| r.path == "/v1/const" }.resolution.should be_nil
+  end
+
+  it "marks a path read behind an unread base in every decoder that keeps one (#3567)" do
+    verbs = <<-GO
+      package main
+      func routes(r *gin.Engine, base string) {
+          v1 := r.Group("/v1")
+          v1.GET(base+"/tail", h)
+          v1.GET("/literal", h)
+      }
+      GO
+    Noir::TreeSitterGoRouteExtractor.extract_routes(verbs).map { |r| {r.path, r.prefix_unresolved?} }
+      .sort_by!(&.[0]).should eq([{"/v1/literal", false}, {"/v1/tail", true}])
+
+    mux = <<-GO
+      package main
+      func routes(r *mux.Router, base string) {
+          r.HandleFunc(base+"/hf", h).Methods("GET")
+          r.Methods("POST").Path(base+"/path").HandlerFunc(h)
+          r.HandleFunc("/plain", h).Methods("GET")
+      }
+      GO
+    Noir::TreeSitterGoRouteExtractor.extract_routes(mux, handlefunc_methods: true).map { |r| {r.path, r.prefix_unresolved?} }
+      .sort_by!(&.[0]).should eq([{"/hf", true}, {"/path", true}, {"/plain", false}])
+
+    net_http = <<-GO
+      package main
+      import "net/http"
+      func routes(base string) {
+          mux := http.NewServeMux()
+          v1 := http.NewServeMux()
+          mux.Handle("/v1/", http.StripPrefix("/v1", v1))
+          v1.HandleFunc(base+"/tail", h)
+          http.HandleFunc("/plain", h)
+      }
+      GO
+    Noir::TreeSitterGoRouteExtractor.extract_net_http_routes(net_http).map { |r| {r.path, r.prefix_unresolved?} }
+      .sort_by!(&.[0]).should eq([{"/plain", false}, {"/v1/tail", true}])
+
+    beego = <<-GO
+      package main
+      func init() {
+          web.Router(base+"/tail", &MainController{})
+          web.Router("/plain", &MainController{})
+      }
+      GO
+    Noir::TreeSitterGoRouteExtractor.extract_beego_routes(beego).map { |r| {r.path, r.prefix_unresolved?} }
+      .sort_by!(&.[0]).should eq([{"/plain", false}, {"/tail", true}])
+
+    gf = <<-GO
+      package main
+      func routes(s *ghttp.Server, base string) {
+          s.BindHandler(base+"/tail", h)
+          s.BindHandler("/plain", h)
+      }
+      GO
+    Noir::TreeSitterGoRouteExtractor.extract_gf_routes(gf).map { |r| {r.path, r.prefix_unresolved?} }
+      .sort_by!(&.[0]).should eq([{"/plain", false}, {"/tail", true}])
+  end
+
+  it "marks the routes of a group whose prefix was not read in full (#3567)" do
+    source = <<-GO
+      package main
+      func routes(r *gin.Engine, cfg *Config, base string) {
+          v1 := r.Group(base + "/v1")
+          v1.GET("/tail", h)
+          admin := v1.Group("/admin")
+          admin.GET("/nested", h)
+          seo := r.Group(cfg.BasePath)
+          seo.GET("/robots.txt", h)
+          named := r.Group(prefixFor("x"))
+          named.GET("/call", h)
+          lit := r.Group("/lit")
+          lit.GET("/read", h)
+          under := lit.Group(base + "/u")
+          under.GET("/x", h)
+          r.GET("/root", h)
+      }
+      GO
+    Noir::TreeSitterGoRouteExtractor.extract_routes(source).map { |r| {r.path, r.prefix_unresolved?} }
+      .sort_by!(&.[0]).should eq([
+      {"/call", true},
+      {"/lit/read", false},
+      {"/lit/u/x", true},
+      {"/robots.txt", true},
+      {"/root", false},
+      {"/v1/admin/nested", true},
+      {"/v1/tail", true},
+    ])
+  end
+
+  it "keeps safe tails and marks inline Group chains" do
+    source = <<-GO
+      package main
+      func routes(r *gin.Engine, cfg Config, suffix string) {
+          r.Group("/v0").GET("/ping", h)
+          r.Group(cfg.Base + "/v1").GET("/status", h)
+          r.Group(cfg.Base).GET("/root", h)
+          r.Group(cfg.Base + "/v1").Group("/admin").GET("/users", h)
+          r.Group(cfg.Base + "/v1" + suffix).GET("/gap", h)
+          db.Group(cfg.Base + "/table").GET("/not-a-route", h)
+      }
+      GO
+
+    routes = Noir::TreeSitterGoRouteExtractor.extract_routes(source)
+    routes.map { |r| {r.path, r.prefix_unresolved?} }.sort_by!(&.[0]).should eq([
+      {"/gap", true},
+      {"/root", true},
+      {"/v0/ping", false},
+      {"/v1/admin/users", true},
+      {"/v1/status", true},
+    ])
+  end
+
+  it "keeps a group prefix's tail only where a route path's would be kept (#3567)" do
+    # The tail rules of `route_path_text`: a name bound from a literal is
+    # not a runtime base, and a gap between literals is not a tail.
+    source = <<-GO
+      package main
+      func routes(r *gin.Engine, id string) {
+          packageID := "/<id:(@" + RegexpNamePart + ")>"
+          pkg := r.Group(packageID + "/<version>")
+          pkg.GET("/info", h)
+          gap := r.Group("/a/" + id + "/b")
+          gap.GET("/c", h)
+      }
+      GO
+    Noir::TreeSitterGoRouteExtractor.extract_routes(source).map { |r| {r.path, r.prefix_unresolved?} }
+      .sort_by!(&.[0]).should eq([{"/c", true}, {"/info", true}])
+  end
+
+  it "leaves a group read elsewhere as it was read (#3567)" do
+    # Two functions bind `g`: the flat map keeps the read prefix, as it did
+    # before an unread one was recorded at all.
+    source = <<-GO
+      package main
+      func a(r *gin.Engine) {
+          g := r.Group("/a")
+          g.GET("/x", h)
+      }
+      func b(r *gin.Engine, cfg *Config) {
+          g := r.Group(cfg.Base)
+          g.GET("/y", h)
+      }
+      GO
+    Noir::TreeSitterGoRouteExtractor.extract_routes(source).map { |r| {r.path, r.prefix_unresolved?} }
+      .sort_by!(&.[0]).should eq([{"/a/x", false}, {"/a/y", false}])
+  end
+
+  it "carries an unread group prefix to another file (#3567)" do
+    groups = Noir::TreeSitterGoRouteExtractor.extract_groups(<<-GO)
+      package main
+      func setup(r *gin.Engine, cfg *Config) {
+          api = r.Group(cfg.Base + "/api")
+          plain = r.Group("/plain")
+      }
+      GO
+    routes = Noir::TreeSitterGoRouteExtractor.extract_routes(<<-GO, groups)
+      package main
+      func routes() {
+          v2 := api.Group("/v2")
+          v2.GET("/x", h)
+          api.GET("/y", h)
+          plain.GET("/z", h)
+      }
+      GO
+    routes.map { |r| {r.path, r.prefix_unresolved?} }.sort_by!(&.[0])
+      .should eq([{"/api/v2/x", true}, {"/api/y", true}, {"/plain/z", false}])
+  end
+
+  it "marks chi and mux routes under a scope whose prefix was not read in full (#3567)" do
+    chi = <<-GO
+      package main
+      func routes(r chi.Router, base string) {
+          r.Route(base+"/v1", func(r chi.Router) {
+              r.Get("/x", h)
+              r.Route("/inner", func(r chi.Router) { r.Get("/y", h) })
+          })
+          r.Route("/lit", func(r chi.Router) { r.Get("/z", h) })
+          r.Group(func(r chi.Router) { r.Get("/g", h) })
+      }
+      GO
+    Noir::TreeSitterGoRouteExtractor.extract_chi_routes(chi).map { |r| {r.path, r.prefix_unresolved?} }
+      .sort_by!(&.[0]).should eq([{"/g", false}, {"/lit/z", false}, {"/v1/inner/y", true}, {"/v1/x", true}])
+
+    mux = <<-GO
+      package main
+      func routes(r *mux.Router, cfg *Config) {
+          api := r.PathPrefix(cfg.Base + "/api").Subrouter()
+          api.HandleFunc("/x", h).Methods("GET")
+          lit := r.PathPrefix("/lit").Subrouter()
+          lit.HandleFunc("/y", h).Methods("GET")
+      }
+      GO
+    Noir::TreeSitterGoRouteExtractor.extract_routes(mux, group_method: "Subrouter", handlefunc_methods: true)
+      .map { |r| {r.path, r.prefix_unresolved?} }.sort_by!(&.[0]).should eq([{"/api/x", true}, {"/lit/y", false}])
+  end
+
+  it "uses exported string values seeded into chi route extraction" do
+    source = <<-GO
+      package main
+      func routes(r chi.Router) {
+          r.Route(scim.BasePath, func(r chi.Router) {
+              r.Get("/ResourceTypes", h)
+          })
+          r.Get(scim.BasePath+"/Schemas", h)
+      }
+      GO
+
+    routes = Noir::TreeSitterGoRouteExtractor.extract_chi_routes(
+      source,
+      external_string_values: {"scim.BasePath" => "/scim/v2"}
+    )
+    routes.map(&.path).sort!.should eq(["/scim/v2/ResourceTypes", "/scim/v2/Schemas"])
+    routes.each(&.prefix_unresolved?.should be_false)
+    routes.each(&.resolution.should be_nil)
+  end
+
+  it "does not read a name bound to a path built here as a runtime base" do
+    # gitea: `packageId` has a literal in it, so `/<version>` is not the
+    # route; neither is `/x` for a name with two literal values.
+    source = <<-GO
+      package main
+      func routes(r chi.Router, flag bool) {
+          packageId := `/<id:(@` + npm.RegexpNamePart + `)>`
+          r.Get(packageId+"/<version>", h)
+          p := "/a"
+          if flag {
+              p = "/b"
+          }
+          r.Get(p+"/x", h)
+          var tags = "/-/package" + packageId
+          r.Put(tags+"/<tag>", h)
+          base := os.Getenv("BASE_URL")
+          r.Get(base+"/env", h)
+      }
+      GO
+
+    routes = Noir::TreeSitterGoRouteExtractor.extract_chi_routes(source)
+    routes.map { |r| {r.verb, r.path} }.should eq([{"GET", "/env"}])
+  end
+
+  it "reads a two-argument client call with a runtime base as a route" do
+    # A decision, not an accident: across 15 serve-and-call repos no
+    # client call took this path, so no rule was added for it. The
+    # Gin-style walker reads only receivers it saw built or passed as a
+    # router. The chi walker reads any receiver whose field is not a
+    # known non-router (`client`), so a client method with any second
+    # argument reads as a route there, as its bare-literal form
+    # (`s.api.Get("/health", &out)`) already does on main.
+    source = <<-GO
+      package main
+      func (s *Service) Charge(payload *bytes.Reader, out *Health) {
+          s.client.Post(s.cfg.UpstreamURL+"/v1/charge", payload)
+          s.api.Get(s.endpoint+"/health", &out)
+          s.upstream.Post(s.cfg.UpstreamURL+"/v1/refund", payload)
+      }
+      GO
+
+    gin = Noir::TreeSitterGoRouteExtractor.extract_routes(source)
+    gin.should be_empty
+    chi = Noir::TreeSitterGoRouteExtractor.extract_chi_routes(source)
+    chi.map { |r| {r.verb, r.path} }.sort!.should eq([{"GET", "/health"}, {"POST", "/v1/refund"}])
+  end
+
+  it "keeps the literal tail of a runtime base on Gin/Echo-style verbs too" do
+    source = <<-GO
+      package main
+      func RegisterHandlersWithOptions(router gin.IRouter, si ServerInterface, options GinServerOptions) {
+          router.GET(options.BaseURL+"/pets/:id", si.FindPetByID)
+          router.GET(options.BaseURL, si.Root)
+      }
+      GO
+
+    routes = Noir::TreeSitterGoRouteExtractor.extract_routes(source)
+    routes.map { |r| {r.verb, r.path} }.should eq([{"GET", "/pets/:id"}])
+  end
+
+  it "does not let a runtime base turn a stored constant into its tail" do
+    # `B` is read before `A` is declared. Recording `/x` on the first pass
+    # would make the second pass's `/api/x` disagree and drop `B`. `C` is
+    # not stored as `/c`, and a name built from a literal is no runtime
+    # base either, so `C+"/d"` is dropped rather than read as `/d`.
+    source = <<-GO
+      package main
+      const B = A + "/x"
+      const A = "/api"
+      var C = cfg.Base + "/c"
+      func main() {
+          r := gin.Default()
+          r.GET(B+"/y", h)
+          r.GET(C+"/d", h)
+      }
+      GO
+
+    routes = Noir::TreeSitterGoRouteExtractor.extract_routes(source)
+    routes.map { |r| {r.verb, r.path} }.should eq([{"GET", "/api/x/y"}])
   end
 
   it "extracts routes registered on inline group chains" do
@@ -254,7 +727,7 @@ describe Noir::TreeSitterGoRouteExtractor do
     routes = Noir::TreeSitterGoRouteExtractor.extract_routes(source)
     routes.map { |r| {r.verb, r.path} }.sort!.should eq([
       {"DELETE", "/bars/{id}"},
-      {"GET", "/bars/"},
+      {"GET", "/bars"},
     ].sort)
   end
 
@@ -343,6 +816,22 @@ describe Noir::TreeSitterGoRouteExtractor do
     # ... but the sibling's `r = app.Group("/api")` seed is kept.
     routes = Noir::TreeSitterGoRouteExtractor.extract_routes(source, {"r" => "/api"})
     routes.map { |r| {r.verb, r.path} }.should eq([{"GET", "/api/v1/x"}])
+  end
+
+  it "reports group-binding candidates before cross-file prefixes resolve" do
+    source = <<-GO
+      package main
+
+      func register(r *gin.Engine) {
+          api := r.Group(configuredPrefix)
+          v1 := api.Group("/v1")
+          _ = v1
+      }
+      GO
+
+    facts = Noir::TreeSitterGoRouteExtractor.extract_engine_names_and_groups(source)
+    facts[2].should eq(Set{"api", "v1"})
+    Noir::TreeSitterGoRouteExtractor.extract_engine_names_and_groups(source, track_group_candidates: false)[2].should be_nil
   end
 
   it "does not loop on reassigned string identifiers" do
@@ -858,13 +1347,35 @@ describe Noir::TreeSitterGoRouteExtractor do
     builders["addUserRoutes"].param.should eq("rg")
 
     calls = Noir::TreeSitterGoRouteExtractor.collect_router_builder_callsites(source, builders.keys.to_set)
-    calls.sort.should eq([{"addPingRoutes", "v1", ""}, {"addPingRoutes", "v2", ""}, {"addUserRoutes", "v1", ""}])
+    calls.map(&.[0..2]).sort!.should eq([{"addPingRoutes", "v1", ""}, {"addPingRoutes", "v2", ""}, {"addUserRoutes", "v1", ""}])
 
     routes = Noir::TreeSitterGoRouteExtractor.extract_routes_from_function(source, "addUserRoutes", {"rg" => "/v1"})
     routes.map { |r| {r.verb, r.path} }.should eq([{"GET", "/v1/users/"}])
 
     ping_v2 = Noir::TreeSitterGoRouteExtractor.extract_routes_from_function(source, "addPingRoutes", {"rg" => "/v2"})
     ping_v2.map { |r| {r.verb, r.path} }.should eq([{"GET", "/v2/ping"}])
+  end
+
+  it "joins a group prefix and a relative path as written when asked (Echo)" do
+    source = <<-GO
+      package main
+      func main() {
+          e := echo.New()
+          u := e.Group("/api/v1/user")
+          u.GET("s", h)
+          u.GET("", h)
+          u.GET("/settings", h)
+          root := e.Group("/admin/")
+          root.GET("stats", h)
+          e.GET("health", h)
+      }
+      GO
+
+    echo = Noir::TreeSitterGoRouteExtractor.extract_routes(source, literal_join: true)
+    echo.map(&.path).sort!.should eq ["/admin/stats", "/api/v1/user", "/api/v1/user/settings", "/api/v1/users", "health"]
+    # Every other router joins with a `/`.
+    joined = Noir::TreeSitterGoRouteExtractor.extract_routes(source)
+    joined.map(&.path).sort!.should eq ["/admin/stats", "/api/v1/user", "/api/v1/user/s", "/api/v1/user/settings", "health"]
   end
 
   it "collects inline Group call-site as direct prefix for router builders" do
@@ -880,7 +1391,41 @@ describe Noir::TreeSitterGoRouteExtractor do
 
     builders = Noir::TreeSitterGoRouteExtractor.collect_router_group_builders(source)
     calls = Noir::TreeSitterGoRouteExtractor.collect_router_builder_callsites(source, builders.keys.to_set)
-    calls.should eq([{"addUserRoutes", "/v1", ""}])
+    calls.map(&.[0..2]).should eq([{"addUserRoutes", "/v1", ""}])
+  end
+
+  it "keeps unread inline Group tails at router-builder call sites" do
+    source = <<-GO
+      package routes
+      func main(r *gin.Engine, cfg Config) {
+          addUserRoutes(r.Group(cfg.Base + "/v2"))
+          addUserRoutes(r.Group(cfg.Base))
+          addUserRoutes(r.Group("/v0"))
+      }
+      func addUserRoutes(rg *gin.RouterGroup) {
+          rg.GET("/users", h)
+      }
+      GO
+
+    builders = Noir::TreeSitterGoRouteExtractor.collect_router_group_builders(source)
+    calls = Noir::TreeSitterGoRouteExtractor.collect_router_builder_callsites(source, builders.keys.to_set)
+    calls.map(&.[0..2]).sort!.should eq([
+      {"addUserRoutes", "#{Noir::TreeSitterGoRouteExtractor::UNREAD_PREFIX}/v2", ""},
+      {"addUserRoutes", Noir::TreeSitterGoRouteExtractor::UNREAD_PREFIX.to_s, ""},
+      {"addUserRoutes", "/v0", ""},
+    ].sort!)
+
+    routes = Noir::TreeSitterGoRouteExtractor.extract_routes_from_function(source, "addUserRoutes", {
+      "rg" => "#{Noir::TreeSitterGoRouteExtractor::UNREAD_PREFIX}/v2",
+    })
+    routes.map { |r| {r.path, r.prefix_unresolved?} }.should eq([{"/v2/users", true}])
+
+    unread = Noir::TreeSitterGoRouteExtractor::UNREAD_PREFIX.to_s
+    bare = Noir::TreeSitterGoRouteExtractor.extract_routes_from_function(source, "addUserRoutes", {"rg" => unread})
+    bare.map { |r| {r.path, r.prefix_unresolved?} }.should eq([{"/users", true}])
+
+    literal = Noir::TreeSitterGoRouteExtractor.extract_routes_from_function(source, "addUserRoutes", {"rg" => "/v0"})
+    literal.map { |r| {r.path, r.prefix_unresolved?} }.should eq([{"/v0/users", false}])
   end
 
   it "composes an inline sub-group call-site with its receiver's prefix" do
@@ -892,7 +1437,66 @@ describe Noir::TreeSitterGoRouteExtractor do
       GO
 
     calls = Noir::TreeSitterGoRouteExtractor.collect_router_builder_callsites(source, Set{"AddPosts"}, {"api" => "/api/v1"})
-    calls.should eq([{"AddPosts", "/api/v1/posts", "routes"}])
+    calls.map(&.[0..2]).should eq([{"AddPosts", "/api/v1/posts", "routes"}])
+  end
+
+  it "reads the group a router-wrapper literal is built from, and nothing else" do
+    source = <<-GO
+      package svr
+      func Create(app *fiber.App, api fiber.Router) {
+          admin := app.Group("/api/admin", func(c *fiber.Ctx) error { return c.Next() })
+          ops := admin.Group("/ops")
+          partner := api.Group("/partner")
+          _ = &Admin{Router: admin}
+          _ = Ops{ops}
+          _ = &Partner{Router: partner}
+          _ = &Admin{Router: app}
+          _ = new(Admin)
+      }
+      var global = &Admin{Router: nil}
+      GO
+    types = {"Admin" => true, "Ops" => true, "Partner" => true}
+    built = Noir::TreeSitterGoRouteExtractor.collect_router_wrapper_constructions(source, types, "Router")
+    built.map { |c| {c.type_name, c.prefix} }.sort_by!(&.to_s).should eq([
+      {"Admin", "/api/admin"}, {"Admin", nil}, {"Admin", nil}, {"Admin", nil},
+      {"Ops", "/api/admin/ops"}, {"Partner", nil},
+    ].sort_by!(&.to_s))
+  end
+
+  it "does not read a wrapper's group from a variable bound twice in its function" do
+    source = <<-GO
+      package svr
+      func Create(app *fiber.App) {
+          admin := app.Group("/a")
+          w := &Admin{Router: admin}
+          admin = app.Group("/b")
+          var meta, other = app.Group("/m"), app.Group("/o")
+          meta = nil
+          _ = &Meta{Router: meta}
+          for i, ops := range list {
+              _ = i
+          }
+          ops := app.Group("/ops")
+          _ = &Ops{Router: ops}
+          v2 := app.Group("/v2")
+          _ = &V2{Router: v2}
+          _, _ = w, other
+      }
+      GO
+    types = {"Admin" => true, "Meta" => true, "Ops" => true, "V2" => true}
+    built = Noir::TreeSitterGoRouteExtractor.collect_router_wrapper_constructions(source, types, "Router")
+    built.to_h { |c| {c.type_name, c.prefix} }.should eq({"Admin" => nil, "Meta" => nil, "Ops" => nil, "V2" => "/v2"})
+  end
+
+  it "binds a router-builder parameter by its exact qualified type when asked" do
+    source = <<-GO
+      package meta
+      func RegisterAdmin(admin *svr.Admin, c Admin) { admin.Get("/x", h) }
+      func RegisterOther(a *service.Admin) { a.Get("/y", h) }
+      GO
+    builders = Noir::TreeSitterGoRouteExtractor.collect_router_group_builders(source, "Admin", "svr")
+    builders.keys.should eq(["RegisterAdmin"])
+    builders["RegisterAdmin"].param.should eq("admin")
   end
 
   it "composes path-scoped Group closures that reuse the outer router (gitea web wrapper)" do
@@ -1068,6 +1672,45 @@ describe Noir::TreeSitterGoRouteExtractor do
     ].sort)
   end
 
+  it "skips net/http registrations of a function that serves them with httptest" do
+    source = <<-GO
+      package unittest
+      import (
+          "net/http"
+          "net/http/httptest"
+          "testing"
+      )
+      func main() {
+          mux := http.NewServeMux()
+          mux.HandleFunc("/api/items", items)
+          http.ListenAndServe(":8080", mux)
+      }
+      // A test helper outside a _test.go file: its mux only serves httptest.
+      func NewMockServer(t testing.TB) *httptest.Server {
+          mux := http.NewServeMux()
+          mux.HandleFunc("/mock/ping", ping)
+          mux.Handle("/", http.NotFoundHandler())
+          server := httptest.NewServer(mux)
+          t.Cleanup(server.Close)
+          return server
+      }
+      // Recording a response is not serving one.
+      func render() {
+          mux := http.NewServeMux()
+          mux.HandleFunc("/internal/render", render)
+          rec := httptest.NewRecorder()
+          mux.ServeHTTP(rec, nil)
+      }
+      func admin() {
+          // A comment is not a call: httptest.NewServer(mux)
+          http.HandleFunc("/admin", admin)
+      }
+      GO
+
+    routes = Noir::TreeSitterGoRouteExtractor.extract_net_http_routes(source)
+    routes.map(&.path).sort!.should eq ["/admin", "/api/items", "/internal/render"]
+  end
+
   it "extracts request params from resolved net/http handler and helper bodies" do
     route_source = <<-GO
       package api
@@ -1099,30 +1742,94 @@ describe Noir::TreeSitterGoRouteExtractor do
       GO
 
     routes = Noir::TreeSitterGoRouteExtractor.extract_net_http_routes(route_source)
-    route_rows = Set(Int32).new
-    route_methods = Hash(Int32, String).new
-    routes.each do |route|
-      route_rows << route.line
-      route_methods[route.line] = route.verb
-    end
     external_methods = Noir::GoCalleeExtractor.collect_method_bodies(handler_source, "handler.go")
     external_functions = Noir::GoCalleeExtractor.collect_function_bodies(handler_source, "handler.go")
 
     params = Noir::GoRequestParamExtractor.params_for_routes(
       route_source,
-      route_rows,
-      route_methods,
+      routes,
       external_functions,
       external_methods
     )
 
-    params[routes.first.line].map { |p| {p.name, p.param_type} }.sort!.should eq([
+    params[{routes.first.offset, "GET", routes.first.path}].map { |p| {p.name, p.param_type} }.sort!.should eq([
       {"X-Auth-Token", "header"},
       {"before", "query"},
       {"entryID", "path"},
       {"starred", "query"},
       {"status", "query"},
     ].sort)
+  end
+
+  it "reads registrations on a *http.ServeMux parameter, only inside its function" do
+    source = <<-GO
+      package fileserver
+
+      import (
+          "net/http"
+          "github.com/go-chi/chi/v5"
+      )
+
+      func (s *S) RegisterRoutes(mux *http.ServeMux, other http.Handler) {
+          mux.HandleFunc("/file/{uid}", s.serve)
+          other.Handle("/not-a-mux", h)
+      }
+
+      func chiRoutes() {
+          mux := chi.NewRouter()
+          mux.HandleFunc("/chi-only", h)
+      }
+      GO
+
+    routes = Noir::TreeSitterGoRouteExtractor.extract_net_http_routes(source)
+    routes.map { |r| {r.verb, r.path} }.should eq([{"ANY", "/file/{uid}"}])
+  end
+
+  it "takes the verb from a handler wrapper named for one HTTP verb" do
+    source = <<-GO
+      package server
+
+      import (
+          "net/http"
+          "example.com/app/internal/httphandler"
+      )
+
+      func New(mux *http.ServeMux) {
+          mux.Handle("/healthz", httphandler.GET(httphandler.Func(health), nil))
+          mux.Handle("/hook", POST(hook))
+          mux.Handle("/any", httphandler.Get(h))
+          mux.Handle("/wrapped", middleware(httphandler.GET(h, nil)))
+          mux.Handle("/fallback", httphandler.GET(httphandler.Func(h), frontend))
+          mux.Handle("/cached", cache.GET(key))
+          mux.Handle("/metric", metrics.POST("x"))
+      }
+      GO
+
+    routes = Noir::TreeSitterGoRouteExtractor.extract_net_http_routes(source)
+    routes.map { |r| {r.verb, r.path} }.sort!.should eq([
+      {"ANY", "/any"},
+      {"ANY", "/cached"},
+      {"ANY", "/fallback"},
+      {"ANY", "/metric"},
+      {"ANY", "/wrapped"},
+      {"GET", "/healthz"},
+      {"POST", "/hook"},
+    ])
+  end
+
+  it "resolves a route pattern built from a package constant" do
+    source = <<-GO
+      package fileserver
+
+      import "net/http"
+
+      func Register(mux *http.ServeMux) {
+          mux.Handle("GET "+exportRoute, h)
+      }
+      GO
+
+    routes = Noir::TreeSitterGoRouteExtractor.extract_net_http_routes(source, external_string_values: {"exportRoute" => "/file/users/{id}/export"})
+    routes.map { |r| {r.verb, r.path} }.should eq([{"GET", "/file/users/{id}/export"}])
   end
 
   it "ignores HandleFunc on non-http / non-tracked receivers (e.g. chi router in same file)" do
@@ -1310,5 +2017,241 @@ describe Noir::TreeSitterGoRouteExtractor do
       {"QUERY", "/add-const"},
       {"QUERY", "/add-string"},
     ])
+  end
+
+  it "does not read a verb-named call on a handler's request value as a route" do
+    source = <<-GO
+      package main
+      func Inject(ctx *fiber.Ctx, id string) {
+          _ = ctx.Get("Host", constant.SiteDefaultHost)
+      }
+      func Show(r *ghttp.Request) {
+          r.Get("name", defaultName)
+      }
+      func Echo(c echo.Context) error {
+          c.Get("user", fallbackUser)
+          return nil
+      }
+      func setup(app *fiber.App) {
+          app.Get("/ok", handler)
+          app.Use(func(c *fiber.Ctx) error {
+              app.Get("/inner", innerHandler)
+              return c.Next()
+          })
+      }
+      GO
+
+    routes = Noir::TreeSitterGoRouteExtractor.extract_routes(source)
+    routes.map { |r| {r.verb, r.path} }.should eq([
+      {"GET", "/ok"},
+      {"GET", "/inner"},
+    ])
+  end
+
+  it "reads a router declared over a handler's request value in an inner scope" do
+    source = <<-GO
+      package main
+      func Handler(c *gin.Context) {
+          c.Get("phantom", fallback)
+          func() {
+              c := gin.New()
+              c.GET("/c3", h)
+          }()
+          for _, c := range routers {
+              c.GET("/ranged", h)
+          }
+          {
+              var c = gin.New()
+              c.GET("/var", h)
+          }
+      }
+      func Start(ctx context.Context) {
+          if true {
+              ctx := fiber.New()
+              ctx.Get("/d3", fh)
+          }
+      }
+      func Later(c *fiber.Ctx) {
+          if true {
+              c.Get("Host", defaultHost)
+          }
+          if c := fiber.New(); c != nil {
+              c.Get("/init", fh)
+          }
+      }
+      func Typed(c *gin.Context, v interface{}) {
+          switch c := v.(type) {
+          case *gin.Engine:
+              c.GET("/typed", h)
+          }
+      }
+      func Selected(c *fiber.Ctx, apps chan *fiber.App) {
+          select {
+          case c := <-apps:
+              c.Get("/selected", fh)
+          }
+          {
+              c, err := newApp()
+              _ = err
+              c.Get("/pair", fh)
+          }
+          c.Get("Host", "after")
+      }
+      GO
+
+    routes = Noir::TreeSitterGoRouteExtractor.extract_routes(source)
+    routes.map { |r| {r.verb, r.path} }.should eq([
+      {"GET", "/c3"},
+      {"GET", "/ranged"},
+      {"GET", "/var"},
+      {"GET", "/d3"},
+      {"GET", "/init"},
+      {"GET", "/typed"},
+      {"GET", "/selected"},
+      {"GET", "/pair"},
+    ])
+  end
+end
+
+describe "Noir::TreeSitterGoRouteExtractor builder slices" do
+  it "reads appends off the syntax tree, not comments or strings" do
+    source = <<-GO
+      package router
+      func init() {
+          // list = append(list, regB)
+          s := "list = append(list, regB)"
+          list = append(list, regA, other)
+      }
+      GO
+    Noir::TreeSitterGoRouteExtractor.collect_builder_slice_appends(source, Set{"regA", "regB"}).should eq({"list" => ["regA"]})
+  end
+
+  it "does not count an append to a function-local slice of the same name" do
+    source = <<-GO
+      package router
+      func init() { routers = append(routers, regA) }
+      func SetupAdmin(r *gin.Engine) {
+          routers := []func(*gin.RouterGroup){}
+          routers = append(routers, regB)
+      }
+      GO
+    Noir::TreeSitterGoRouteExtractor.collect_builder_slice_appends(source, Set{"regA", "regB"}).should eq({"routers" => ["regA"]})
+  end
+
+  it "does not read a loop in a closure over the outer function's local slice" do
+    source = <<-GO
+      package router
+      func Setup(r *gin.Engine) {
+          v1 := r.Group("/v1")
+          for _, f := range routers {
+              f(v1)
+          }
+      }
+      func SetupAdmin(r *gin.Engine) {
+          routers := []func(*gin.RouterGroup){regB}
+          adm := r.Group("/admin")
+          run := func() {
+              for _, f := range routers {
+                  f(adm)
+              }
+          }
+          run()
+      }
+      GO
+    calls = Noir::TreeSitterGoRouteExtractor.collect_router_builder_callsites(source, Set{"regA", "regB"}, {"v1" => "/v1", "adm" => "/admin"}, {"routers" => ["regA"]})
+    calls.map { |(fn, arg, _, _)| {fn, arg} }.should eq([{"regA", "v1"}])
+  end
+
+  it "does not expand a loop over more appended builders than the cap, in linear time" do
+    count = Noir::TreeSitterGoRouteExtractor::MAX_SLICE_BUILDERS + 1
+    builders = (0...count).map { |i| "reg#{i}" }
+    source = <<-GO
+      package router
+      func Init(r *gin.Engine) {
+          v := r.Group("/v1")
+          for _, f := range list {
+              f(v)
+          }
+      }
+      GO
+    started = Time.instant
+    calls = Noir::TreeSitterGoRouteExtractor.collect_router_builder_callsites(source, builders.to_set, {"v" => "/v1"}, {"list" => builders})
+    (Time.instant - started).should be < 2.seconds
+    calls.should be_empty
+    capped = builders[0, count - 1]
+    Noir::TreeSitterGoRouteExtractor.collect_router_builder_callsites(source, capped.to_set, {"v" => "/v1"}, {"list" => capped}).size.should eq(count - 1)
+  end
+end
+
+describe "Noir::TreeSitterGoRouteExtractor string factories" do
+  it "resolves a zero-argument string method only from a concrete return" do
+    source = <<-GO
+      package todoist
+      type Migration struct{}
+      func (m *Migration) Name() string { return "todoist" }
+      GO
+
+    Noir::TreeSitterGoRouteExtractor.extract_string_method_constant(source, "Migration", "Name").should eq("todoist")
+
+    constant = <<-GO
+      package todoist
+      const migrationName = "todoist"
+      type Migration struct{}
+      func (m *Migration) Name() string { return migrationName }
+      GO
+
+    Noir::TreeSitterGoRouteExtractor.extract_string_method_constant(constant, "Migration", "Name").should eq("todoist")
+  end
+
+  it "keeps a factory method unresolved when its return is dynamic or ambiguous" do
+    dynamic = <<-GO
+      package todoist
+      type Migration struct{}
+      func (m *Migration) Name() string { return os.Getenv("MIGRATION") }
+      GO
+    shadowed = <<-GO
+      package todoist
+      type Migration struct{}
+      var label = os.Getenv("MIGRATION")
+      func unrelated() { label := "todoist"; _ = label }
+      func (m *Migration) Name() string { return label }
+      GO
+    ambiguous = <<-GO
+      package todoist
+      type Migration struct{}
+      func (m *Migration) Name() string { if m == nil { return "todoist" }; return "other" }
+      GO
+
+    Noir::TreeSitterGoRouteExtractor.extract_string_method_constant(dynamic, "Migration", "Name").should be_nil
+    Noir::TreeSitterGoRouteExtractor.extract_string_method_constant(shadowed, "Migration", "Name").should be_nil
+    Noir::TreeSitterGoRouteExtractor.extract_string_method_constant(ambiguous, "Migration", "Name").should be_nil
+  end
+
+  it "ties a Name call to its receiver's factory field" do
+    source = <<-GO
+      package handler
+      type Web struct { MigrationStruct func() Migrator }
+      func (mw *Web) Register(g *echo.Group) {
+          ms := mw.MigrationStruct()
+          g.GET("/"+ms.Name()+"/auth", handler)
+      }
+      GO
+
+    Noir::TreeSitterGoRouteExtractor.router_builder_name_factory_fields(source, Set{"Register"}).should eq({"Register" => Set{"MigrationStruct"}})
+  end
+
+  it "leaves multiple Name calls unresolved when the seed would be ambiguous" do
+    source = <<-GO
+      package handler
+      type Web struct { MigrationStruct func() Migrator }
+      func (mw *Web) Register(g *echo.Group) {
+          ms := mw.MigrationStruct()
+          other := lookup()
+          g.GET("/"+ms.Name()+"/auth", handler)
+          g.GET("/"+other.Name()+"/other", handler)
+      }
+      GO
+
+    Noir::TreeSitterGoRouteExtractor.router_builder_name_factory_fields(source, Set{"Register"}).should eq(Hash(String, Set(String)).new)
   end
 end

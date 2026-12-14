@@ -1,4 +1,5 @@
 require "../prefix_scope"
+require "../../../utils/c_comments"
 
 # Shared Go route-group scope resolution for the Go framework taggers.
 #
@@ -53,12 +54,15 @@ module GoRouteGroupScope
   UNKNOWN_SCOPE = {kind: ScopeKind::Unknown, prefix: "/"}
 
   # `name := parent.Group("/seg")` — assignment group with a literal path.
-  ASSIGN_GROUP = /(\w+)\s*:?=\s*(\w+)\.(?:Group|Route|Party|PartyFunc)\s*\(\s*"([^"]*)"/
+  # A parent kept in a struct field (`users := s.api.Group("/users")`) is
+  # named by its last segment, as `s.api = r.Group(...)` and `s.api.Use(...)`
+  # are below.
+  ASSIGN_GROUP = /(\w+)\s*:?=\s*(?:\w+\.)*(\w+)\.(?:Group|Route|Party|PartyFunc)\s*\(\s*"([^"]*)"/
 
   # The same assignment shape with *any* first argument, literal or not. Used
   # to tell "this variable is a route group whose prefix we can't read" from
   # "this variable is not a route group at all".
-  ASSIGN_GROUP_ANY = /(\w+)\s*:?=\s*(\w+)\.(?:Group|Route|Party|PartyFunc)\s*\(/
+  ASSIGN_GROUP_ANY = /(\w+)\s*:?=\s*(?:\w+\.)*(\w+)\.(?:Group|Route|Party|PartyFunc)\s*\(/
 
   # `parent.Group("/seg", func(...)` / `.Route` / `.Party` closure group.
   CLOSURE_GROUP     = /(\w+)\.(?:Group|Route|Party|PartyFunc|Mount)\s*\(\s*"([^"]*)"\s*,\s*func/
@@ -67,11 +71,20 @@ module GoRouteGroupScope
   # A `.Use(...)` / `.Pre(...)` middleware registration call.
   USE_CALL = /(\w+)\.(?:Use|Pre)\s*\(/
 
+  # A `.Use` whose first argument is a path literal.
+  USE_WITH_PATH = /\w\.Use\s*\(\s*"([^"]*)"\s*,/
+
+  # Fiber before v3 matches a `Use` path as a plain string prefix
+  # (`strings.HasPrefix` in its router), so `/admin` also runs for
+  # `/administrator`; v3 stops at a segment boundary. Such a scope's prefix
+  # ends in `*`.
+  FIBER_PLAIN_USE = %r{"github\.com/gofiber/fiber(?:/v2)?(?:"|/(?!v\d))}
+
   # `name := parent.Group("/seg", mw...)` — middleware handed to the group
   # constructor instead of a later `.Use`; gin, Iris (`Party`) and Fiber all
   # take it. The group is already in `Scopes#groups` by the time the line is
   # yielded, so the scope is a lookup.
-  GROUP_WITH_MIDDLEWARE = /\A(\w+)\s*:?=\s*\w+\.(?:Group|Party)\s*\(\s*"[^"]*"\s*,/
+  GROUP_WITH_MIDDLEWARE = /\A(\w+)\s*:?=\s*(?:\w+\.)+(?:Group|Party)\s*\(\s*"[^"]*"\s*,/
 
   # `r.Group("/api").Use(auth)` — the group is created and the middleware
   # registered in one chained expression, so it is neither an assignment nor a
@@ -91,6 +104,15 @@ module GoRouteGroupScope
     # `clientAuth := g.Group("")`): their prefix is their parent's, so a
     # prefix match cannot tell their routes from the parent's own.
     getter aliases = Set(String).new
+    # Assignment group variable -> each variable it is derived from, with
+    # the 1-based row of that assignment (`app := clientAuth.Group("/app")`).
+    # A name assigned in several functions keeps every assignment.
+    getter parents = {} of String => Array({String, Int32})
+    # The 1-based row of the line being yielded.
+    property row = 0
+    # Whether a `.Use` path matches as a plain string prefix (see
+    # `FIBER_PLAIN_USE`).
+    property? plain_use_prefix = false
 
     # The innermost enclosing closure group, or Global at file scope.
     def current : Scope
@@ -118,10 +140,13 @@ module GoRouteGroupScope
   # with `resolve_use_scope`.
   def each_group_scoped_line(content : String, &) : Nil
     scopes = Scopes.new
+    scopes.plain_use_prefix = content.matches?(FIBER_PLAIN_USE)
     depth = 0
 
-    content.each_line do |line|
+    code = Noir::CComments.strip(content, quotes: %("), raw_quotes: "`")
+    code.each_line do |line|
       stripped = line.strip
+      scopes.row += 1
 
       # Resolve both group forms against the scope state as it stood *before*
       # this line. One line can be both — `admin := r.Group("/admin", func(c
@@ -138,6 +163,7 @@ module GoRouteGroupScope
 
       assigned =
         if m = stripped.match(ASSIGN_GROUP)
+          (scopes.parents[m[1]] ||= [] of {String, Int32}) << {m[2], scopes.row} unless m[1] == m[2]
           {m[1], scopes.extend(scopes.receiver(m[2]), m[3]), m[3].delete('/').empty?}
         elsif m = stripped.match(ASSIGN_GROUP_ANY)
           {m[1], UNKNOWN_SCOPE, false}
@@ -154,7 +180,8 @@ module GoRouteGroupScope
       yield stripped, scopes
 
       # Update brace depth and retire any closure scopes that just closed.
-      depth += line.count('{') - line.count('}')
+      no_strings = stripped.gsub(/"(?:[^"\\]|\\.)*"|`[^`]*`/, "\"\"")
+      depth += no_strings.count('{') - no_strings.count('}')
       while !scopes.frames.empty? && depth <= scopes.frames.last[:threshold]
         scopes.frames.pop
       end
@@ -173,6 +200,14 @@ module GoRouteGroupScope
     receiver = stripped.match(USE_CALL).try &.[1]
     return if receiver.nil?
 
+    # Fiber's `app.Use("/admin", mw)` runs `mw` only under that path.
+    if m = stripped.match(USE_WITH_PATH)
+      scope = scopes.extend(scopes.receiver(receiver), m[1])
+      if scopes.plain_use_prefix? && scope[:kind] == ScopeKind::Group && !m[1].delete('/').empty?
+        return {kind: scope[:kind], prefix: scope[:prefix] + "*"}
+      end
+      return scope
+    end
     scopes.receiver(receiver)
   end
 
@@ -182,6 +217,12 @@ module GoRouteGroupScope
     if m = stripped.match(GROUP_WITH_MIDDLEWARE)
       scopes.groups[m[1]]?
     end
+  end
+
+  # Whether the scope `prefix` covers `url`: a `*`-suffixed prefix (see
+  # `FIBER_PLAIN_USE`) as a plain string prefix, any other by segment.
+  def scope_covers?(prefix : String, url : String) : Bool
+    prefix.ends_with?('*') ? url.starts_with?(prefix.rchop('*')) : prefix_covers?(prefix, url)
   end
 
   # Join a base prefix and a new path segment into a normalized URL prefix:

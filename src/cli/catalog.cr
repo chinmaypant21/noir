@@ -13,11 +13,15 @@ module Noir::CLI::Catalog
   # Sub-action vocabularies. Each command module re-exports the one it owns,
   # so `CacheCommand::ACTIONS` still reads naturally at its use site while
   # the list itself lives in one place.
-  LIST_SUBJECTS  = %w[techs taggers formats]
-  CACHE_ACTIONS  = %w[info clear purge]
-  CONFIG_ACTIONS = %w[show edit init path]
-  RULES_ACTIONS  = %w[list update path]
-  SHELLS         = %w[zsh bash fish elvish]
+  GLOBAL_FLAGS    = %w[--no-color --no-spinner]
+  LIST_FORMATS    = %w[text json yaml]
+  INSPECT_FORMATS = %w[jsonl json text]
+  LIST_SUBJECTS   = %w[techs taggers formats]
+  CACHE_ACTIONS   = %w[info clear purge]
+  CONFIG_ACTIONS  = %w[show edit init path]
+  RULES_ACTIONS   = %w[list update path]
+  EXPLAIN_TOPICS  = %w[--format config exit-codes]
+  SHELLS          = %w[zsh bash fish elvish]
 
   # One top-level verb.
   #
@@ -25,8 +29,12 @@ module Noir::CLI::Catalog
   # as the argument shape shown by `noir help` (`cache info | clear |
   # purge`). `args` overrides that for verbs whose argument isn't a fixed
   # vocabulary.
+  #
+  # `group` is the `noir help` section the verb is listed under; sections
+  # print in the order their first verb appears in `COMMANDS`.
   record Command,
     name : String,
+    group : String,
     summary : String,
     actions : Array(String) = [] of String,
     args : String? = nil do
@@ -37,17 +45,19 @@ module Noir::CLI::Catalog
   end
 
   COMMANDS = [
-    Command.new("scan", "Discover endpoints in one or more codebases", args: "[PATHS...]"),
-    Command.new("trace", "Map a request to its route, guards, params and sinks", args: "\"<METHOD> <URL>\" [PATHS...]"),
-    Command.new("reach", "List the endpoints that touch a source file", args: "<FILE[:LINE]> [PATHS...]"),
-    Command.new("query", "Search the attack surface with AND-ed filters", args: "[FILTERS] [PATHS...]"),
-    Command.new("list", "Enumerate built-in catalogs", LIST_SUBJECTS),
-    Command.new("cache", "Manage the on-disk LLM response cache", CACHE_ACTIONS),
-    Command.new("config", "Manage the user-level YAML configuration", CONFIG_ACTIONS),
-    Command.new("rules", "Manage the passive-scan rules repository", RULES_ACTIONS),
-    Command.new("completion", "Generate a shell completion script", SHELLS),
-    Command.new("version", "Print version (or full build details)", args: "[--verbose]"),
-    Command.new("help", "Show this overview or a command's help", args: "[command]"),
+    Command.new("scan", "SCAN", "Discover endpoints in one or more codebases", args: "[PATHS...]"),
+    Command.new("trace", "QUERY", "Map a request to its route, guards, params and sinks", args: "\"<METHOD> <URL>\" [PATHS...]"),
+    Command.new("reach", "QUERY", "List the endpoints that touch a source file", args: "<FILE[:LINE]> [PATHS...]"),
+    Command.new("query", "QUERY", "Search the attack surface with AND-ed filters", args: "[FILTERS] [PATHS...]"),
+    Command.new("list", "MANAGEMENT", "Enumerate built-in catalogs", LIST_SUBJECTS),
+    Command.new("cache", "MANAGEMENT", "Manage the on-disk LLM response cache", CACHE_ACTIONS),
+    Command.new("doctor", "MANAGEMENT", "Check the local Noir setup without making changes", args: "[--help]"),
+    Command.new("config", "MANAGEMENT", "Manage the user-level YAML configuration", CONFIG_ACTIONS),
+    Command.new("rules", "MANAGEMENT", "Manage the passive-scan rules repository", RULES_ACTIONS),
+    Command.new("completion", "UTILITY", "Generate a shell completion script", SHELLS),
+    Command.new("version", "UTILITY", "Print version (or full build details)", args: "[--verbose]"),
+    Command.new("explain", "UTILITY", "Explain a flag or topic with an example", EXPLAIN_TOPICS, args: "<topic>"),
+    Command.new("help", "UTILITY", "Show this overview or a command's help", args: "[command]"),
   ]
 
   NAMES = COMMANDS.map(&.name)

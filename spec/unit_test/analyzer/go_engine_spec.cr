@@ -33,6 +33,29 @@ describe Analyzer::Go::GoEngine do
       Analyzer::Go::GoEngine.go_test_file?("main.go").should be_false
       Analyzer::Go::GoEngine.go_test_file?("path/to/server.go").should be_false
     end
+
+    # Helpers under these trees are test-only even when the file is not
+    # `*_test.go` (toxiproxy `test/e2e/endpoint.go`).
+    it "returns true for conventional test directories" do
+      Analyzer::Go::GoEngine.go_test_file?("/test/e2e/endpoint.go").should be_true
+      Analyzer::Go::GoEngine.go_test_file?("test/e2e/endpoint.go").should be_true
+      Analyzer::Go::GoEngine.go_test_file?("/tests/fakes/a.go").should be_true
+      Analyzer::Go::GoEngine.go_test_file?("/e2e/bench.go").should be_true
+      Analyzer::Go::GoEngine.go_test_file?("/pkg/internal/test/helper.go").should be_true
+    end
+
+    it "matches those directory names as whole segments only" do
+      Analyzer::Go::GoEngine.go_test_file?("/testing/harness/server.go").should be_false
+      Analyzer::Go::GoEngine.go_test_file?("/testutil/server.go").should be_false
+      Analyzer::Go::GoEngine.go_test_file?("/internal/integration/slack/webhook.go").should be_false
+      Analyzer::Go::GoEngine.go_test_file?("/mytest/x.go").should be_false
+      Analyzer::Go::GoEngine.go_test_file?("/e2e_keys/x.go").should be_false
+      Analyzer::Go::GoEngine.go_test_file?("/integrations/x.go").should be_false
+      Analyzer::Go::GoEngine.go_test_file?("/latest/x.go").should be_false
+      Analyzer::Go::GoEngine.go_test_file?("/api/e2e.go").should be_false
+      Analyzer::Go::GoEngine.go_test_file?("/pkg/tests.go").should be_false
+      Analyzer::Go::GoEngine.go_test_file?("server.go").should be_false
+    end
   end
 
   describe "#add_param_to_endpoint" do
@@ -121,5 +144,47 @@ describe Analyzer::Go::GoEngine do
 
       Analyzer::Go::GoEngine.strip_comments(source).should eq(source)
     end
+  end
+end
+
+describe "Analyzer::Go::GoEngine.drop_unslotted_path_params" do
+  routed = ->(url : String, names : Array(String), line : Int32) do
+    endpoint = Endpoint.new(url, "GET", names.map { |name| Param.new(name, "", "path") })
+    endpoint.handler = Handler.new("h", "/app/h.go", line)
+    endpoint
+  end
+  path_names = ->(endpoint : Endpoint) { endpoint.params.select(&.param_type.==("path")).map(&.name) }
+
+  it "drops a slot the route lacks when the handler's sibling route adds it" do
+    endpoints = Analyzer::Go::GoEngine.drop_unslotted_path_params([
+      routed.call("/short", ["word"], 1),
+      routed.call("/short/:word", ["word"], 1),
+      routed.call("/v1/users/{user}/stats", ["user", "range"], 2),
+      routed.call("/v1/users/{user}/stats/{range}", ["user", "range"], 2),
+    ])
+    endpoints.map { |endpoint| path_names.call(endpoint) }.should eq([[] of String, ["word"], ["user"], ["user", "range"]])
+  end
+
+  it "drops a slot that a longer sibling route of the handler adds further down" do
+    endpoints = Analyzer::Go::GoEngine.drop_unslotted_path_params([
+      routed.call("/questions/:id", ["id", "answerid"], 6),
+      routed.call("/questions/:id/:title", ["id", "answerid"], 6),
+      routed.call("/questions/:id/:title/:answerid", ["id", "answerid"], 6),
+    ])
+    endpoints.map { |endpoint| path_names.call(endpoint) }.should eq([["id"], ["id"], ["id", "answerid"]])
+  end
+
+  it "keeps a param whose slot may sit in a prefix noir could not resolve" do
+    endpoints = Analyzer::Go::GoEngine.drop_unslotted_path_params([
+      # `Group(fmt.Sprintf("/teams/:%s", "team"))`, `Group(s.base)`: one route each
+      routed.call("/list", ["team"], 3),
+      routed.call("/k", ["tenant"], 4),
+      # the same handler on a resolved and an unresolved prefix
+      routed.call("/p/:pid/info", ["pid"], 5),
+      routed.call("/info", ["pid"], 5),
+      # no handler location: nothing to compare
+      Endpoint.new("/detail", "GET", [Param.new("project", "", "path")]),
+    ])
+    endpoints.map { |endpoint| path_names.call(endpoint) }.should eq([["team"], ["tenant"], ["pid"], ["pid"], ["project"]])
   end
 end

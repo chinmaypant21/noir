@@ -6,7 +6,11 @@ sort_by = "weight"
 
 +++
 
-Write the scan results as one interactive HTML file. It has no external dependencies, so it opens offline and is easy to share. Color is used only where it means something: each HTTP method and each finding severity has its own.
+{% mascot(mood="present") %}
+Write the scan results as one interactive HTML file. It has no external dependencies, so it opens offline and is easy to share.
+{% end %}
+
+Color marks only HTTP methods and finding severities.
 
 ## Basic Usage
 
@@ -37,7 +41,7 @@ For large scans, switch to the table view with the Cards / Table control. The sa
 - Summary: counts of endpoints, HTTP methods, parameters, and passive scan findings.
 - Endpoints: one collapsible card per endpoint, with a colored method badge (GET emerald, POST amber, PUT blue, PATCH violet, DELETE red) and a protocol badge for non-HTTP endpoints such as WebSockets.
 - Path groups: endpoints are grouped by their first path segment (or host for absolute URLs), with collapsible group headers and per-group counts.
-- Parameters: a table per endpoint listing each parameter, its type (query, form, json, header, cookie, path, file, xml, and related), and value.
+- Parameters: a table per endpoint listing each parameter, its type (query, form, json, header, cookie, path, file, xml, and others), and value.
 - Passive scan results: with `-P`, findings are shown with descriptions, colored severity badges, and the matched code snippet.
 - Source locations: the file path and line number where each endpoint was defined.
 
@@ -82,7 +86,7 @@ Templates use placeholders that Noir replaces with generated content:
 | `<%= noir_scripts %>` | The interactivity scripts (theme toggle, collapsible cards and groups, search, filters, view switching, and copy buttons). |
 
 {% alert_warning() %}
-Don't forget the noir_scripts placeholder: add it to your template, usually right before the closing body tag. Without it the report still renders, but the theme toggle, collapsible cards, search, filters, view switching, and copy buttons won't work.
+Add the noir_scripts placeholder to your template, usually right before the closing body tag. Without it the report still renders, but the theme toggle, collapsible cards, search, filters, view switching, and copy buttons won't work.
 {% end %}
 
 ### Example Template

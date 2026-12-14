@@ -34,7 +34,7 @@ module OutputBuilderOasCommon
   # first one's value throws the rest away — `servers` would name one of two
   # hosts, `x-noir-operations` one of fifteen GraphQL operations — so these
   # are unioned instead.
-  UNIONED_OPERATION_KEYS = Set{"servers", "x-noir-operations", "x-noir-hosts"}
+  UNIONED_OPERATION_KEYS = Set{"servers", "x-noir-operations", "x-noir-hosts", "x-noir-projects", "x-noir-origins"}
 
   # A native Hash/Array/scalar literal as a fresh `JSON::Any`, for the values
   # that land in the `Hash(String, JSON::Any)` trees the merge helpers below
@@ -47,11 +47,7 @@ module OutputBuilderOasCommon
   # `param_type == "path"`. They disambiguate `<a:b>` placeholders, whose two
   # halves are spelled in either order depending on the framework.
   #
-  # Takes the route's path (see `OutputBuilder#route_path`), not the raw URL:
-  # this used to run `URI.parse(raw_url).path`, which truncated a route at the
-  # first `?` even when the `?` was regex or optional-segment syntax rather
-  # than a query separator — Drogon's `/grp/(?:a|b)/(.*)?` emitted the path
-  # `/grp/(` and Giraffe's `/legacy(/?)` emitted `/legacy(/`.
+  # Use `OutputBuilder#route_path` to preserve `?` in regex and optional-segment syntax.
   private def normalize_oas_path(raw_path : String, declared_path_params : Array(String) = [] of String,
                                  technologies : Array(String) = [] of String) : String
     path = raw_path
@@ -305,7 +301,7 @@ module OutputBuilderOasCommon
     normalized = method.downcase
     return [normalized] if supported.includes?(normalized)
 
-    if {"any", "all", "forward", "use"}.includes?(normalized)
+    if synthetic_any_method?(method)
       return ANY_OPERATION_METHODS.select { |candidate| supported.includes?(candidate) }
     end
 
@@ -422,14 +418,14 @@ module OutputBuilderOasCommon
     parameter["schema"]?.try(&.as_h?)
   end
 
-  private def parameter_enum(parameter : Hash(String, JSON::Any)) : Array(String)?
+  private def parameter_enum(parameter : Hash(String, JSON::Any)) : Array(JSON::Any)?
     container = enum_container(parameter) || parameter
-    container["enum"]?.try(&.as_a?).try(&.map(&.as_s))
+    container["enum"]?.try(&.as_a?)
   end
 
-  private def with_parameter_enum(parameter : Hash(String, JSON::Any), values : Array(String)?) : Hash(String, JSON::Any)
+  private def with_parameter_enum(parameter : Hash(String, JSON::Any), values : Array(JSON::Any)?) : Hash(String, JSON::Any)
     result = parameter.dup
-    encoded = values.try { |list| json_any(list) }
+    encoded = values.try { |list| JSON::Any.new(list) }
 
     if schema = enum_container(result)
       schema = schema.dup
@@ -452,6 +448,56 @@ module OutputBuilderOasCommon
     return unless name
 
     operation["x-noir-operations"] = json_any([name])
+  end
+
+  # Records the monorepo project the endpoint came from, so the merge above
+  # leaves a trace of every project behind one operation. A path item holds
+  # one operation per verb, so the same route served by two apps (`POST
+  # /items` in both) cannot be two operations in one document; they merge, and
+  # this list is the only record that more than one app is behind it.
+  # `resolve_project_collisions` strips it again from operations only one
+  # project declared, which is every operation of a single-project scan.
+  private def add_noir_project_extension(operation : Hash(String, JSON::Any), endpoint : Endpoint)
+    details = endpoint.details
+    projects = details.origin_projects
+    operation["x-noir-projects"] = json_any(projects) unless projects.empty?
+    unless details.origins.empty?
+      operation["x-noir-origins"] = JSON.parse(details.origins.to_json)
+    end
+  end
+
+  # Keeps `x-noir-projects` (sorted) on the operations two or more projects
+  # declared, with a warning naming them, and drops it from the rest. A
+  # document with one operation per project would need one document or one
+  # path prefix per project, which is not a document Noir can invent; saying
+  # that the parameters were merged is.
+  private def resolve_project_collisions(paths : Hash(String, Hash(String, JSON::Any)))
+    paths.each do |oas_path, path_item|
+      path_item.keys.each do |key|
+        value = path_item[key]
+        next unless operations = value.as_h?
+
+        if key == "x-noir-unsupported-operations"
+          operations.keys.each do |method|
+            next unless operation = operations[method].as_h?
+            operations[method] = resolve_operation_projects(oas_path, method, operation)
+          end
+        elsif operations.has_key?("x-noir-projects")
+          path_item[key] = resolve_operation_projects(oas_path, key, operations)
+        end
+      end
+    end
+  end
+
+  private def resolve_operation_projects(oas_path : String, method : String, operation : Hash(String, JSON::Any)) : JSON::Any
+    resolved = operation.dup
+    projects = resolved.delete("x-noir-projects").try(&.as_a?).try(&.map(&.as_s).uniq!.sort!) || [] of String
+    if projects.size > 1
+      resolved["x-noir-projects"] = json_any(projects)
+      @logger.warning "#{method.upcase} #{oas_path} is declared by #{projects.size} projects (#{escape_control_chars(projects.join(", "))}); " \
+                      "their parameters are merged into one operation. Scan each project on its own for separate operations."
+    end
+    JSON::Any.new(resolved)
   end
 
   private def union_json_arrays(existing : JSON::Any, incoming : JSON::Any) : JSON::Any
@@ -542,9 +588,10 @@ module OutputBuilderOasCommon
     # `Query.users` send `Mutation.createUser`'s fields.
     existing_required = merged["required"]?.try(&.as_a?)
     incoming_required = incoming_hash["required"]?.try(&.as_a?)
-    if existing_required && incoming_required
-      merged["required"] = JSON::Any.new(existing_required.select { |name| incoming_required.includes?(name) })
-    elsif existing_required
+    required = existing_required & incoming_required if existing_required && incoming_required
+    if required && !required.empty?
+      merged["required"] = JSON::Any.new(required)
+    else
       merged.delete("required")
     end
 
@@ -634,7 +681,7 @@ module OutputBuilderOasCommon
   private def resolve_oas_path(endpoint : Endpoint, route : String, parameters : Array(Hash(String, JSON::Any)),
                                canonical_paths : Hash(String, String)) : {String, String?}
     declared_path_params = endpoint.params.compact_map { |p| p.name if p.request_type == "path" }
-    technologies = endpoint.details.technologies + [endpoint.details.technology || ""]
+    technologies = endpoint.details.contributing_technologies
     oas_path = normalize_oas_path(route_path(route), declared_path_params, technologies)
     canonical_path = canonical_oas_path(oas_path, canonical_paths)
     return {oas_path, nil} if canonical_path == oas_path
@@ -660,8 +707,52 @@ module OutputBuilderOasCommon
     methods
   end
 
-  private def schema_string : JSON::Any
-    json_any({"type" => "string"})
+  private def param_schema(shape : ParamSchema?) : JSON::Any
+    return json_any({"type" => "string"}) unless shape
+
+    schema = {"type" => JSON::Any.new(shape.data_type)}
+    if values = shape.enum_values
+      schema["enum"] = json_any(values) unless values.empty?
+    end
+    case shape.data_type
+    when "array"
+      schema["items"] = shape.items ? param_schema(shape.items) : json_any({} of String => String)
+    when "object"
+      if properties = shape.properties
+        return object_schema(properties.to_h { |field| {field.name, param_schema(field.schema)} },
+          properties.select(&.required).map(&.name))
+      end
+    end
+    JSON::Any.new(schema)
+  end
+
+  private def object_schema(properties : Hash(String, JSON::Any), required : Array(String)) : JSON::Any
+    schema = {"type" => JSON::Any.new("object"), "properties" => JSON::Any.new(properties)}
+    schema["required"] = json_any(required) unless required.empty?
+    JSON::Any.new(schema)
+  end
+
+  private def openapi_parameter(param : Param, location : String) : Hash(String, JSON::Any)
+    {"name" => JSON::Any.new(param.name), "in" => JSON::Any.new(location),
+     "required" => JSON::Any.new(location == "path" || param.required == true), "schema" => param_schema(param.schema)}
+  end
+
+  private def swagger_parameter(param : Param, location : String) : Hash(String, JSON::Any)
+    shape = param.schema
+    required = location == "path" || param.required == true
+    # Swagger 2 non-body parameters can only represent primitive types
+    # and arrays of Items Objects, never object properties.
+    return swagger_parameter(param.name, location, required) unless swagger_items_schema?(shape)
+
+    schema = param_schema(shape).as_h
+    {"name" => JSON::Any.new(param.name), "in" => JSON::Any.new(location),
+     "type" => schema["type"], "required" => JSON::Any.new(required)}.merge(schema)
+  end
+
+  private def swagger_items_schema?(shape : ParamSchema?) : Bool
+    return false unless shape
+    return swagger_items_schema?(shape.items) if shape.data_type == "array"
+    shape.data_type.in?("string", "boolean", "integer", "number")
   end
 
   # `values` are the concrete values a route spells out for the parameter,

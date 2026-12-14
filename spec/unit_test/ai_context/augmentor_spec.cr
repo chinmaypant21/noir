@@ -1466,6 +1466,334 @@ describe "NoirAIContext" do
     end
   end
 
+  # #3255: LINQ `_keys.Select(...)` and the `System.` namespace head of
+  # `System.IO.File.Exists` were sql / command_exec sinks by name alone.
+  it "counts select and system callees only as a query builder or a shell call" do
+    {
+      "_keys.Select"                  => {"sql", false},
+      "items.select"                  => {"sql", false},
+      "db.Select"                     => {"sql", true},
+      "knex.select"                   => {"sql", true},
+      "this.qb.select"                => {"sql", true},
+      "System.IO.File.Exists"         => {"command_exec", false},
+      "System.Text.Json.JsonDocument" => {"command_exec", false},
+      "platform.system"               => {"command_exec", false},
+      "system"                        => {"command_exec", true},
+      "os.system"                     => {"command_exec", true},
+      "Kernel.system"                 => {"command_exec", true},
+      "std::system"                   => {"command_exec", true},
+      "Process.Start"                 => {"command_exec", true},
+      "System.cmd"                    => {"command_exec", true},
+      "\\system"                      => {"command_exec", true},
+      "CORE::system"                  => {"command_exec", true},
+    }.each do |name, (kind, expected)|
+      endpoint = Endpoint.new("/items", "GET")
+      endpoint.push_callee(Callee.new(name, "app.cs", 3))
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+
+      context.sinks.map(&.kind).includes?(kind).should eq(expected), name
+    end
+  end
+
+  it "reads every child_process spawner as a command_exec sink" do
+    {
+      "execFile"        => true,
+      "execSync"        => true,
+      "cp.execFileSync" => true,
+      "spawnSync"       => true,
+      "child.exec"      => true,
+      "regex.execAll"   => false,
+      "executeSync"     => false,
+    }.each do |name, expected|
+      endpoint = Endpoint.new("/convert", "POST")
+      endpoint.push_callee(Callee.new(name, "routes/convert.js", 3))
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+
+      context.sinks.map(&.kind).includes?("command_exec").should eq(expected), name
+    end
+  end
+
+  # #3255: a project helper named like a sink is judged by its body.
+  it "does not read a project's own render helper returning a map as a template_render sink" do
+    source = <<-KOTLIN
+      @RestController
+      class ItemController {
+          @GetMapping("/items/{id}")
+          fun get(@PathVariable id: String): Map<String, Any?> = render(id)
+
+          private fun render(id: String): Map<String, Any?> = mapOf("id" to id)
+      }
+      KOTLIN
+
+    with_temp_ai_context_source(source, ".kt") do |path|
+      endpoint = Endpoint.new("/items/{id}", "GET")
+      details = endpoint.details
+      details.technology = "kotlin_spring"
+      details.add_path(PathInfo.new(path, 3))
+      endpoint.details = details
+      endpoint.push_callee(Callee.new("render", path, 4))
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.sinks.map(&.kind).should_not contain("template_render")
+    end
+  end
+
+  it "keeps a project render helper whose body renders a template, and a framework render" do
+    source = <<-PY
+      @app.route("/page")
+      def page():
+          return render("page.html")
+
+      def render(name):
+          return render_template(name, user=current_user)
+      PY
+
+    with_temp_ai_context_source(source, ".py") do |path|
+      endpoint = Endpoint.new("/page", "GET")
+      details = endpoint.details
+      details.add_path(PathInfo.new(path, 1))
+      endpoint.details = details
+      endpoint.push_callee(Callee.new("render", path, 5))
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.sinks.map(&.kind).should contain("template_render")
+    end
+
+    rails = "class PostsController < ApplicationController\n  def show\n    render :show\n  end\nend"
+    with_temp_ai_context_source(rails, ".rb") do |path|
+      endpoint = Endpoint.new("/posts/:id", "GET")
+      endpoint.push_callee(Callee.new("render", path, 3))
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.sinks.map(&.kind).should contain("template_render")
+    end
+  end
+
+  # CTFd `utils/security/signing.py`: `unserialize` wraps itsdangerous'
+  # signed-JSON `loads`, which revives no objects.
+  it "does not read a project's own unserialize helper as a deserialization sink" do
+    helper = <<-PY
+      from itsdangerous import URLSafeTimedSerializer
+
+
+      def unserialize(data, secret="k", max_age=3600):
+          s = URLSafeTimedSerializer(secret)
+          return s.loads(data, max_age=max_age)
+      PY
+    view = <<-PY
+      @app.route("/files")
+      def files():
+          data = unserialize(request.args.get("token"))
+          return str(data)
+      PY
+
+    with_temp_ai_context_source(helper, ".py") do |helper_path|
+      with_temp_ai_context_source(view, ".py") do |view_path|
+        endpoint = Endpoint.new("/files", "GET")
+        details = endpoint.details
+        details.add_path(PathInfo.new(view_path, 1))
+        endpoint.details = details
+        endpoint.push_callee(Callee.new("unserialize", helper_path, 4))
+
+        context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+        context.sinks.map(&.kind).should_not contain("deserialization")
+      end
+    end
+  end
+
+  it "keeps the PHP unserialize builtin and a project helper around pickle.loads as deserialization sinks" do
+    php = "<?php\n$data = unserialize($_GET['state']);\n"
+    with_temp_ai_context_source(php, ".php") do |path|
+      endpoint = Endpoint.new("/state", "GET")
+      details = endpoint.details
+      details.add_path(PathInfo.new(path, 2))
+      endpoint.details = details
+      endpoint.push_callee(Callee.new("unserialize", path, 2))
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.sinks.map(&.kind).should contain("deserialization")
+    end
+
+    helper = "import pickle\n\ndef unserialize(data):\n    return pickle.loads(data)\n"
+    with_temp_ai_context_source(helper, ".py") do |path|
+      endpoint = Endpoint.new("/load", "POST")
+      endpoint.push_callee(Callee.new("unserialize", path, 3))
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.sinks.map(&.kind).should contain("deserialization")
+    end
+  end
+
+  # Review cases for #3255: wrappers that do render / revive, and callees
+  # whose same-named definition is out of the caller's scope, keep their
+  # sink. Each callee sits where the analyzer reports it: `@def` is the
+  # definition line (resolving analyzers), `@call` the call site.
+  it "keeps the sink of a helper that renders or revives, or whose definition is out of scope" do
+    {
+      # Django `render_to_string`, bare `loads` imported from pickle.
+      "flaskhelp render"  => {".py", "from django.template.loader import render_to_string\n\n\ndef render(name, **ctx):\n    return render_to_string(name, ctx)\n\n\n@app.route('/b')\ndef b():\n    return render('b.txt', q=request.args['q'])\n", "render", "def render", "template_render"},
+      "flaskhelp loads"   => {".py", "from pickle import loads\n\n\ndef unserialize(data):\n    return loads(data)\n\n\n@app.route('/a', methods=['POST'])\ndef a():\n    return str(unserialize(request.data))\n", "unserialize", "def unserialize", "deserialization"},
+      "go_tpl"            => {".go", "package main\n\nfunc render(w http.ResponseWriter, name string, data any) {\n\ttpls.ExecuteTemplate(w, name, data)\n}\n\nfunc page(w http.ResponseWriter, r *http.Request) {\n\trender(w, \"page\", r.URL.Query().Get(\"q\"))\n}\n", "render", "func render", "template_render"},
+      "java_tpl"          => {".java", "@RestController\npublic class PageController {\n    @GetMapping(\"/page\")\n    public String page(@RequestParam String q) {\n        return render(\"page\", q);\n    }\n\n    private String render(String view, String q) {\n        Context c = new Context();\n        return engine.process(view, c);\n    }\n}\n", "render", "private String render", "template_render"},
+      "php_inc"           => {".php", "<?php\nfunction render($view, $vars) {\n    extract($vars);\n    include __DIR__ . \"/views/\" . $view . \".php\";\n}\n\nrender($_GET['page'], ['q' => $_GET['q']]);\n", "render", "render($_GET", "template_render"},
+      "deser2 one deeper" => {".py", "import pickle\n\n\ndef _restore(blob):\n    return pickle.loads(blob)\n\n\ndef unserialize(blob):\n    return _restore(blob)\n\n\n@app.route('/a', methods=['POST'])\ndef a():\n    return str(unserialize(request.data))\n", "unserialize", "def unserialize", "deserialization"},
+      "deser2 unresolved" => {".py", "from .store import _restore\n\n\ndef unserialize(blob):\n    return _restore(blob)\n\n\n@app.route('/a', methods=['POST'])\ndef a():\n    return str(unserialize(request.data))\n", "unserialize", "def unserialize", "deserialization"},
+      "deser3"            => {".py", "def unserialize(blob):\n    return yaml.unsafe_load(blob)\n\n\n@app.route('/b', methods=['POST'])\ndef b():\n    return str(unserialize(request.data))\n", "unserialize", "def unserialize", "deserialization"},
+      "deser4"            => {".py", "def unserialize(blob):\n    return pickle.Unpickler(io.BytesIO(blob)).load()\n\n\n@app.route('/b', methods=['POST'])\ndef b():\n    return str(unserialize(request.data))\n", "unserialize", "def unserialize", "deserialization"},
+      "rbdeser"           => {".rb", "class StateController < ApplicationController\n  def restore\n    @state = unserialize(params[:blob])\n  end\n\n  private\n\n  def unserialize(blob)\n    Marshal.restore(Base64.decode64(blob))\n  end\nend\n", "unserialize", "@state = unserialize", "deserialization"},
+      # Tornado: `self.render` is RequestHandler's, not the sibling UIModule's.
+      "tornado" => {".py", "class EntryModule(tornado.web.UIModule):\n    def render(self, entry):\n        return '<li>' + entry + '</li>'\n\n\nclass MainHandler(tornado.web.RequestHandler):\n    def get(self):\n        q = self.get_argument('q')\n        self.render('index.tpl', q=q)\n", "self.render", "self.render(", "template_render"},
+      # Django: the analyzer resolved the imported `render` to a method.
+      "django"       => {".py", "from django.shortcuts import render\n\n\nclass Badge:\n    def render(self):\n        return '<b>' + self.label + '</b>'\n\n\ndef show(request):\n    q = request.GET.get('q')\n    return render(request, 'show.tpl', {'q': q})\n", "render", "def render", "template_render"},
+      "import alias" => {".py", "from flask import render_template as render\n\n\n@app.route('/p')\ndef p():\n    return render('p.html', q=request.args['q'])\n", "render", "return render", "template_render"},
+      # A receiver-qualified library call whose last segment loads / renders.
+      "cloudpickle" => {".py", "def unserialize(blob):\n    return cloudpickle.loads(blob)\n\n\n@app.route('/m', methods=['POST'])\ndef m():\n    return str(unserialize(request.data))\n", "unserialize", "def unserialize", "deserialization"},
+      "joblib"      => {".py", "def unserialize(path):\n    return joblib.load(path)\n\n\n@app.route('/m', methods=['POST'])\ndef m():\n    return str(unserialize(request.args['p']))\n", "unserialize", "def unserialize", "deserialization"},
+      "torch"       => {".py", "def unserialize(blob):\n    return torch.load(blob)\n\n\n@app.route('/m', methods=['POST'])\ndef m():\n    return str(unserialize(request.files['f']))\n", "unserialize", "def unserialize", "deserialization"},
+      "Oj"          => {".rb", "class StateController < ApplicationController\n  def restore\n    @state = unserialize(params[:blob])\n  end\n\n  private\n\n  def unserialize(blob)\n    Oj.load(blob, mode: :object)\n  end\nend\n", "unserialize", "@state = unserialize", "deserialization"},
+      "JSON.load"   => {".rb", "class StateController < ApplicationController\n  def restore\n    @state = unserialize(params[:blob])\n  end\n\n  private\n\n  def unserialize(blob)\n    JSON.load(blob)\n  end\nend\n", "unserialize", "@state = unserialize", "deserialization"},
+      "erb"         => {".rb", "require 'erb'\n\ndef render(tpl)\n  ERB.new(File.read(tpl)).result(binding)\nend\n\nget '/page' do\n  render(params[:tpl])\nend\n", "render", "  render(params", "template_render"},
+      "freemarker"  => {".java", "@RestController\npublic class PageController {\n    @GetMapping(\"/page\")\n    public String page(@RequestParam String q) {\n        return render(\"page.ftl\", q);\n    }\n\n    private String render(String name, String q) throws Exception {\n        StringWriter out = new StringWriter();\n        cfg.getTemplate(name).process(java.util.Map.of(\"q\", q), out);\n        return out.toString();\n    }\n}\n", "render", "return render(", "template_render"},
+      "smarty"      => {".php", "<?php\nfunction render($tpl, $vars) {\n    global $smarty;\n    $smarty->assign($vars);\n    $smarty->display($tpl);\n}\n\nrender($_GET['t'], ['q' => $_GET['q']]);\n", "render", "render($_GET", "template_render"},
+      "deep chain"  => {".py", "def unserialize(b):\n    return _a(b)\n\n\ndef _a(b):\n    return _b(b)\n\n\ndef _b(b):\n    return _c(b)\n\n\ndef _c(b):\n    return pickle.loads(b)\n\n\n@app.route('/m', methods=['POST'])\ndef m():\n    return str(unserialize(request.data))\n", "unserialize", "def unserialize", "deserialization"},
+    }.each do |label, (ext, source, name, anchor, kind)|
+      with_temp_ai_context_source(source, ext) do |path|
+        lines = source.lines
+        endpoint = Endpoint.new("/x", "GET")
+        details = endpoint.details
+        handler_line = lines.index!(&.matches?(/@app\.route|@GetMapping|def (?:get|show|restore)\b|func page|^render\(|^get '/)) + 1
+        details.add_path(PathInfo.new(path, handler_line))
+        endpoint.details = details
+        endpoint.push_callee(Callee.new(name, path, lines.index!(&.includes?(anchor)) + 1))
+
+        context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+        context.sinks.map(&.kind).should contain(kind), label
+      end
+    end
+  end
+
+  it "keeps helpers inert that only build a map or decode signed JSON" do
+    {
+      # A bare call reaches the class's companion object.
+      "companion"  => {".kt", "@RestController\nclass ItemController {\n    @GetMapping(\"/items/{id}\")\n    fun get(@PathVariable id: String): Map<String, Any?> = render(id)\n\n    companion object {\n        private fun render(id: String): Map<String, Any?> = mapOf(\"id\" to id)\n    }\n}\n", "render", "= render(id)", "template_render"},
+      "json"       => {".py", "import json, base64\n\n\ndef unserialize(data):\n    return json.loads(base64.b64decode(data))\n\n\n@app.route('/a')\ndef a():\n    return str(unserialize(request.args['t']))\n", "unserialize", "def unserialize", "deserialization"},
+      "signer"     => {".py", "def unserialize(data, secret=None):\n    if secret is None:\n        secret = current_app.config['SECRET_KEY']\n    s = URLSafeTimedSerializer(secret)\n    return s.loads(data, max_age=60)\n\n\n@app.route('/a')\ndef a():\n    return str(unserialize(request.args['t']))\n", "unserialize", "def unserialize", "deserialization"},
+      "JSON.parse" => {".rb", "class StateController < ApplicationController\n  def restore\n    @state = unserialize(params[:blob])\n  end\n\n  private\n\n  def unserialize(blob)\n    JSON.parse(blob)\n  end\nend\n", "unserialize", "@state = unserialize", "deserialization"},
+    }.each do |label, (ext, source, name, anchor, kind)|
+      with_temp_ai_context_source(source, ext) do |path|
+        lines = source.lines
+        endpoint = Endpoint.new("/x", "GET")
+        details = endpoint.details
+        details.add_path(PathInfo.new(path, lines.index!(&.matches?(/@app\.route|@GetMapping|def restore\b/)) + 1))
+        endpoint.details = details
+        endpoint.push_callee(Callee.new(name, path, lines.index!(&.includes?(anchor)) + 1))
+
+        context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+        context.sinks.map(&.kind).should_not contain(kind), label
+      end
+    end
+  end
+
+  # 3000 routes in one file calling one helper chain used to re-scan the
+  # file per route and per call level (14.6s against 0.5s on a release build).
+  it "judges a shared helper chain once for many routes" do
+    source = String.build do |io|
+      io << "def fmt(x):\n    return {'x': x, 'a': aa(x)}\n\n"
+      io << "def aa(x):\n    return dd(x)\n\n"
+      io << "def shape(x):\n    return fmt(x)\n\n"
+      io << "def render(x):\n    return shape(x)\n\n"
+      3000.times { |i| io << "@app.route('/r#{i}')\ndef r#{i}():\n    return render(request.args['q#{i}'])\n\n" }
+    end
+
+    with_temp_ai_context_source(source, ".py") do |path|
+      lines = source.lines
+      render_line = lines.index!(&.starts_with?("def render")) + 1
+      endpoints = [] of Endpoint
+      lines.each_with_index do |text, idx|
+        next unless text.starts_with?("@app.route")
+        endpoint = Endpoint.new("/r#{endpoints.size}", "GET")
+        details = endpoint.details
+        details.add_path(PathInfo.new(path, idx + 1))
+        endpoint.details = details
+        endpoint.push_callee(Callee.new("render", path, render_line))
+        endpoints << endpoint
+      end
+
+      result = [] of Endpoint
+      elapsed = Time.measure { result = NoirAIContext.apply(endpoints) }
+      elapsed.should be < 10.seconds
+      result.count { |endpoint| endpoint.ai_context.try(&.sinks.any? { |sink| sink.kind == "template_render" }) }.should eq(0)
+    end
+  end
+
+  # A receiver-qualified `.render(` is not the inert helper's call.
+  it "masks only the unqualified call of an inert helper in the route source scan" do
+    source = <<-PY
+      def render(x):
+          return {"x": x}
+
+
+      @app.route("/d")
+      def d():
+          data = render(request.args["x"])
+          return env.get_template("d.tpl").render(data=data)
+      PY
+
+    with_temp_ai_context_source(source, ".py") do |path|
+      endpoint = Endpoint.new("/d", "GET")
+      details = endpoint.details
+      details.add_path(PathInfo.new(path, 5))
+      endpoint.details = details
+      endpoint.push_callee(Callee.new("render", path, 1))
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      sink = context.sinks.find { |entry| entry.kind == "template_render" }.should_not be_nil
+      sink.source.should eq("route_source")
+      sink.snippet.to_s.should contain("data = render(request.args")
+    end
+  end
+
+  it "keeps select with a run-time built argument a sql sink, a fixed column list not" do
+    [
+      {line: %(@users = User.select("\#{params[:col]}").where(active: true)), name: "User.select", sql: true},
+      {line: %(stmt = select(text(request.args["cols"]))), name: "select", sql: true},
+      {line: %(@users = User.select(*attrs).order(karma: :desc)), name: "User.select", sql: false},
+      {line: %(names = _keys.Select(k => k.ToUpperInvariant()).ToList()), name: "_keys.Select", sql: false},
+      # Only the argument counts, and a lambda / block argument is not SQL.
+      {line: %(Ok(_items.Select(x => x.Name + " (" + x.Id + ")").ToList())), name: "_items.Select", sql: false},
+      {line: %(Ok(_items.Select(x => $"{x.Name}-{x.Id}").ToList())), name: "_items.Select", sql: false},
+      {line: %(@names = friends.select(&:active?).map { |u| "\#{u.first}" }), name: "friends.select", sql: false},
+      {line: %(const opts = items.map(i => i.id).select((x) => "#" + x);), name: "items.map().select", sql: false},
+      # A data frame's column pick.
+      {line: %(return str(df.select(f"col_{i}"))), name: "df.select", sql: false},
+      # ActiveRecord query methods: built first arg is SQL, bound placeholder is not.
+      {line: %(@reports = Report.where("title LIKE '%\#{params[:q]}%'")), name: "Report.where", sql: true},
+      {line: %(@reports = Report.all.order("created_at \#{params[:dir]}")), name: "Report.all.order", sql: true},
+      {line: %(@reports = Report.where("title LIKE ?", "%\#{params[:q]}%")), name: "Report.where", sql: false},
+      {line: %(User.where(role: params[:role])), name: "User.where", sql: false},
+    ].each do |entry|
+      line, name, expected = entry[:line], entry[:name], entry[:sql]
+      with_temp_ai_context_source("#{line}\n", ".rb") do |path|
+        endpoint = Endpoint.new("/users", "GET")
+        endpoint.push_callee(Callee.new(name, path, 1))
+
+        context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+        context.sinks.map(&.kind).includes?("sql").should eq(expected), line
+      end
+    end
+  end
+
+  it "labels a System.IO.File call by its member" do
+    endpoint = Endpoint.new("/exists", "GET")
+    endpoint.push_callee(Callee.new("System.IO.File.Exists", "app.cs", 3))
+
+    context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+    sink = context.sinks.find { |entry| entry.kind == "file_io" }.should_not be_nil
+    sink.name.should eq("File.Exists")
+  end
+
   it "does not source-scan a command-object execute as a sql sink" do
     source = <<-JS
       app.post('/orders', (req, res) => {
@@ -1482,6 +1810,28 @@ describe "NoirAIContext" do
       context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
 
       context.sinks.map(&.kind).should_not contain("sql")
+    end
+  end
+
+  it "does not treat Rails user&.authenticate(password) as a route auth guard" do
+    source = <<-RUBY
+      class SessionsController < ApplicationController
+        skip_before_action :authenticate_token!, only: :create
+        def create
+          render json: { token: user.token } if user&.authenticate(params[:password])
+        end
+      end
+      RUBY
+
+    with_temp_ai_context_source(source, ".rb") do |path|
+      endpoint = Endpoint.new("/api/v1/session", "POST")
+      details = endpoint.details
+      details.add_path(PathInfo.new(path, 3))
+      details.technology = "ruby_rails"
+      endpoint.details = details
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.guards.map(&.kind).should_not contain("auth_guard")
     end
   end
 
@@ -1599,6 +1949,291 @@ describe "NoirAIContext" do
       contexts = NoirAIContext.apply([named, guarded]).map(&.ai_context.should_not(be_nil))
       contexts[0].guards.map(&.kind).should_not contain("auth_guard")
       contexts[1].guards.map(&.kind).should contain("auth_guard")
+    end
+  end
+
+  it "does not read the route's own path or handler name as a guard" do
+    source = <<-CODE
+      @PostMapping("/authenticate")
+      public ResponseEntity<JWTToken> authorize(@Valid @RequestBody LoginVM loginVM) {
+      }
+      @GetMapping("/admin")
+      @PreAuthorize("hasAuthority('ADMIN')")
+      public List<User> listAdmins() {
+      }
+      CODE
+
+    with_temp_ai_context_source(source, ".java") do |path|
+      login = Endpoint.new("/api/authenticate", "POST")
+      login.details = Details.new(PathInfo.new(path, 1))
+      login.handler = Handler.new("AuthenticateController.authorize", path, 2)
+      admin = Endpoint.new("/api/admin", "GET")
+      admin.details = Details.new(PathInfo.new(path, 4))
+      admin.handler = Handler.new("AdminController.listAdmins", path, 6)
+
+      contexts = NoirAIContext.apply([login, admin]).map(&.ai_context.should_not(be_nil))
+      contexts[0].guards.should be_empty
+      contexts[1].guards.map(&.kind).should contain("authz_guard")
+    end
+  end
+
+  it "does not read a route path constant or bare segment as a guard (#3255)" do
+    source = <<-CODE
+      @RestController
+      class LoginController {
+          @GetMapping(AUTHORIZE_PATH)
+          fun authorize(@RequestParam("client_id") clientId: String): String = clientId
+
+          @GetMapping(ADMIN_PATH)
+          @PreAuthorize("hasRole('ADMIN')")
+          fun listAdmins(): String = "ok"
+      }
+      CODE
+
+    with_temp_ai_context_source(source, ".kt") do |path|
+      login = Endpoint.new("/oauth/authorize", "GET")
+      login.details = Details.new(PathInfo.new(path, 3))
+      login.handler = Handler.new("LoginController.authorize", path, 4)
+      admin = Endpoint.new("/admin", "GET")
+      admin.details = Details.new(PathInfo.new(path, 6))
+      admin.handler = Handler.new("LoginController.listAdmins", path, 8)
+
+      contexts = NoirAIContext.apply([login, admin]).map(&.ai_context.should_not(be_nil))
+      contexts[0].guards.should be_empty
+      guard = contexts[1].guards.find!(&.kind.==("authz_guard"))
+      # The snippet quotes the source, not the scope the scan masked, and
+      # the class annotation once.
+      snippet = guard.snippet.should_not be_nil
+      snippet.should contain("fun listAdmins()")
+      snippet.should contain("@GetMapping(ADMIN_PATH)")
+      snippet.scan("1: @RestController").size.should eq(1)
+    end
+
+    grape = <<-CODE
+      post 'authorize' do
+      get 'authenticate' do
+      CODE
+    with_temp_ai_context_source(grape, ".rb") do |path|
+      endpoints = [1, 2].map do |line|
+        Endpoint.new("/state/x", "POST").tap { |e| e.details = Details.new(PathInfo.new(path, line)) }
+      end
+      NoirAIContext.apply(endpoints).each { |e| e.ai_context.should_not(be_nil).guards.should be_empty }
+    end
+
+    # A guard passed as middleware to the route call is still a guard.
+    express = <<-CODE
+      router.get(AUTHORIZE_PATH, authenticate, handler);
+      CODE
+    with_temp_ai_context_source(express, ".js") do |path|
+      endpoint = Endpoint.new("/authorize", "GET")
+      endpoint.details = Details.new(PathInfo.new(path, 1))
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.guards.map(&.kind).should eq(["auth_guard"])
+    end
+  end
+
+  it "does not read a Rocket parameter the route binds as a guard (#3255)" do
+    source = <<-CODE
+      #[get("/connect/authorize?<data..>")]
+      async fn authorize(data: AuthorizeData) -> String { let AuthorizeData { redirect_uri, .. } = data; redirect_uri }
+
+      #[get("/panel?<data..>")]
+      fn panel(data: AuthorizeData, user: AuthorizedUser) -> String { user.name }
+      CODE
+
+    with_temp_ai_context_source(source, ".rs") do |path|
+      open = Endpoint.new("/connect/authorize", "GET")
+      open.details = Details.new(PathInfo.new(path, 1))
+      open.handler = Handler.new("authorize", path, 2)
+      guarded = Endpoint.new("/panel", "GET")
+      guarded.details = Details.new(PathInfo.new(path, 4))
+      guarded.handler = Handler.new("panel", path, 5)
+
+      contexts = NoirAIContext.apply([open, guarded]).map(&.ai_context.should_not(be_nil))
+      contexts[0].guards.should be_empty
+      # An unbound parameter is a request guard.
+      contexts[1].guards.map { |g| {g.kind, g.name} }.should eq([{"authz_guard", "AuthorizedUser"}])
+    end
+  end
+
+  it "masks only the route's own declaration, not guards near it (#3255)" do
+    # {source, ext, route line, {handler name, line}, expected guard names}
+    cases = [
+      # rustfmt puts each parameter on its own line.
+      {"#[get(\"/connect/authorize?<data..>\")]\nasync fn authorize(\n    data: AuthorizeData,\n    conn: DbConn,\n) -> &'static str {\n    \"a\"\n}",
+       ".rs", 1, {"authorize", 2}, [] of String},
+      # `<token>` in a body string binds nothing.
+      {"#[get(\"/me\")]\nfn me(token: AuthorizedToken) -> &'static str {\n    err!(\"Bearer <token>\");\n    \"me\"\n}",
+       ".rs", 1, {"me", 2}, ["AuthorizedToken"]},
+      # A type an unbound parameter also has is a guard type.
+      {"#[get(\"/d/<id>\")]\nfn d(id: AuthorizedId, guard: AuthorizedId) -> &'static str { \"d\" }",
+       ".rs", 1, {"d", 2}, ["AuthorizedId"]},
+      # Body calls whose first argument is a guard.
+      {"get(\"/b\") {\n    get(authorizeAdmin)\n    call.respondText(\"b\")\n}", ".kt", 1, nil, ["authorizeAdmin"]},
+      {"app.get('/i', (req, res) => {\n  route(authorizeRequest)\n  res.send('i')\n});", ".js", 1, nil, ["authorizeRequest"]},
+      # An options object is not a path list.
+      {"fastify.route({ authenticate, method: 'GET', url: '/c', handler: async () => 'c' });", ".js", 1, nil, ["authenticate"]},
+      # Every path of a mapping list, and a handler string on the route line.
+      {"@GetMapping({AUTHORIZE_PATH, AUTHORIZE_ALT})\npublic String c() { return \"c\"; }", ".java", 1, nil, [] of String},
+      {"get 'authorize' => 'oauth#authorize'", ".rb", 1, nil, [] of String},
+      {"Route::get('authorize', 'OAuthController@authorize');", ".php", 1, nil, [] of String},
+      # A Ruby route block reads to its `end`.
+      {"post '/c' do\n  authenticate!\n  'c'\nend\n\nget '/d' do\n  'd'\nend", ".rb", 1, nil, ["authenticate"]},
+      {"post '/c' do\n  'c'\nend\n\nget '/d' do\n  authenticate!\nend", ".rb", 1, nil, [] of String},
+      # Comment text checks nothing; a `#` in a string, an interpolation or
+      # a Perl `s#a#b#` does not start a comment.
+      {"get '/c' do\n  # authenticate later\n  'c'\nend", ".rb", 1, nil, [] of String},
+      {"get '/g' do\n  log \"id=\#{id}\"; authenticate!\nend", ".rb", 1, nil, ["authenticate"]},
+      {"post '/d' do\n  re = %r{\#{params[:x]}}; authenticate!\n  'd'\nend", ".rb", 1, nil, ["authenticate"]},
+      {"get '/p' => sub {\n  my $c = shift; $c->param('x') =~ s#a#b#; authenticate($c);\n};", ".pl", 1, nil, ["authenticate"]},
+      {"@app.route(\"/finding/<fid>\")\ndef view_finding(request, fid):\n    # Make sure the user is authorized\n    user_has_permission_or_403(request.user, finding, Permissions.Finding_View)\n    return render(request, \"x.html\")",
+       ".py", 1, {"view_finding", 2}, ["user_has_permission_or_403"]},
+      {"@router.patch(\"/users/{int:user_id}\")\ndef update_user(request, user_id: int):\n    # Resolve against the authorized view queryset first\n    _require_config_permission(request, \"auth.change_user\")",
+       ".py", 1, {"update_user", 2}, ["_require_config_permission"]},
+      # A local whose read is the refusal stays a guard.
+      {"@app.route(\"/csrf\", methods=[\"POST\"])\ndef csrf():\n    csrf_token = request.form.get(\"csrf_token\")\n    if csrf_token != session.get(\"csrf_token\"):\n        abort(403)\n    return \"ok\"",
+       ".py", 1, {"csrf", 2}, ["csrf_token"]},
+      {"@app.route(\"/own/<int:pid>\", methods=[\"POST\"])\ndef own(pid):\n    current_user = load_user()\n    post = Post.query.get(pid)\n    if current_user.id != post.owner_id:\n        abort(403)\n    return \"ok\"",
+       ".py", 1, {"own", 2}, ["current_user.id != post.owner_id"]},
+      {"get '/a' do\n  authorized = current_user&.admin?\n  halt 403 unless authorized\n  'a'\nend", ".rb", 1, nil, ["authorized"]},
+      {"post '/c' do\n  x = 1\n  halt 403 unless can?(current_user, :update, Project.find(params.fetch(:id)))\n  'c'\nend", ".rb", 1, nil,
+       ["can?(current_user, :update, Project.find(params.fetch(:id)))"]},
+      {"get '/h' do\n  user = authenticate_user!\nend", ".rb", 1, nil, ["authenticate_user"]},
+      # `can?` picking a presenter refuses nobody; `forbidden! unless can?` does.
+      {"get '/d' do\n  present x, with: can?(:read, x) ? Full : Basic\nend", ".rb", 1, nil, [] of String},
+      {"get '/e' do\n  forbidden! unless can?(:read, x)\nend", ".rb", 1, nil, ["can?(:read, x)"]},
+      # A multi-line Rocket attribute binds `data` too.
+      {"#[post(\n    \"/connect/authorize\",\n    data = \"<data>\"\n)]\nfn authorize(data: Form<AuthorizeData>) -> &'static str { \"a\" }",
+       ".rs", 1, {"authorize", 5}, [] of String},
+    ]
+
+    mismatches = [] of {String, Array(String)}
+    cases.each do |source, ext, route_line, handler, expected|
+      with_temp_ai_context_source(source, ext) do |path|
+        endpoint = Endpoint.new("/x", "GET")
+        endpoint.details = Details.new(PathInfo.new(path, route_line))
+        endpoint.handler = Handler.new(handler[0], path, handler[1]) if handler
+        context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+        names = context.guards.map(&.name)
+        mismatches << {source, names} unless names == expected
+      end
+    end
+    mismatches.should be_empty
+  end
+
+  it "does not read Ruby respond_to? or Hash#fetch in a route block as sinks (#3255)" do
+    source = <<-CODE
+      post ':id/allowlist' do
+        ids = params['ids'].split(',') if params['ids'].respond_to?(:split)
+        target_id = declared_params(include_missing: false).fetch(:target_id)
+        cursor = params.fetch("cursor")
+        present target_id
+      end
+      CODE
+
+    with_temp_ai_context_source(source, ".rb") do |path|
+      endpoint = Endpoint.new("/x/{id}/allowlist", "POST")
+      endpoint.details = Details.new(PathInfo.new(path, 1))
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.sinks.map(&.kind).should_not contain("template_render")
+      context.sinks.map(&.kind).should_not contain("outbound_http")
+    end
+
+    # Nor as callees; a bare `fetch(url)` still is.
+    calls = <<-CODE
+      get '/j' do
+        q = params.fetch(:q)
+        home = ENV.fetch("HOME")
+        r = fetch("http://example.com/" + q)
+      end
+      CODE
+    with_temp_ai_context_source(calls, ".rb") do |path|
+      endpoint = Endpoint.new("/j", "GET")
+      endpoint.details = Details.new(PathInfo.new(path, 1))
+      endpoint.push_callee(Callee.new("params.fetch", path, 2))
+      endpoint.push_callee(Callee.new("ENV.fetch", path, 3))
+      endpoint.push_callee(Callee.new("fetch", path, 4))
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.sinks.select(&.kind.==("outbound_http")).map(&.line).should eq([4])
+    end
+  end
+
+  it "reads an OAuth client record as no outbound call" do
+    source = <<-CODE
+      let client = Client::find(id).await?;
+      client::update_client(id).await?;
+      UserLoginState::delete_all_by_cid(client.id.clone()).await?;
+      let uri = client.get_default_redirect_uri();
+      if client.is_ephemeral() { return client.into_response(); }
+      var limit = fs.GetFilterArray("limit");
+      var users = await client.GetUsers(server.FullUri);
+      $folders = $client->getFolders();
+      const data = fs.readFileSync(path);
+      repos = @client.get("/repos")
+      reply = client.chat.completions.create(model: m)
+      if client.getClientId() == id && client.isPublic() { client.redirectUris.contains(uri) }
+      info, err := fs.Stat(fsys, name)
+      CODE
+
+    with_temp_ai_context_source(source) do |path|
+      endpoint = Endpoint.new("/clients/{id}", "GET")
+      endpoint.details = Details.new(PathInfo.new(path, 1))
+      {"Client::find" => 1, "client.id.clone" => 3,
+       "client.get_default_redirect_uri" => 4, "client.into_response" => 5}.each do |name, line|
+        endpoint.push_callee(Callee.new(name, path, line))
+      end
+      endpoint.push_callee(Callee.new("client.GetUsers", path, 7))
+      endpoint.push_callee(Callee.new("$client->getFolders", path, 8))
+      endpoint.push_callee(Callee.new("fs.readFileSync", path, 9))
+      endpoint.push_callee(Callee.new("@client.get", path, 10))
+      endpoint.push_callee(Callee.new("client.chat.completions.create", path, 11))
+      endpoint.push_callee(Callee.new("client.getClientId", path, 12))
+      endpoint.push_callee(Callee.new("client.redirectUris.contains", path, 12))
+      endpoint.push_callee(Callee.new("fs.Stat", path, 13))
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.sinks.select(&.kind.==("outbound_http")).map(&.line).should eq([7, 8, 10, 11])
+      context.sinks.select(&.kind.==("file_io")).map(&.line).should eq([9, 13])
+    end
+
+    {
+      "let uri = client.get_default_redirect_uri();\nif client.getClientId() == id { }" => false,
+      "let body = client.get(url).send().await?;"                                       => true,
+    }.each do |handler, outbound|
+      with_temp_ai_context_source(handler) do |path|
+        endpoint = Endpoint.new("/c", "GET")
+        endpoint.details = Details.new(PathInfo.new(path, 1))
+        context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+        context.sinks.map(&.kind).includes?("outbound_http").should eq(outbound)
+      end
+    end
+
+    with_temp_ai_context_source("c = httpx.Client()\n$rows = $client->query($sql);\nrows = this.Client.Query(sql)\nc = models::Client::find(id)\nr = client.toBlocking().retrieve(req)\nr = client!!.get(url)\nr = MyApp.Client.get(url)\nr = this.Client.GetAsync(url)\nc = Oauth::Client.find_by(uid)\nfs.HasFilter(x)\nfs.Write(bytes)\nclient.get(url).then(r => r.data)\nthis.#client.post(url)\nClient.get(url)\nawait fs.WriteAsync(bytes)\nlog(client.toString())\nself.client.as_ref().get(url)\nsecret = client.get_secret(name)\nif (context.Client.ClientId == id && Client.IsPublic && client.ClientSecrets.Any()) { }\nlet kube = Client::try_default().await?;") do |path|
+      endpoint = Endpoint.new("/q", "GET")
+      endpoint.details = Details.new(PathInfo.new(path, 1))
+      {"httpx.Client" => 1, "this.Client.Query" => 3, "models::Client::find" => 4,
+       "client.toBlocking" => 5, "client!!.get" => 6, "MyApp.Client.get" => 7, "this.Client.GetAsync" => 8,
+       "Oauth::Client.find_by" => 9, "fs.Write" => 11, "client.get().then" => 12,
+       "this.#client.post" => 13, "Client.get" => 14, "fs.WriteAsync" => 15, "client.toString" => 16,
+       "self.client.as_ref().get" => 17, "client.get_secret" => 18,
+       "context.Client.ClientId" => 19, "client.ClientSecrets.Any" => 19, "Client::try_default" => 20}.each do |name, line|
+        endpoint.push_callee(Callee.new(name, path, line))
+      end
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.sinks.select(&.kind.==("outbound_http")).map(&.line).should eq([1, 5, 6, 7, 8, 12, 13, 14, 17, 18, 20])
+      context.sinks.select(&.kind.==("file_io")).map(&.line).should eq([11, 15])
+    end
+
+    # Remote calls that read like a record member.
+    with_temp_ai_context_source("if client.is_authenticated(): pass\nclient.scopes.request(url)\nclient.request_scopes(url)\nclient.as_user(token)") do |path|
+      endpoint = Endpoint.new("/v", "GET")
+      endpoint.details = Details.new(PathInfo.new(path, 1))
+      endpoint.push_callee(Callee.new("client.is_authenticated", path, 1))
+      endpoint.push_callee(Callee.new("client.scopes.request", path, 2))
+      endpoint.push_callee(Callee.new("client.request_scopes", path, 3))
+      endpoint.push_callee(Callee.new("client.as_user", path, 4))
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.sinks.select(&.kind.==("outbound_http")).map(&.line).should eq([1, 2, 3, 4])
     end
   end
 
@@ -1747,6 +2382,120 @@ describe "NoirAIContext" do
 
       context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
       context.sinks.map(&.kind).should contain("xss")
+    end
+  end
+
+  it "does not flag the Express raw body parser as an xss sink" do
+    source = <<-CODE
+      const express = require('express')
+      const app = express()
+
+      app.post('/webhooks/stripe', express.raw({ type: 'application/json' }), (req, res) => {
+        handleStripeEvent(req.body, req.headers['stripe-signature'])
+        res.sendStatus(200)
+      })
+
+      app.listen(3000)
+      CODE
+
+    with_temp_ai_context_source(source, ".js") do |path|
+      endpoint = Endpoint.new("/webhooks/stripe", "POST")
+      details = endpoint.details
+      details.add_path(PathInfo.new(path, 4))
+      endpoint.details = details
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.sinks.map(&.kind).should_not contain("xss")
+    end
+  end
+
+  it "does not flag body-parser raw() calls as xss sinks" do
+    [
+      "bodyParser.raw({ type: '*/*' })",
+      "bodyParser.raw ({ type: '*/*' })",
+      "bodyparser.raw()",
+      "express.raw()",
+    ].each do |parser|
+      source = <<-CODE
+        app.post('/hooks', #{parser}, (req, res) => {
+          verifySignature(req.body)
+          res.sendStatus(204)
+        })
+        CODE
+
+      with_temp_ai_context_source(source, ".js") do |path|
+        endpoint = Endpoint.new("/hooks", "POST")
+        details = endpoint.details
+        details.add_path(PathInfo.new(path, 1))
+        endpoint.details = details
+
+        context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+        context.sinks.map(&.kind).should_not contain("xss"), "expected no xss sink for #{parser}"
+      end
+    end
+  end
+
+  it "flags Rails raw() as an xss sink" do
+    source = <<-CODE
+      def show
+        @greeting = raw(params[:name])
+      end
+      CODE
+
+    with_temp_ai_context_source(source, ".rb") do |path|
+      endpoint = Endpoint.new("/greet", "GET")
+      details = endpoint.details
+      details.add_path(PathInfo.new(path, 1))
+      endpoint.details = details
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      sink = context.sinks.find { |entry| entry.kind == "xss" }
+      sink.should_not be_nil
+      sink.not_nil!.name.should eq("raw(params[:name])")
+    end
+  end
+
+  it "keeps flagging receiver-qualified raw HTML helpers as xss sinks" do
+    [
+      "helpers.raw(params[:bio])",
+      "Phoenix.HTML.raw(bio)",
+      "@Html.Raw(Model.Bio)",
+    ].each do |call|
+      source = <<-CODE
+        def show
+          #{call}
+        end
+        CODE
+
+      with_temp_ai_context_source(source) do |path|
+        endpoint = Endpoint.new("/bio", "GET")
+        details = endpoint.details
+        details.add_path(PathInfo.new(path, 1))
+        endpoint.details = details
+
+        context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+        context.sinks.map(&.kind).should contain("xss"), "expected an xss sink for #{call}"
+      end
+    end
+  end
+
+  it "still flags a raw() HTML helper next to the Express raw body parser" do
+    source = <<-CODE
+      app.post('/preview', express.raw({ type: 'text/html' }), (req, res) => {
+        res.send(raw(req.body.toString()))
+      })
+      CODE
+
+    with_temp_ai_context_source(source, ".js") do |path|
+      endpoint = Endpoint.new("/preview", "POST")
+      details = endpoint.details
+      details.add_path(PathInfo.new(path, 1))
+      endpoint.details = details
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      sink = context.sinks.find { |entry| entry.kind == "xss" }
+      sink.should_not be_nil
+      sink.not_nil!.name.should eq("raw(req.body.toString())")
     end
   end
 
@@ -1990,6 +2739,136 @@ describe "NoirAIContext" do
 
       context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
       context.guards.map(&.kind).should contain("authz_guard")
+    end
+  end
+
+  it "detects authz_guard via permission and role annotation variants" do
+    variants = [
+      "@RequirePermission(\"user:read\")",
+      "@RequirePermissions({\"user:read\"})",
+      "@RequiresPermission(\"user:read\")",
+      "@RequiresPermissions({\"user:read\"})",
+      "@CheckPermission(\"user:read\")",
+      "@CheckPermissions({\"user:read\"})",
+      "@RequireRole(\"ADMIN\")",
+      "@RequireRoles({\"ADMIN\"})",
+      "@RequiresRole(\"ADMIN\")",
+      "@RequiresRoles({\"ADMIN\"})",
+      "@Role(\"ADMIN\")",
+      "@Roles({\"ADMIN\"})",
+      "@Permission(\"user:read\")",
+      "@Permissions({\"user:read\"})",
+      "@PostAuthorize(\"returnObject.owner == authentication.name\")",
+      "checkPermission(\"read\");",
+      "checkPermissions(\"read\");",
+      "hasAuthority(\"ROLE_ADMIN\")",
+      "hasAuthorities(\"ROLE_ADMIN\")",
+      "roles_required = ['admin']",
+      "require_role('admin')",
+      "require_permissions('write')",
+    ]
+
+    variants.each do |code_variant|
+      source = <<-CODE
+        #{code_variant}
+        @GetMapping("/resource/{id}")
+        public ResponseEntity getResource(@PathVariable Long id) {
+            return service.get(id);
+        }
+        CODE
+
+      with_temp_ai_context_source(source) do |path|
+        endpoint = Endpoint.new("/resource/{id}", "GET")
+        details = endpoint.details
+        details.add_path(PathInfo.new(path, 1))
+        endpoint.details = details
+        endpoint.push_param(Param.new("id", "1", "path"))
+
+        context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+        context.guards.map(&.kind).should contain("authz_guard")
+      end
+    end
+  end
+
+  it "reads a route-source @PostAuthorize as a guard on reads only" do
+    {"GetMapping" => true, "DeleteMapping" => false}.each do |mapping, guarded|
+      source = <<-CODE
+        @PostAuthorize("returnObject.owner == authentication.name")
+        @#{mapping}("/docs/{id}")
+        public Doc handle(@PathVariable Long id) {
+            return service.handle(id);
+        }
+        CODE
+
+      with_temp_ai_context_source(source) do |path|
+        endpoint = Endpoint.new("/docs/{id}", mapping == "GetMapping" ? "GET" : "DELETE")
+        details = endpoint.details
+        details.add_path(PathInfo.new(path, 1))
+        endpoint.details = details
+        endpoint.push_param(Param.new("id", "1", "path"))
+
+        context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+        context.guards.map(&.kind).should eq(guarded ? ["authz_guard"] : [] of String)
+      end
+    end
+  end
+
+  it "creates auth_guard and authz_guard for Spring meta-annotations" do
+    endpoint = Endpoint.new("/api/admin/users", "GET")
+    endpoint.add_tag(Tag.new("auth", "Protected by Spring @PreAuthorize (@AdminOnly)", "spring_auth"))
+
+    context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+    context.guards.map(&.kind).should eq(["auth_guard", "authz_guard"])
+    authz = context.guards.find { |g| g.kind == "authz_guard" }
+    authz.should_not be_nil
+    authz.not_nil!.name.should eq("Spring @PreAuthorize (@AdminOnly)")
+  end
+
+  it "creates auth_guard for Spring HandlerInterceptor" do
+    endpoint = Endpoint.new("/api/items", "GET")
+    endpoint.add_tag(Tag.new("auth", "Protected by Spring HandlerInterceptor AuthInterceptor", "spring_auth"))
+
+    context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+    guard = context.guards.find { |g| g.kind == "auth_guard" }
+    guard.should_not be_nil
+    guard.not_nil!.name.should eq("Spring HandlerInterceptor AuthInterceptor")
+  end
+
+  it "does NOT treat Blazor <AuthorizeView> markup as a guard" do
+    source = <<-RAZOR
+      @page "/"
+      <AuthorizeView>
+          <Authorized><a href="/admin">Admin</a></Authorized>
+          <NotAuthorized><a href="/login">Log in</a></NotAuthorized>
+      </AuthorizeView>
+      RAZOR
+
+    with_temp_ai_context_source(source, ".razor") do |path|
+      endpoint = Endpoint.new("/", "GET")
+      details = endpoint.details
+      details.add_path(PathInfo.new(path, 1))
+      endpoint.details = details
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context
+      (context.try(&.guards) || [] of AIContextEntry).should be_empty
+    end
+  end
+
+  it "does NOT treat a route name ending in :authorize as a guard" do
+    source = <<-PYTHON
+      @get("/api/auth/oauth/github", name="oauth:github:authorize")
+      async def github_authorize(self) -> dict:
+          return {}
+      PYTHON
+
+    with_temp_ai_context_source(source, ".py") do |path|
+      endpoint = Endpoint.new("/api/auth/oauth/github", "GET")
+      details = endpoint.details
+      details.add_path(PathInfo.new(path, 1))
+      endpoint.details = details
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context
+      (context.try(&.guards) || [] of AIContextEntry).map(&.kind).should_not contain("authz_guard")
     end
   end
 
@@ -2991,6 +3870,362 @@ describe "NoirAIContext" do
 
     context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
     context.signals.map(&.kind).should_not contain("unsafe_method")
+  end
+
+  it "does NOT emit unsafe_method for pure calls that only share a mutating verb name (#3311)" do
+    [
+      "crypto.createHash().update().digest",
+      "remove_links",
+      "remove_playground_links",
+      "params.delete",
+      "redirSearchParams.delete",
+      "url.searchParams.delete",
+      "hashlib.sha256().update",
+      "headers.delete",
+    ].each do |name|
+      endpoint = Endpoint.new("/etag", "GET")
+      endpoint.push_callee(Callee.new(name, "index.js", 5))
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.signals.map(&.kind).should_not contain("unsafe_method"), "#{name} raised unsafe_method"
+    end
+  end
+
+  it "keeps unsafe_method for mutating calls next to pure-looking text" do
+    [
+      "User.destroy",
+      "db.session.commit",
+      "db.users.deleteOne",
+      "User.find(req.params.id).destroy",
+      "queryset.delete",
+      "$this->repo->save",
+      "removeUser",
+      "createOrder",
+      "user.service/create!",
+      "Url.create",
+      "Digest.create",
+      "doc.set().save",
+    ].each do |name|
+      endpoint = Endpoint.new("/users/:id", "GET")
+      endpoint.push_callee(Callee.new(name, "app.js", 5))
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.signals.map(&.kind).should contain("unsafe_method"), "#{name} lost unsafe_method"
+    end
+  end
+
+  it "judges object_write callees with the same receiver check as unsafe_method" do
+    pure = Endpoint.new("/posts/:id", "PUT")
+    pure.push_param(Param.new("id", "", "path"))
+    pure.push_callee(Callee.new("params.delete", "app.js", 5))
+    pure_context = NoirAIContext.apply([pure])[0].ai_context
+    (pure_context.try(&.signals.map(&.kind)) || [] of String).should_not contain("object_write")
+
+    real = Endpoint.new("/posts/:id", "PUT")
+    real.push_param(Param.new("id", "", "path"))
+    real.push_callee(Callee.new("Post.update", "app.js", 5))
+    real_context = NoirAIContext.apply([real])[0].ai_context.should_not be_nil
+    real_context.signals.map(&.kind).should contain("object_write")
+  end
+
+  it "does NOT read bookkeeping, value factories, states or passed-through names as a state change" do
+    [
+      "server.services.auditLog.createAuditLog",
+      "AuditLog.create!",
+      "downloadLogService.save",
+      "SearchCondition.Deleted",
+      "@submitter.persisted?",
+      "book.createdDate.toUTCZoned",
+      "server.services.updateCheck.getAvailableUpdateVersion",
+      "PersistenceUtil.escapeLikePattern",
+      "$this->createForm",
+      "$this->createFormBuilder",
+      "this.CreateAPIError",
+      "$this->createNotFoundException",
+      "_dbContextFactory.CreateContext",
+      "openIdProvider.createAuthUri",
+      "URI.create",
+      "CsrfTokenDto.create",
+      "StoreBrandingViewModel.CreateAsync",
+      "UpdatePaymentRequestViewModel",
+      "ModelState.Remove",
+      "createReadStream",
+    ].each do |name|
+      NoirAIContext::Builder.mutating_callee?(name).should be_false, "#{name} read as mutating"
+    end
+  end
+
+  it "still reads a write as a state change next to those names" do
+    [
+      "auditLogs.delete",
+      "timeLog.create",
+      "forms.createForm",
+      "oauthClient.createClient",
+      "deleteDB",
+      "createWriteStream",
+      "Templates::CreateAttachments.call",
+      "DestroyProblemsByAppJob.perform_later",
+      "CreateUser.run!",
+      "CreateUser.new",
+      "DeleteAccountWorker.perform_in",
+      "DeleteAccountJob.set",
+      "delete_user_data.delay",
+      "deleteItemHandler.Handle",
+      "deleteUserCommand.ExecuteAsync",
+      "request.session.destroy.bind",
+      "analytics.createDashboard",
+      "sessionFactory.save",
+      "createForm",
+      "ctx.SaveChangesAsync",
+      "$em->flush",
+      "@record.update!",
+    ].each do |name|
+      NoirAIContext::Builder.mutating_callee?(name).should be_true, "#{name} not read as mutating"
+    end
+  end
+
+  it "names the object write, not the audit entry written after it" do
+    endpoint = Endpoint.new("/keys/:id", "PATCH")
+    endpoint.push_param(Param.new("id", "", "path"))
+    endpoint.push_callee(Callee.new("server.services.auditLog.createAuditLog", "router.ts", 5))
+    endpoint.push_callee(Callee.new("server.services.kms.updateById", "router.ts", 9))
+
+    context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+    context.signals.select(&.kind.==("object_write")).map(&.name).should eq(["server.services.kms.updateById"])
+  end
+
+  it "suppresses unsafe_method when the write sits behind a form-submission check" do
+    endpoint = Endpoint.new("/project/:id/build", "GET")
+    endpoint.push_callee(Callee.new("$form->isSubmitted", "ProjectController.php", 5))
+    endpoint.push_callee(Callee.new("$entityManager->flush", "ProjectController.php", 7))
+
+    context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+    context.signals.map(&.kind).should_not contain("unsafe_method")
+
+    # A Django form bound to `request.GET` passes `is_valid()` on a GET.
+    bound = Endpoint.new("/items/purge", "GET")
+    bound.push_callee(Callee.new("form.is_valid", "views.py", 5))
+    bound.push_callee(Callee.new("Item.objects.filter().delete", "views.py", 7))
+    NoirAIContext.apply([bound])[0].ai_context.should_not(be_nil).signals.map(&.kind).should contain("unsafe_method")
+  end
+
+  it "files a caller check called by the handler as a guard, not as an input validator" do
+    {
+      "validateSession"                           => ["auth_guard"],
+      "call.validatePrincipal"                    => ["auth_guard"],
+      "validateAuthHeader"                        => ["auth_guard"],
+      "principal.validate_session_auth"           => ["auth_guard"],
+      "principal.validate_admin_session"          => ["auth_guard", "authz_guard"],
+      "principal.validate_api_key_or_group_admin" => ["auth_guard", "authz_guard"],
+    }.each do |name, kinds|
+      endpoint = Endpoint.new("/items", "POST")
+      endpoint.push_callee(Callee.new(name, "handler.src", 5))
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.guards.map(&.kind).should eq(kinds), "#{name} guards"
+      context.guards.map(&.name).uniq!.should eq([name])
+      context.validators.map(&.kind).should_not contain("validation"), "#{name} filed as a validator"
+      context.signals.map(&.kind).should_not contain("guard_absence") if kinds.includes?("auth_guard")
+    end
+  end
+
+  it "keeps a validate/verify of the input a validator" do
+    [
+      "payload.validate",
+      "server.services.webAuthn.verifyAuthenticationResponse",
+      "server.services.authToken.validateRefreshToken",
+      "server.services.mfaSession.verifyMfaSession",
+      "validate_auth_code_req_params",
+      "validatePasswordResetAuthorization",
+      "verifyEmailToken",
+      # A token or key the request carries: a reset token, a TOTP code, a
+      # captcha, a key under test. Filing these as guards hid open routes.
+      "tokenManager.verifyToken",
+      "device.verify_token",
+      "recaptcha.verify_token",
+      "openai.validateApiKey",
+      "this.authService.validateToken",
+      # A connectivity test, not a check of the caller.
+      "verifyBucketAccess",
+      "principal.validate_request_body",
+      "principal.validate_username",
+      "webauthn.verify_authentication",
+    ].each do |name|
+      endpoint = Endpoint.new("/items", "POST")
+      endpoint.push_callee(Callee.new(name, "handler.src", 5))
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.guards.should be_empty, "#{name} filed as a guard"
+      context.validators.map(&.kind).should contain("validation"), "#{name} lost its validator"
+    end
+  end
+
+  it "does not let a caller-check callee overrule an anonymous route" do
+    endpoint = Endpoint.new("/items", "POST")
+    endpoint.add_tag(Tag.new("anonymous", "NestJS @Public() admits anonymous callers", "nestjs_auth"))
+    endpoint.push_callee(Callee.new("validateSession", "handler.src", 5))
+
+    context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+    context.guards.should be_empty
+    context.validators.map(&.kind).should eq(["validation"])
+  end
+
+  it "does not read the credential check of a login as the guard on it" do
+    endpoint = Endpoint.new("/login", "POST")
+    endpoint.push_param(Param.new("password", "", "json"))
+    endpoint.push_callee(Callee.new("auth_service.validate_auth", "handler.src", 5))
+
+    context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+    context.guards.should be_empty
+    context.validators.map(&.kind).should eq(["validation"])
+
+    # An API mounted under `/auth/` is not a login step: changing a secret
+    # there is guarded by the session check it calls.
+    mounted = Endpoint.new("/auth/v1/clients/:id/secret", "PUT")
+    mounted.push_param(Param.new("password", "", "json"))
+    mounted.push_callee(Callee.new("principal.validate_admin_session", "handler.src", 5))
+    NoirAIContext.apply([mounted])[0].ai_context.should_not(be_nil).guards.map(&.kind).should eq(["auth_guard", "authz_guard"])
+  end
+
+  it "does not read a route's own handler as the guard in front of it" do
+    named = Endpoint.new("/session", "POST")
+    named.handler = Handler.new("SessionController.validateSession", "handler.src", 5)
+    named.push_callee(Callee.new("this.validateSession", "handler.src", 5))
+    NoirAIContext.apply([named])[0].ai_context.should_not(be_nil).guards.should be_empty
+
+    # Only the one thing a route registers at a path is its handler. A
+    # middleware list in either order, a decorator, a mount and a body line
+    # that passes the check along all name a real guard.
+    source = <<-GO
+      r.POST("/session", h.ValidateSession)
+      r.POST("/users", ValidateSession, h.CreateUser)
+      r.POST("/check", VerifyToken)
+      e.POST("/users", CreateUser, ValidateSession)
+      e.POST("/items", CreateItem, VerifyToken)
+      app.use("/api", verifyAuth)
+      await runMiddleware(req, res, validateSession);
+      GO
+    with_temp_ai_context_source(source, ".go") do |path|
+      {1 => false, 2 => true, 3 => false, 4 => true, 5 => true, 6 => true, 7 => true}.each do |line, guarded|
+        endpoint = Endpoint.new("/x", "POST")
+        details = endpoint.details
+        details.add_path(PathInfo.new(path, line))
+        endpoint.details = details
+        endpoint.push_callee(Callee.new("h.ValidateSession", path, line)) if line == 1
+
+        guards = NoirAIContext.apply([endpoint])[0].ai_context.should_not(be_nil).guards.map(&.kind)
+        guards.includes?("auth_guard").should eq(guarded), "line #{line}"
+      end
+    end
+  end
+
+  it "reads a caller check in the route declaration as the guard and only the input check as the validator" do
+    source = <<-CODE
+      server.route({
+        method: "POST",
+        url: "/keys",
+        onRequest: verifyAuth([AuthMode.JWT]),
+        handler: async (req) => {
+          validateKeyName(req.body.name);
+        }
+      });
+      CODE
+
+    with_temp_ai_context_source(source, ".ts") do |path|
+      endpoint = Endpoint.new("/keys", "POST")
+      details = endpoint.details
+      details.add_path(PathInfo.new(path, 1))
+      endpoint.details = details
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+      context.guards.map(&.kind).should contain("auth_guard")
+      context.validators.select(&.kind.==("validation")).map(&.name).should eq(["validateKeyName(req.body.name)"])
+    end
+  end
+
+  it "drops credential_input for the header a detected guard reads, and keeps it otherwise" do
+    guarded = Endpoint.new("/books", "POST")
+    guarded.add_tag(Tag.new("auth", "Protected by OAS security HTTPBearer", "oas3_access"))
+    guarded.push_param(Param.new("Authorization", "", "header"))
+    guarded.push_param(Param.new("password", "", "json"))
+    guarded_names = NoirAIContext.apply([guarded])[0].ai_context.should_not(be_nil).signals.select(&.kind.==("credential_input")).map(&.name)
+    guarded_names.should eq(["json.password"])
+
+    webhook = Endpoint.new("/webhooks/gitlab", "POST")
+    webhook.push_param(Param.new("X-Gitlab-Token", "", "header"))
+    webhook_names = NoirAIContext.apply([webhook])[0].ai_context.should_not(be_nil).signals.select(&.kind.==("credential_input")).map(&.name)
+    webhook_names.should eq(["header.X-Gitlab-Token"])
+  end
+
+  it "reads template_render off the render call, not off a receiver named template" do
+    {
+      "@template.fields"           => false,
+      "Template.new"               => false,
+      "template.putObject"         => false,
+      "@submitter.template"        => false,
+      "render_template"            => true,
+      "render_to_string"           => true,
+      "View"                       => true,
+      "view"                       => true,
+      "template"                   => true,
+      "template.ParseFiles"        => true,
+      "template.process"           => true,
+      "template.render_async"      => true,
+      "templates.TemplateResponse" => true,
+      "$this->render"              => true,
+    }.each do |name, expected|
+      endpoint = Endpoint.new("/page", "GET")
+      endpoint.push_callee(Callee.new(name, "handler.src", 5))
+
+      kinds = NoirAIContext.apply([endpoint])[0].ai_context.should_not(be_nil).sinks.map(&.kind)
+      kinds.includes?("template_render").should eq(expected), "#{name} template_render"
+    end
+  end
+
+  it "does not read an in-process task spawn as command execution" do
+    {
+      "tokio::spawn"        => false,
+      "task::spawn"         => false,
+      "std::thread::spawn"  => false,
+      "gevent.spawn"        => false,
+      "child_process.spawn" => true,
+      "spawn"               => true,
+    }.each do |name, expected|
+      endpoint = Endpoint.new("/run", "POST")
+      endpoint.push_callee(Callee.new(name, "handler.src", 5))
+
+      kinds = NoirAIContext.apply([endpoint])[0].ai_context.should_not(be_nil).sinks.map(&.kind)
+      kinds.includes?("command_exec").should eq(expected), "#{name} command_exec"
+    end
+
+    # The receiver and the async-block argument each rule a task spawn out
+    # on their own; a process spawn in the same position still counts.
+    {
+      "tokio::spawn(push_all());"           => false,
+      "spawn(async move { push().await });" => false,
+      "spawn(\"sh\", [cmd]);"               => true,
+    }.each do |call, expected|
+      with_temp_ai_context_source("#[post(\"/sync\")]\npub async fn sync() -> HttpResponse {\n    #{call}\n    HttpResponse::Ok().finish()\n}\n", ".rs") do |path|
+        endpoint = Endpoint.new("/sync", "POST")
+        details = endpoint.details
+        details.add_path(PathInfo.new(path, 1))
+        endpoint.details = details
+
+        kinds = NoirAIContext.apply([endpoint])[0].ai_context.should_not(be_nil).sinks.map(&.kind)
+        kinds.includes?("command_exec").should eq(expected), call
+      end
+    end
+  end
+
+  it "does not read a path-string helper as file I/O or a preferences lookup as an outbound request" do
+    helper = Endpoint.new("/completed", "GET")
+    helper.push_callee(Callee.new("File.basename", "app.rb", 3))
+    helper.push_callee(Callee.new("@template.preferences.fetch", "app.rb", 4))
+    NoirAIContext.apply([helper])[0].ai_context.should_not(be_nil).sinks.should be_empty
+
+    read = Endpoint.new("/read", "GET")
+    read.push_callee(Callee.new("File.read", "app.rb", 3))
+    NoirAIContext.apply([read])[0].ai_context.should_not(be_nil).sinks.map(&.kind).should eq(["file_io"])
   end
 
   it "emits log_injection when handler logs request-controlled input" do
@@ -4238,5 +5473,102 @@ describe "AI context feature dependencies in plain output" do
     signal_context.guards.map(&.kind).should contain("auth_guard")
     signal_context.sinks.map(&.kind).should contain("sql")
     signal_context.validators.map(&.kind).should contain("schema_validation")
+  end
+
+  it "uses Tag#path and Tag#line for guard evidence instead of the controller route anchor" do
+    config_source = <<-JAVA
+      @Configuration
+      @EnableWebSecurity
+      public class SecurityConfig {
+          @Bean
+          SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+              return http
+                  .authorizeHttpRequests(auth -> auth
+                      .requestMatchers("/legacy/**").denyAll()
+                      .anyRequest().authenticated())
+                  .build();
+          }
+      }
+      JAVA
+
+    controller_source = <<-JAVA
+      @RestController
+      public class PageController {
+          @GetMapping("/items")
+          public String items() {
+              return "items";
+          }
+      }
+      JAVA
+
+    with_temp_ai_context_source(config_source, ".java") do |config_path|
+      with_temp_ai_context_source(controller_source, ".java") do |controller_path|
+        details = Details.new(PathInfo.new(controller_path, 3))
+        details.technology = "java_spring"
+        endpoint = Endpoint.new("/items", "GET", [] of Param, details)
+        endpoint.add_tag(Tag.new(
+          "auth",
+          "Protected by Spring Security authenticated via anyRequest()",
+          "spring_auth",
+          config_path,
+          9
+        ))
+
+        endpoints = NoirAIContext.apply([endpoint])
+        ctx = endpoints[0].ai_context.should_not be_nil
+        guard = ctx.guards.find { |g| g.kind == "auth_guard" }.should_not be_nil
+        guard.name.should eq("Spring Security authenticated via anyRequest()")
+        guard.path.should eq(config_path)
+        guard.line.should eq(9)
+        guard.snippet.should_not be_nil
+        guard.snippet.not_nil!.should contain("9: .anyRequest().authenticated())")
+      end
+    end
+  end
+end
+
+describe "AI context for outbound client declarations" do
+  it "describes them as outbound and skips the inbound IDOR, CSRF and authz-absence heuristics" do
+    id_param = Param.new("userId", "", "path")
+    id_param.add_tag(Tag.new("idor", "IDOR candidate", "Hunt"))
+
+    details = Details.new
+    details.technology = "java_spring"
+    get_client = Endpoint.new("/v1/users/{userId}", "GET", [id_param, Param.new("X-Api-Key", "", "header")], details, internal: true)
+    delete_client = Endpoint.new("/v1/users/{userId}", "DELETE", [id_param], details, internal: true)
+    delete_client.add_tag(Tag.new("auth", "Protected by Spring Security hasRole via anyRequest()", "spring_auth"))
+
+    results = NoirAIContext.apply([get_client, delete_client])
+    get_ctx = results[0].ai_context.should_not be_nil
+    del_ctx = results[1].ai_context.should_not be_nil
+
+    get_ctx.signals.find!(&.kind.==("route_definition")).description.to_s.should_not contain("controller entrypoint")
+    get_ctx.signals.find!(&.kind.==("internal_endpoint")).description.to_s.should contain("Outbound client declaration")
+    (get_ctx.signals + del_ctx.signals).map(&.kind).each do |kind|
+      {"idor", "identifier_input", "idor_review", "guard_absence", "authz_absence", "csrf_exempt", "state_change"}.should_not contain(kind)
+    end
+  end
+end
+
+describe "AI context for a framework-named guard helper" do
+  # linkwarden: `const user = await verifyUser({ req, res }); if (!user) return;`
+  # is the Next.js tagger's guard; the `verify…` name is not an input validator.
+  it "does not also list the helper as a validator" do
+    source = "export default async function handler(req, res) {\n  const user = await verifyUser({ req, res });\n  if (!user) return;\n  res.json(user);\n}\n"
+    with_temp_ai_context_source(source, ".ts") do |path|
+      endpoint = Endpoint.new("/api/v1/links", "POST")
+      details = endpoint.details
+      details.add_path(PathInfo.new(path, 1))
+      details.technology = "js_nextjs"
+      endpoint.details = details
+      endpoint.push_callee(Callee.new("verifyUser", path, 2))
+      endpoint.add_tag(Tag.new("auth", "Protected by Next.js helper `verifyUser()` (replies 401)", "nextjs_auth", path, 2))
+
+      context = NoirAIContext.apply([endpoint])[0].ai_context.should_not be_nil
+
+      context.guards.map(&.source).should eq(["nextjs_auth"])
+      # Neither from the callee nor from the source scan of the handler.
+      context.validators.should be_empty
+    end
   end
 end

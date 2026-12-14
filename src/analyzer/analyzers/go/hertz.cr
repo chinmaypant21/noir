@@ -15,6 +15,9 @@ module Analyzer::Go
     HTTP_METHODS_ALLOWED  = (HTTP_METHODS_EXPANDED + %w[TRACE CONNECT QUERY ANY]).to_set
     IMPORT_MARKER         = "github.com/cloudwego/hertz"
     BUILDER_TYPE          = "*route.RouterGroup"
+    # Struct field types that hold a router (`s.h.GET(...)`).
+    ROUTER_TYPES = {"github.com/cloudwego/hertz/pkg/app/server" => %w[Hertz],
+                    "github.com/cloudwego/hertz/pkg/route"      => %w[Engine RouterGroup IRouter IRoutes]}
 
     def analyze
       package_groups, file_contents = collect_package_groups_ts(import_marker: IMPORT_MARKER)
@@ -26,11 +29,12 @@ module Analyzer::Go
       builder_prefixes_by_dir = resolve_router_builder_prefixes(file_contents, package_groups, BUILDER_TYPE)
       framework_dirs = framework_package_dirs(file_contents, IMPORT_MARKER)
       named_scope = named_handler_scope(file_contents)
+      router_fields = package_router_fields(file_contents, ROUTER_TYPES, named_scope.import_dirs, package_groups)
       # Per-file results merged below in input order, not appended to
       # `result` from the workers: worker completion order varies run to
       # run (see `Analyzer#ordered_scan_files`).
       per_file = ordered_parallel_analyze(get_files_by_extension(".go")) do |path|
-        next if GoEngine.go_test_file?(base_relative_path(path))
+        next if go_test_path?(path)
         next unless File.exists?(path)
         content = file_contents[path]? || read_file_content(path)
         dir = File.dirname(path)
@@ -44,28 +48,31 @@ module Analyzer::Go
         # comes through as verb="ANY" and we fan it out to
         # every HTTP method below — matching the legacy
         # behaviour.
-        cross_file_groups = ts_groups_for_directory(package_groups, dir)
-        ts_routes = Noir::TreeSitterGoRouteExtractor.extract_routes(content, cross_file_groups, handle_method: "Handle")
+        receivers, cross_file_groups = file_router_receivers(router_fields, path, content, ts_groups_for_directory(package_groups, dir))
+        ts_routes = Noir::TreeSitterGoRouteExtractor.extract_routes(content, cross_file_groups, handle_method: "Handle",
+          router_fields: receivers)
           .select { |route| HTTP_METHODS_ALLOWED.includes?(route.verb) }
+        # A helper's routes on a group no call site gave a readable prefix (#3567).
+        unread = unread_builder_routes(content, BUILDER_TYPE, builder_prefixes_by_dir[dir]?, cross_file_groups, "Handle")
+        ts_routes.map! { |r| unread.includes?({r.line, r.path}) ? r.unresolve_prefix! : r } unless unread.empty?
         routes_by_line = Hash(Int32, Array(Noir::TreeSitterGoRouteExtractor::Route)).new
         ts_routes.each do |r|
           routes_by_line[r.line] ||= [] of Noir::TreeSitterGoRouteExtractor::Route
           routes_by_line[r.line] << r
         end
 
-        named = Noir::GoNamedHandler.new(content, path, ts_routes, named_scope)
+        named = go_named_handler(content, path, ts_routes, named_scope)
         expand_builders = router_builder_expansions(content, BUILDER_TYPE, builder_prefixes_by_dir[dir]?, cross_file_groups)
         suppress_ranges = expand_builders.map { |_, rb, _| rb.start_row..rb.end_row }
 
         # Resolve 1-hop callees for every route (see Gin).
-        route_rows = Set(Int32).new
-        routes_by_line.each_key { |row| route_rows << row }
+        route_offsets = ts_routes.map(&.offset).to_set
         external_fns = ts_function_bodies_for_directory(package_function_bodies, dir)
         callees_by_route = Noir::GoCalleeExtractor.callees_for_routes_if(
           callees_needed?,
           content,
           path,
-          route_rows,
+          route_offsets,
           external_fns,
           imported_functions: import_path_function_bodies
         )
@@ -75,17 +82,16 @@ module Analyzer::Go
           file_public_dirs << static_dir_entry(path, sp.url_prefix, sp.disk_path)
         end
 
-        lines.each_with_index do |line, index|
+        each_route_line(lines, routes_by_line) do |line, index, ts_hits|
           # Expanded router-builder bodies are emitted below with their
           # call-site prefix.
           next if suppress_ranges.any?(&.includes?(index))
           next if named.claim?(index, line)
 
-          details = Details.new(PathInfo.new(path, index + 1))
-
-          if ts_hits = routes_by_line[index]?
+          if ts_hits
             ts_hits.each do |route|
-              callee_entries = callees_by_route[route.line]?
+              details = go_route_details(route, path, content)
+              callee_entries = callees_by_route[route.offset]?
               if route.verb == "ANY"
                 HTTP_METHODS_EXPANDED.each do |m|
                   new_endpoint = Endpoint.new(route.path, m, details)
@@ -94,6 +100,7 @@ module Analyzer::Go
                     new_endpoint.push_callee(Callee.new(name, path: callee_path, line: callee_line))
                   end
                   new_endpoint.handler = named.handler_for(route)
+                  new_endpoint.resolution = named.resolution_for(route)
                   file_endpoints << new_endpoint
                   named.bind(route, new_endpoint)
                   last_endpoint = new_endpoint
@@ -105,6 +112,7 @@ module Analyzer::Go
                   new_endpoint.push_callee(Callee.new(name, path: callee_path, line: callee_line))
                 end
                 new_endpoint.handler = named.handler_for(route)
+                new_endpoint.resolution = named.resolution_for(route)
                 named.bind(route, new_endpoint)
                 file_endpoints << new_endpoint
                 last_endpoint = new_endpoint
@@ -115,7 +123,7 @@ module Analyzer::Go
           add_hertz_param_patterns(line, last_endpoint)
         end
 
-        expand_router_builders(content, lines, path, expand_builders, callees_by_route, named, "Handle", file_endpoints) do |line, ep|
+        expand_router_builders(content, path, expand_builders, callees_by_route, named, "Handle", file_endpoints) do |line, ep|
           add_hertz_param_patterns(line, ep)
         end
 

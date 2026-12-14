@@ -1,3 +1,6 @@
+require "../../utils/jvm_delimiter"
+require "../../utils/top_level_split"
+
 # Part of Noir::TreeSitterKotlinRouteExtractor: shared annotation/string/expression decoding helpers.
 module Noir
   module TreeSitterKotlinRouteExtractor
@@ -39,7 +42,7 @@ module Noir
       Noir::TreeSitter.each_named_child(mods) do |ann|
         next unless Noir::TreeSitter.node_type(ann) == "annotation"
         if entry = annotation_name_and_args(ann, source)
-          yield entry[0], entry[1], Noir::TreeSitter.node_start_row(ann)
+          yield simple_annotation_name(entry[0]), entry[1], Noir::TreeSitter.node_start_row(ann), entry[0]
         end
       end
     end
@@ -48,23 +51,6 @@ module Noir
     def annotated?(decl : LibTreeSitter::TSNode, source : String, name : String) : Bool
       each_annotation(decl, source) { |ann_name, _, _| return true if ann_name == name }
       false
-    end
-
-    private def find_modifiers(decl : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
-      count = LibTreeSitter.ts_node_named_child_count(decl)
-      count.times do |i|
-        child = LibTreeSitter.ts_node_named_child(decl, i.to_u32)
-        return child if Noir::TreeSitter.node_type(child) == "modifiers"
-      end
-      nil
-    end
-
-    private def simple_annotation_name(full : String) : String
-      if idx = full.rindex('.')
-        full[(idx + 1)..]
-      else
-        full
-      end
     end
 
     # Kotlin `value_arguments` contains `value_argument` children.
@@ -79,7 +65,7 @@ module Noir
                                  string_constants : Hash(String, String),
                                  local_string_constants : Hash(String, String),
                                  keys : Enumerable(String) = {"value", "path"},
-                                 positional : Bool = true) : Array(String)
+                                 positional : Bool = true, unread_paths : Set(String)? = nil) : Array(String)
       empty = [] of String
       return empty unless args_node
       return empty unless Noir::TreeSitter.node_type(args_node) == "value_arguments"
@@ -94,13 +80,13 @@ module Noir
 
         if kind == :keyword
           next unless keys.includes?(key)
-          collect_string_values(value_node, source, keyword, string_constants, local_string_constants)
+          collect_string_values(value_node, source, keyword, string_constants, local_string_constants, unread_paths: unread_paths)
         elsif kind == :bare_identifier
           if value = local_string_constants[key]?
             positional_values << value unless value.empty?
           end
         else
-          collect_string_values(value_node, source, positional_values, string_constants, local_string_constants)
+          collect_string_values(value_node, source, positional_values, string_constants, local_string_constants, unread_paths: unread_paths)
         end
       end
 
@@ -156,13 +142,13 @@ module Noir
                                       sink : Array(String),
                                       string_constants : Hash(String, String),
                                       local_string_constants : Hash(String, String),
-                                      depth : Int32 = 0)
+                                      depth : Int32 = 0, unread_paths : Set(String)? = nil)
       return if depth > MAX_ANNOTATION_VALUE_DEPTH
       case Noir::TreeSitter.node_type(node)
       when "collection_literal"
         # Kotlin's `[...]` array syntax inside annotations.
         Noir::TreeSitter.each_named_child(node) do |elem|
-          collect_string_values(elem, source, sink, string_constants, local_string_constants, depth + 1)
+          collect_string_values(elem, source, sink, string_constants, local_string_constants, depth + 1, unread_paths)
         end
       when "parenthesized_expression"
         # Stray-annotation case: `@RequestMapping("/x")` gets parsed
@@ -170,7 +156,7 @@ module Noir
         # carrying a bare `string_literal` (no `value_arguments`
         # wrapper).
         Noir::TreeSitter.each_named_child(node) do |elem|
-          collect_string_values(elem, source, sink, string_constants, local_string_constants, depth + 1)
+          collect_string_values(elem, source, sink, string_constants, local_string_constants, depth + 1, unread_paths)
         end
       when "call_expression"
         # `arrayOf("/a", "/b")` — walk the value_arguments.
@@ -181,7 +167,7 @@ module Noir
               Noir::TreeSitter.each_named_child(suf) do |va|
                 next unless Noir::TreeSitter.node_type(va) == "value_argument"
                 Noir::TreeSitter.each_named_child(va) do |v|
-                  collect_string_values(v, source, sink, string_constants, local_string_constants, depth + 1)
+                  collect_string_values(v, source, sink, string_constants, local_string_constants, depth + 1, unread_paths)
                 end
               end
             end
@@ -190,6 +176,13 @@ module Noir
       else
         if value = resolve_string_value(node, source, string_constants, local_string_constants)
           sink << value unless value.empty?
+          if unread_paths && Noir::TreeSitter.node_text(node, source).includes?('$')
+            Noir::TreeSitter.walk(node) do |part|
+              next unless Noir::TreeSitter.node_type(part).in?("interpolated_identifier", "interpolated_expression")
+              name = Noir::TreeSitter.node_text(part, source).strip
+              unread_paths << value unless local_string_constants.has_key?(name) || string_constants.has_key?(name)
+            end
+          end
         end
       end
     end
@@ -234,23 +227,6 @@ module Noir
       string_constants[text]?
     end
 
-    private def last_navigation_segment(node : LibTreeSitter::TSNode, source : String) : String
-      result = ""
-      Noir::TreeSitter.each_named_child(node) do |child|
-        case Noir::TreeSitter.node_type(child)
-        when "simple_identifier"
-          result = Noir::TreeSitter.node_text(child, source)
-        when "navigation_suffix"
-          Noir::TreeSitter.each_named_child(child) do |sub|
-            if Noir::TreeSitter.node_type(sub) == "simple_identifier"
-              result = Noir::TreeSitter.node_text(sub, source)
-            end
-          end
-        end
-      end
-      result
-    end
-
     # Extract verbs from `method = RequestMethod.X` / `method =
     # [RequestMethod.X, RequestMethod.Y]` / `method = arrayOf(...)`.
     private def annotation_methods(args_node : LibTreeSitter::TSNode?, source : String) : Array(String)
@@ -287,7 +263,7 @@ module Noir
 
         open_idx = visible.index('(', marker)
         next unless open_idx
-        close_idx = find_matching_paren(visible, open_idx)
+        close_idx = JvmDelimiter.find_matching_delimiter(visible, open_idx, '(', ')')
         next unless close_idx
 
         args = source[(open_idx + 1)...close_idx]
@@ -308,43 +284,7 @@ module Noir
     end
 
     private def top_level_arguments(args : String) : Array(String)
-      args = Noir::KotlinSourceMask.code_only(args)
-      result = [] of String
-      start = 0
-      depth = 0
-      in_string = false
-      escaped = false
-
-      args.each_char.with_index do |char, index|
-        if in_string
-          if escaped
-            escaped = false
-          elsif char == '\\'
-            escaped = true
-          elsif char == '"'
-            in_string = false
-          end
-          next
-        end
-
-        case char
-        when '"'
-          in_string = true
-        when '(', '[', '{'
-          depth += 1
-        when ')', ']', '}'
-          depth -= 1 if depth > 0
-        when ','
-          if depth.zero?
-            result << args[start...index].strip
-            start = index + 1
-          end
-        end
-      end
-
-      tail = args[start..]?.try(&.strip)
-      result << tail if tail && !tail.empty?
-      result
+      TopLevelSplit.split(KotlinSourceMask.code_only(args), ',', TopLevelSplit::Rules::JVM_STRINGS)
     end
 
     private def resolve_route_expression(expression : String,
@@ -368,7 +308,7 @@ module Noir
       end
 
       if value.includes?('+')
-        parts = top_level_plus_parts(value)
+        parts = TopLevelSplit.split(value, '+', TopLevelSplit::Rules::JVM_STRINGS)
         if parts.size > 1
           resolved_parts = parts.compact_map do |part|
             resolve_route_expression(part, string_constants, local_string_constants, depth + 1)
@@ -418,80 +358,6 @@ module Noir
       else
         [] of String
       end
-    end
-
-    private def top_level_plus_parts(value : String) : Array(String)
-      parts = [] of String
-      start = 0
-      depth = 0
-      in_string = false
-      escaped = false
-
-      value.each_char.with_index do |char, index|
-        if in_string
-          if escaped
-            escaped = false
-          elsif char == '\\'
-            escaped = true
-          elsif char == '"'
-            in_string = false
-          end
-          next
-        end
-
-        case char
-        when '"'
-          in_string = true
-        when '(', '[', '{'
-          depth += 1
-        when ')', ']', '}'
-          depth -= 1 if depth > 0
-        when '+'
-          if depth.zero?
-            parts << value[start...index].strip
-            start = index + 1
-          end
-        end
-      end
-
-      tail = value[start..]?.try(&.strip)
-      parts << tail if tail && !tail.empty?
-      parts
-    end
-
-    private def find_matching_paren(source : String, open_idx : Int32) : Int32?
-      depth = 0
-      in_string = false
-      escaped = false
-      quote = '\0'
-
-      source.each_char.with_index do |char, index|
-        next if index < open_idx
-
-        if in_string
-          if escaped
-            escaped = false
-          elsif char == '\\'
-            escaped = true
-          elsif char == quote
-            in_string = false
-          end
-          next
-        end
-
-        case char
-        when '"', '\''
-          in_string = true
-          quote = char
-        when '('
-          depth += 1
-        when ')'
-          depth -= 1
-          return index if depth.zero?
-        end
-      end
-
-      nil
     end
 
     # `RequestMethod.GET` is parsed as `navigation_expression` with a
@@ -636,7 +502,7 @@ module Noir
           when "parameter_modifiers"
             Noir::TreeSitter.each_named_child(entry) do |ann|
               next unless Noir::TreeSitter.node_type(ann) == "annotation"
-              annotation_name_and_args(ann, source).try { |(name, args)| annotations << {name, args, Noir::TreeSitter.node_start_row(ann)} }
+              annotation_name_and_args(ann, source).try { |(name, args)| annotations << {simple_annotation_name(name), args, Noir::TreeSitter.node_start_row(ann)} }
             end
           when "parameter"
             name = ""
@@ -659,13 +525,13 @@ module Noir
       Noir::TreeSitter.each_named_child(ann) do |child|
         case Noir::TreeSitter.node_type(child)
         when "user_type"
-          return {simple_annotation_name(Noir::TreeSitter.node_text(child, source)), nil}
+          return {Noir::TreeSitter.node_text(child, source), nil}
         when "constructor_invocation"
           name = ""
           args : LibTreeSitter::TSNode? = nil
           Noir::TreeSitter.each_named_child(child) do |sub|
             case Noir::TreeSitter.node_type(sub)
-            when "user_type"       then name = simple_annotation_name(Noir::TreeSitter.node_text(sub, source))
+            when "user_type"       then name = Noir::TreeSitter.node_text(sub, source)
             when "value_arguments" then args = sub
             end
           end
@@ -758,7 +624,7 @@ module Noir
                                 format : String) : Array(Param)?
       fields = dto_index[type_name]?
       return unless fields
-      fields.reject(&.server_managed?).map { |field| Param.new(field.name_for(format), field.literal_default, format) }
+      fields.reject { |field| field.server_managed? || (format == "json" && field.json_ignored?) }.map { |field| Param.new(field.name_for(format), field.literal_default, format) }
     end
   end
 end

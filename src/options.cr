@@ -279,29 +279,29 @@ module Noir::OptionsParsing
     while i < args.size
       arg = args[i]
       if arg == "--ai-context"
-        if i + 1 < args.size && ai_context_feature_list?(args[i + 1])
-          # Greedily absorb space-separated continuations of a comma list:
-          # `--ai-context guards, sinks` shell-splits into "guards," + "sinks",
-          # and without this the trailing "sinks" was mistaken for a positional
-          # scan path ("Base path does not exist: sinks").
-          features = [args[i + 1]]
-          j = i + 2
-          while features.last.ends_with?(",") && j < args.size && ai_context_feature_list?(args[j])
-            features << args[j]
-            j += 1
-          end
-          result << "--ai-context=#{features.join.rstrip(",")}"
-          i = j
-        else
-          result << "--ai-context="
-          i += 1
-        end
+        arg, i = take_ai_context_option(args, i)
       else
-        result << arg
         i += 1
       end
+      result << arg
     end
     result
+  end
+
+  # Inspection commands also separate scan flags from their own positional
+  # target, so both parsers agree on where the optional list ends.
+  def take_ai_context_option(args : Array(String), index : Int32) : {String, Int32}
+    first = args[index + 1]?
+    return {"--ai-context=", index + 1} unless first && ai_context_feature_list?(first)
+
+    # Shells split `guards, sinks` into two arguments.
+    features = [first]
+    cursor = index + 2
+    while features.last.ends_with?(",") && (value = args[cursor]?) && ai_context_feature_list?(value)
+      features << value
+      cursor += 1
+    end
+    {"--ai-context=#{features.join.rstrip(",")}", cursor}
   end
 
   # Split `TYPE=VAL` (or bare `VAL` → all-types) and route it into the
@@ -435,6 +435,7 @@ def run_options_parser
     # (`Noir::OutputFormats`), so a new format shows up in `-h` without this
     # list having to be updated alongside the builder.
     parser.on "-f FMT", "--format json", "Output format:\n#{Noir::OutputFormats.help_text}" do |v|
+      v = "plain" if v == "text"
       noir_options["format"] = YAML::Any.new(v)
     end
     parser.on "-o PATH", "--output out.txt", "Write result to file" do |v|
@@ -532,6 +533,9 @@ def run_options_parser
       # union scoped to the command line, so a config-file
       # `use_taggers` is replaced rather than added to.
       append_to_csv_option(noir_options, "use_taggers", v, reset_seen: csv_reset_seen)
+    end
+    parser.on "--tagger-rules PATH", "Load custom YAML tag rules from a file or directory; they always run (repeatable)" do |v|
+      append_to_yaml_array(noir_options, "tagger_rules_path", v, csv_reset_seen)
     end
 
     # PROBE — fire HTTP requests against the endpoints noir just
@@ -668,7 +672,7 @@ def run_options_parser
     parser.on "--diff-ref REF", "Git revision to diff against (e.g. main, HEAD~1)" do |v|
       noir_options["diff_ref"] = YAML::Any.new(v)
     end
-    parser.on "--fail-on LIST", "Exit 3 when the diff has: added, removed, changed, auth-removed (comma-separated; repeatable)" do |v|
+    parser.on "--fail-on LIST", "Exit 3 when the diff has: added, removed, changed, auth-removed, access-widened (comma-separated; repeatable)" do |v|
       append_to_csv_option(noir_options, "fail_on", v, reset_seen: csv_reset_seen)
     end
 
@@ -742,7 +746,7 @@ def run_options_parser
     end
 
     parser.on "-h", "--help", "Show this help" do
-      puts parser
+      Noir::CLI::HelpText.print(STDOUT, parser.to_s)
       exit
     end
 
@@ -755,7 +759,7 @@ def run_options_parser
         exit(1)
       else
         STDERR.puts "ERROR: #{flag} is not a valid option.".colorize(:red)
-        STDERR.puts parser
+        Noir::CLI::HelpText.print(STDERR, parser.to_s)
         exit(1)
       end
     end

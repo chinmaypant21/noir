@@ -7,7 +7,7 @@ require "../models/skipped_files"
 require "../techs/techs"
 require "../utils/redact"
 
-def initialize_analyzers(logger : NoirLogger)
+def initialize_analyzers(logger : NoirLogger, openapi_coverage : Noir::OpenAPICoverage? = nil)
   # Initializing analyzers
   analyzers = {} of String => Proc(Hash(String, YAML::Any), Array(Endpoint))
 
@@ -32,6 +32,7 @@ def initialize_analyzers(logger : NoirLogger)
   {% for klass in Analyzer.all_subclasses.select { |sub| !sub.abstract? && sub.name.starts_with?("Analyzer::") }.sort_by(&.name) %}
     analyzers[{{ klass }}.tech_name] = ->(options : Hash(String, YAML::Any)) do
       instance = {{ klass }}.new(options)
+      instance.openapi_coverage = openapi_coverage if instance.is_a?(Analyzer::Specification::SpecificationEngine)
       instance.analyze
     end
   {% end %}
@@ -112,7 +113,11 @@ end
 # positionally and have no interest in the failure list. Callers that do care
 # (the CLI, via `NoirRunner`) pass an array and get every tech that raised.
 def analysis_endpoints(options : Hash(String, YAML::Any), techs, logger : NoirLogger,
-                       failures : Array(AnalyzerFailure)? = nil)
+                       failures : Array(AnalyzerFailure)? = nil, openapi_coverage : Noir::OpenAPICoverage? = nil)
+  CodeLocator.instance.with_scan_files { analyze_scanned_endpoints(options, techs, logger, failures, openapi_coverage) }
+end
+
+private def analyze_scanned_endpoints(options, techs, logger, failures, openapi_coverage)
   result = [] of Endpoint
   file_analyzer = FileAnalyzer.new options
   logger.info "Initializing analyzers"
@@ -136,7 +141,7 @@ def analysis_endpoints(options : Hash(String, YAML::Any), techs, logger : NoirLo
   # deliberately NOT cleared here — this pass is what drains them.
   Noir::LocatorKeys.reset(Noir::LocatorKey::Lifecycle::AnalyzeScoped)
 
-  analyzer = initialize_analyzers logger
+  analyzer = initialize_analyzers(logger, openapi_coverage)
 
   logger.verbose "Loaded #{analyzer.size} analyzers"
 
@@ -152,7 +157,7 @@ def analysis_endpoints(options : Hash(String, YAML::Any), techs, logger : NoirLo
               raw_model
             end
     logger.sub "➔ AI Analyzer: Server=#{Noir::Redact.url(provider)}, Model=#{model}"
-    techs << "ai"
+    techs << "ai" unless techs.includes?("ai")
   end
 
   # Run tech analyzers concurrently to avoid long stalls from a single analyzer
@@ -181,6 +186,7 @@ def analysis_endpoints(options : Hash(String, YAML::Any), techs, logger : NoirLo
         wg.spawn do
           logger.debug "Analyzer[#{tech}] start"
           endpoints = analyzer[tech].call(phase_options)
+          endpoints = Analyzer::Go::GoEngine.drop_unslotted_path_params(endpoints) if tech.starts_with?("go_")
           # Set technology on each endpoint using map to handle struct copy
           endpoints_with_tech = endpoints.map do |ep|
             details = ep.details
@@ -206,18 +212,6 @@ def analysis_endpoints(options : Hash(String, YAML::Any), techs, logger : NoirLo
     end
   end
 
-  # A file an analyzer opened and could not finish is coverage lost just as
-  # surely as an analyzer that never ran, so it joins the same list. Added
-  # after the tech-level failures so a dead analyzer still reads first.
-  #
-  # Analysis-phase gaps only: the detection and delivery ones are collected
-  # by `NoirRunner`, which is the layer that knows when those phases are
-  # over. A library caller driving this function directly reads them off
-  # `Noir::SkippedFiles.failures` itself.
-  if collected = failures
-    Noir::SkippedFiles.failures(Noir::SkippedFiles::Phase::Analysis).each { |failure| collected << failure }
-  end
-
   # `hooks_count` reports only the hooks that can produce something for
   # this scan: without `-u/--url` the url-matching hooks sit out and the
   # url-independent ones (graphql operation documents) still run. This used
@@ -227,6 +221,26 @@ def analysis_endpoints(options : Hash(String, YAML::Any), techs, logger : NoirLo
   if file_analyzer_hooks > 0
     logger.sub "➔ File-based Analyzer: #{file_analyzer_hooks} hook#{'s' unless file_analyzer_hooks == 1} in use"
     result = result + file_analyzer.analyze
+  end
+
+  # Collect per-file gaps after the file hooks have finished as well.
+  # NoirRunner collects detection-phase gaps separately.
+  if collected = failures
+    collected.concat(Noir::SkippedFiles.failures(Noir::SkippedFiles::Phase::Analysis))
+  end
+
+  # The legacy I/O exceptions may still produce attributed paths. Keep
+  # exclusion semantics at the shared boundary until those callers migrate.
+  exclusions = Noir::ExcludePath.new(options["exclude_path"]?.to_s)
+  if exclusions.active?
+    bases = options["base"]?.try(&.as_a?).try(&.map(&.to_s)) || [] of String
+    result.reject! do |endpoint|
+      paths = endpoint.details.code_paths
+      !paths.empty? && paths.all? do |location|
+        owners = bases.select { |base| Noir::PathScope.under_root?(location.path, base) }
+        !owners.empty? && owners.all? { |base| exclusions.excluded?(Noir::PathScope.relative_under(location.path, base)) }
+      end
+    end
   end
 
   logger.info "Found #{result.size} endpoints"

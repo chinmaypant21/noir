@@ -133,9 +133,7 @@ module Analyzer::Javascript
         methods.each do |method|
           details = Details.new(PathInfo.new(routes_file, line))
           endpoint = Endpoint.new(url, method, details)
-          url.scan(/:(\w+)/) do |pm|
-            endpoint.push_param(Param.new(pm[1], "", "path")) if pm.size > 0
-          end
+          Noir::URLPath.add_params(endpoint, url, Noir::URLPath::COLON_WORD)
           apply_inline_handler_params(offsets, value_start, endpoint)
           result << endpoint
         end
@@ -212,7 +210,18 @@ module Analyzer::Javascript
     # Blueprint (convention-based) routes
     # ---------------------------------------------------------------------
 
+    # `config/blueprints.js` against Sails 1.x defaults: `rest` is on unless
+    # set to `false`, action shadow routes are off unless set to `true`.
+    # Standalone action files are a 1.x convention, so the 0.12 default
+    # (`actions: true`) never applies to them.
+    BLUEPRINT_ACTIONS_ON_RE = /\bactions\s*:\s*true\b/
+    BLUEPRINT_REST_OFF_RE   = /\brest\s*:\s*false\b/
+
     private def analyze_blueprints(root : String, result : Array(Endpoint))
+      config = blueprints_config(root)
+      actions = config.matches?(BLUEPRINT_ACTIONS_ON_RE)
+      rest = !config.matches?(BLUEPRINT_REST_OFF_RE)
+      return unless actions || rest
       identities = {} of String => String
       controllers_prefix = "#{root}/api/controllers"
       models_prefix = "#{root}/api/models"
@@ -240,8 +249,9 @@ module Analyzer::Javascript
           next
         end
 
-        emit_action_shadow_route(file, rel, result)
+        emit_action_shadow_route(file, rel, result) if actions
       end
+      return unless rest
 
       get_files_by_prefix(models_prefix).each do |file|
         next unless js_source_file?(file)
@@ -277,7 +287,8 @@ module Analyzer::Javascript
     # for referencing an action. `api/controllers/user/find-one.js`
     # becomes `/user/find-one`; `api/controllers/login.js` becomes
     # `/login`. Shadow routes respond to every HTTP verb until a custom
-    # route in `config/routes.js` narrows them.
+    # route in `config/routes.js` narrows them. Only emitted when
+    # `config/blueprints.js` sets `actions: true`.
     private def emit_action_shadow_route(file : String, rel : String, result : Array(Endpoint))
       ext = File.extname(rel)
       identity_path = rel[0, rel.size - ext.size]
@@ -288,6 +299,13 @@ module Analyzer::Javascript
         details = Details.new(PathInfo.new(file))
         result << Endpoint.new(url, method, details)
       end
+    end
+
+    private def blueprints_config(root : String) : String
+      file = get_files_by_basename("blueprints.js").find { |path| path == "#{root}/config/blueprints.js" } || return ""
+      Noir::JSRouteExtractor.strip_js_comments(read_file_content(file))
+    rescue IO::Error
+      ""
     end
 
     private def js_source_file?(file : String) : Bool

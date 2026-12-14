@@ -31,6 +31,15 @@ describe Noir::WaspExtractor do
     ]
   end
 
+  it "keeps completed declarations when the final string ends in a backslash" do
+    content = <<-WASP
+      api ready { httpRoute: (GET, "/ready") }
+      api editing { httpRoute: (GET, "/editing
+      WASP
+    spec = Noir::WaspExtractor.parse_dsl(content + "\\")
+    spec.apis.map { |api| {api.path, api.line} }.should eq [{"/ready", 1}]
+  end
+
   it "reads many declarations of a non-ASCII spec in linear time, on the right lines" do
     content = %(app a {\n  title: "한국어 앱"\n}\n) +
               (0...4000).join { |i| %(api a#{i} {\n  fn: import { a } from "@src/a",\n  httpRoute: (GET, "/한/#{i}")\n}\n) }
@@ -78,6 +87,16 @@ describe Noir::WaspExtractor do
     spec.routes.map { |r| {r.name, r.path, r.auth_required} }.should eq [{"R", "/r/:id", true}]
     spec.operations.map { |op| {op.name, op.auth, op.fn.try(&.name)} }.should eq [{"renamed", false, "b"}]
     spec.apis.map { |api| {api.method, api.path} }.should eq [{"ALL", "/hook"}]
+  end
+
+  it "only treats Wasp constructors in code as declarations" do
+    content = <<-TS
+      import { api } from "@wasp.sh/spec";
+      const example = 'api("GET", "/example", handler)';
+      const template = `api("GET", "/template", handler)`;
+      api("GET", "/한/ready", handler);
+      TS
+    Noir::WaspExtractor.parse_spec(content).apis.map { |api| {api.path, api.line} }.should eq [{"/한/ready", 4}]
   end
 
   it "finds arrow, function and wrapped handlers" do

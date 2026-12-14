@@ -1,4 +1,5 @@
 require "../../../models/analyzer"
+require "../../engines/spring_annotation_support"
 require "../../../miniparsers/kotlin_route_extractor_ts"
 require "../../../miniparsers/kotlin_parameter_extractor_ts"
 require "../../../miniparsers/kotlin_callee_extractor"
@@ -8,12 +9,14 @@ require "../../../utils/utils.cr"
 require "../../../utils/path_scope"
 require "../../../utils/url_path"
 require "../../../utils/jvm_literal"
+require "../../../utils/spring_property_path"
 
 module Analyzer::Kotlin
   class Spring < Analyzer
     analyzer_for "kotlin_spring"
 
     include Analyzer::Java::JavaEngine
+    include Analyzer::Java::SpringAnnotationSupport
 
     KOTLIN_EXTENSION = "kt"
     alias SpringRoute = Noir::TreeSitterKotlinRouteExtractor::Route
@@ -22,6 +25,12 @@ module Analyzer::Kotlin
     # walks the whole tree, and every handler in a controller asks for
     # the same class.
     @injected_receiver_types = Hash(Tuple(String, String), Hash(String, String)).new
+    # Composed mappings by simple name, for names one annotation type
+    # declares; names several share resolve per file through its imports.
+    @meta_mappings = Noir::TreeSitterKotlinRouteExtractor::MetaMappings.new
+    @meta_candidates = Noir::TreeSitterKotlinRouteExtractor::MetaCandidates.new
+    @jvm_source_files : Array(String)? = nil
+    @name_uses = {} of Tuple(String, String) => Bool
 
     SPRING_FRAMEWORK_CALLEE_NAMES = Set{
       "ok", "created", "accepted", "noContent", "notFound", "badRequest",
@@ -62,9 +71,9 @@ module Analyzer::Kotlin
     SPRING_MAPPING_ANNOTATION_RE = Regex.union(
       "@RequestMapping", "@GetMapping", "@PostMapping", "@PutMapping", "@DeleteMapping", "@PatchMapping"
     )
-    STOMP_ROUTE_MARKER_RE       = Regex.union("addEndpoint", "@MessageMapping", "@SubscribeMapping")
+    STOMP_ROUTE_MARKER_RE       = Regex.union("addEndpoint", "addHandler", "@MessageMapping", "@SubscribeMapping")
     GRAPHQL_ROUTE_MARKER_RE     = Regex.union("@QueryMapping", "@MutationMapping", "@SubscriptionMapping", "@SchemaMapping")
-    FUNCTIONAL_ROUTER_MARKER_RE = Regex.union("coRouter", "router {")
+    FUNCTIONAL_ROUTER_MARKER_RE = Regex.union("coRouter", "router {", "RouterFunctions")
     CONTROLLER_ANNOTATION_RE    = Regex.union("RestController", "Controller")
     CLASS_OR_OBJECT_RE          = Regex.union("class", "object")
 
@@ -166,16 +175,27 @@ module Analyzer::Kotlin
       include_callee = callees_needed?
       functional_router_seen = false
 
-      file_list = spring_kotlin_files(all_files())
+      file_list = spring_kotlin_files(get_files_by_extension(".kt"))
       path_configs = path_configs_for(file_list)
       file_list.each do |path|
         content = read_file_content(path)
         functional_router_seen ||= kotlin_functional_router_file?(content)
         constants = Noir::TreeSitterKotlinRouteExtractor.extract_string_constants(content)
         local_string_constants[path] = constants
+        content.scan(COMPANION_NAME_RE) { |match| @companion_names << match[1] } if content.includes?("companion")
         base_constants = string_constants_by_base[configured_base_for(path)]
         constants.each do |name, value|
           base_constants[name] ||= value
+        end
+      end
+
+      # Kotlin reads Java `static final String`s too (`BaseService.GROUP`,
+      # or `GROUP` through an import). Those keys are always qualified, so
+      # they only fill names no Kotlin file declared.
+      referenced_java_constants(file_list).each do |path, constants|
+        next unless base_constants = string_constants_by_base[configured_base_for(path)]?
+        constants.each do |name, value|
+          base_constants[name] ||= value if name.includes?('.')
         end
       end
 
@@ -187,38 +207,45 @@ module Analyzer::Kotlin
       string_constants_by_base.each do |base, constants|
         string_constants_by_base[base] = Noir::TreeSitterKotlinRouteExtractor.expand_constant_interpolations(constants)
       end
+      owners_by_base = string_constants_by_base.transform_values { |constants| constants_by_owner(constants) }
       # Each file's own map is consulted first, so it needs the cross-file
       # values too: `const val ITEM = "$BASE/item"` with `BASE` declared in
       # another file is still `$BASE/item` there.
       local_string_constants = local_string_constants.to_h do |path, constants|
-        {path, Noir::TreeSitterKotlinRouteExtractor.expand_constant_interpolations(
-          constants, string_constants_by_base[configured_base_for(path)]
-        )}
+        base_constants = string_constants_by_base[configured_base_for(path)]
+        expanded = Noir::TreeSitterKotlinRouteExtractor.expand_constant_interpolations(constants, base_constants)
+        seed_imported_constants(read_file_content(path), base_constants, owners_by_base[configured_base_for(path)], expanded)
+        {path, expanded}
       end
 
       # Cross-module indexes (interface inheritance, STOMP destinations)
       # legitimately span build modules, so they resolve against the merged
       # view of every base; in a single-base scan this is just the one map.
       string_constants = merge_string_constants(string_constants_by_base)
-      interface_route_index = collect_interface_route_index(file_list, string_constants, local_string_constants)
-      method_index = (include_callee || functional_router_seen) ? collect_method_index(file_list) : SpringMethodIndex.new
+      collect_meta_mappings(file_list, string_constants, local_string_constants)
+      interface_route_index, method_index = collect_spring_indexes(
+        file_list, string_constants, local_string_constants, include_callee || functional_router_seen
+      )
       stomp_prefixes = stomp_application_prefixes_for(file_list, string_constants, local_string_constants)
       graphql_paths = graphql_paths_for(file_list, path_configs)
 
+      spring_properties = path_configs.keys.to_h { |root| {root, spring_config_values_for(root)} }
       path_configs.each do |root, config|
-        @result.concat(spring_provided_endpoints(root, spring_config_values_for(root), config.web_base_path))
+        @result.concat(spring_provided_endpoints(root, spring_properties[root], config.web_base_path))
       end
 
       file_list.each do |path|
         project_root = project_root_for(path)
         base_constants = string_constants_by_base[configured_base_for(path)]? || Hash(String, String).new
-        @result.concat(spring_security_endpoints(path, (path_configs[project_root]? || SpringPathConfig.new).web_base_path))
+        @result.concat(spring_security_endpoints(path, (path_configs[project_root]? || SpringPathConfig.new).filter_base_path))
         process_kotlin_file(
           path, dto_builder, path_configs, base_constants, local_string_constants[path]?,
-          interface_route_index, method_index, stomp_prefixes[project_root]? || [""], graphql_paths[project_root]? || "/graphql"
+          interface_route_index, method_index, stomp_prefixes[project_root]? || [""], graphql_paths[project_root]? || "/graphql",
+          spring_properties[project_root]? || {} of String => String
         )
       end
 
+      resolve_spring_annotations
       Fiber.yield
       @result
     end
@@ -236,80 +263,165 @@ module Analyzer::Kotlin
       merged
     end
 
+    KOTLIN_IMPORT_RE  = /^[ \t]*import[ \t]+([\w.]+)(\*)?(?:[ \t]+as[ \t]+(\w+))?/m
+    KOTLIN_PACKAGE_RE = /^[ \t]*package[ \t]+([\w.]+)/m
+
+    # Puts the constants the file can read unqualified into its own map,
+    # ranked the way Kotlin resolves a simple name: the file's declarations,
+    # explicit imports (`import com.ex.BaseService.GROUP`, a Java
+    # `static final` or a Kotlin `const val`), the file's package, then star
+    # imports (`import com.ex.Paths.*`). Binding each name to its owner beats
+    # whichever file happened to declare a `GROUP` first. A package or star
+    # scope can hold thousands of constants, so only the names this file
+    # spells are copied.
+    private def seed_imported_constants(content : String,
+                                        project_constants : Hash(String, String),
+                                        owners : Hash(String, Hash(String, String)),
+                                        constants : Hash(String, String)) : Nil
+      scopes = [] of Hash(String, String)
+      content.scan(KOTLIN_IMPORT_RE) do |match|
+        qualified = match[1]
+        if match[2]?
+          owners[qualified.rchop('.')]?.try { |scope| scopes << scope }
+        elsif (dot = qualified.rindex('.')) && (value = imported_constant(qualified, project_constants))
+          constants[match[3]? || qualified[(dot + 1)..]] ||= value
+        end
+      end
+      if scope = content.match(KOTLIN_PACKAGE_RE).try { |match| owners[match[1]]? }
+        scopes.unshift(scope)
+      end
+      return if scopes.empty?
+
+      spelled = Set(String).new
+      content.scan(KOTLIN_IDENTIFIER_RE) { |match| spelled << match[0] }
+      spelled.each do |name|
+        next if constants.has_key?(name)
+        scopes.each do |candidates|
+          if value = candidates[name]?
+            constants[name] = value
+            break
+          end
+        end
+      end
+    end
+
+    KOTLIN_IDENTIFIER_RE = /\b[A-Za-z_][A-Za-z0-9_]*/
+
+    # A companion's constants are indexed under its class, so
+    # `Holder.Companion.NAME` / `Holder.Named.NAME` (declared
+    # `companion object Named`) falls back to `Holder.NAME`.
+    private def imported_constant(qualified : String, table : Hash(String, String)) : String?
+      if value = table[qualified]?
+        return value
+      end
+      return unless (last = qualified.rindex('.')) && last > 0 && (prev = qualified.rindex('.', last - 1))
+      return unless @companion_names.includes?(qualified[(prev + 1)...last])
+      table["#{qualified[0...prev]}#{qualified[last..]}"]?
+    end
+
+    COMPANION_NAME_RE = /\bcompanion[ \t]+object[ \t]+([A-Za-z_][A-Za-z0-9_]*)/
+    @companion_names = Set{"Companion"}
+
+    # The constants each owner declares: `com.ex.Paths` for
+    # `com.ex.Paths.BASE`, `com.ex` for a top-level `com.ex.TOP`.
+    private def constants_by_owner(constants : Hash(String, String)) : Hash(String, Hash(String, String))
+      owners = Hash(String, Hash(String, String)).new
+      constants.each do |key, value|
+        next unless dot = key.rindex('.')
+        (owners[key[0...dot]] ||= Hash(String, String).new)[key[(dot + 1)..]] ||= value
+      end
+      owners
+    end
+
+    # Constants of the Java classes some Kotlin file names (an import
+    # segment or a `Type.` reference), by Java file. Only those are parsed:
+    # a Kotlin module beside thousands of Java files names few of them.
+    private def referenced_java_constants(kotlin_files : Array(String)) : Hash(String, Hash(String, String))
+      result = Hash(String, Hash(String, String)).new
+      java_by_name = Hash(String, Array(String)).new
+      get_files_by_extension(".java").each do |file|
+        next if Analyzer::Java::JavaEngine.test_path?(base_relative_path(file))
+        (java_by_name[File.basename(file, ".java")] ||= [] of String) << file
+      end
+      return result if java_by_name.empty?
+
+      wanted = Set(String).new
+      kotlin_files.each do |path|
+        read_file_content(path).scan(KOTLIN_TYPE_REFERENCE_RE) do |match|
+          java_by_name[match[1]]?.try { |files| wanted.concat(files) }
+        end
+      end
+      wanted.each do |file|
+        content = read_file_content(file)
+        next unless content_matches?(content, JAVA_STRING_CONSTANT_RE)
+        result[file] = Noir::TreeSitterJavaRouteExtractor.extract_string_constants(content)
+      end
+      result
+    end
+
+    KOTLIN_TYPE_REFERENCE_RE = /\b([A-Z][A-Za-z0-9_]*)\./
+
     private def spring_kotlin_files(files : Array(String)) : Array(String)
       files.select do |path|
         path.ends_with?(".#{KOTLIN_EXTENSION}") &&
-          File.exists?(path) &&
           !KotlinEngine.test_path?(base_relative_path(path))
       end
     end
 
-    private def collect_interface_route_index(file_list : Array(String),
-                                              string_constants : Hash(String, String),
-                                              local_string_constants : Hash(String, Hash(String, String))) : SpringInterfaceRouteIndex
-      index = SpringInterfaceRouteIndex.new
+    # The interface and method indexes often inspect the same Kotlin source.
+    # Collect both from one tree-sitter parse instead of walking the file list
+    # twice and parsing overlapping files twice.
+    private def collect_spring_indexes(file_list : Array(String),
+                                       string_constants : Hash(String, String),
+                                       local_string_constants : Hash(String, Hash(String, String)),
+                                       collect_methods : Bool) : Tuple(SpringInterfaceRouteIndex, SpringMethodIndex)
+      interface_index = SpringInterfaceRouteIndex.new
+      method_index = SpringMethodIndex.new
 
       file_list.each do |path|
-        next unless path.ends_with?(".#{KOTLIN_EXTENSION}") && File.exists?(path)
-        next if KotlinEngine.test_path?(base_relative_path(path))
-
         content = read_file_content(path)
-        next unless content.includes?("interface")
-        next unless content.matches?(SPRING_MAPPING_ANNOTATION_RE)
+        interface_candidate = (content.includes?("interface") || content.includes?("abstract")) && kotlin_spring_mapping_route_file?(content)
+        method_candidate = collect_methods && content.includes?("fun") && content.matches?(CLASS_OR_OBJECT_RE)
+        next unless interface_candidate || method_candidate
 
         Noir::TreeSitter.parse_kotlin(content) do |root|
           package_name = Noir::TreeSitterKotlinParameterExtractor.extract_package_name_from(root, content)
           next if package_name.empty?
 
-          Noir::TreeSitterKotlinRouteExtractor.extract_interface_routes_from(
-            root, content, string_constants, local_string_constants[path]?
-          ).each do |interface_name, routes|
-            routes.each do |route|
-              index.add(package_name, interface_name, SpringInterfaceRouteEntry.new(route, path, content, package_name))
+          if interface_candidate
+            Noir::TreeSitterKotlinRouteExtractor.extract_interface_routes_from(
+              root, content, string_constants, local_string_constants[path]?, meta_mappings_for(content)
+            ).each do |interface_name, routes|
+              routes.each do |route|
+                interface_index.add(package_name, interface_name, SpringInterfaceRouteEntry.new(route, path, content, package_name))
+              end
+            end
+          end
+
+          if method_candidate
+            imports = Noir::TreeSitterKotlinParameterExtractor.extract_imports_from(root, content)
+            supertypes_by_class = class_supertypes_by_name(root, content, package_name, imports)
+            Noir::TreeSitterKotlinParameterExtractor.index_functions_from(root, content).each do |key, node|
+              parts = key.split("#", 2)
+              next unless parts.size == 2
+              class_name = parts[0]
+              method_name = parts[1]
+              next if class_name.empty? || method_name.empty? || method_name.includes?('@')
+
+              supertype_fqcns = supertypes_by_class[class_name]? || [] of String
+              supertype_names = supertype_fqcns.map(&.split('.').last)
+              supertype_names.uniq!
+              entry = SpringMethodEntry.new(
+                path, content, package_name, class_name, method_name,
+                Noir::TreeSitter.node_start_row(node) + 1
+              )
+              method_index.add(package_name, class_name, method_name, entry, supertype_names, supertype_fqcns)
             end
           end
         end
       end
 
-      index
-    end
-
-    private def collect_method_index(file_list : Array(String)) : SpringMethodIndex
-      index = SpringMethodIndex.new
-
-      file_list.each do |path|
-        next unless path.ends_with?(".#{KOTLIN_EXTENSION}") && File.exists?(path)
-        next if KotlinEngine.test_path?(base_relative_path(path))
-
-        content = read_file_content(path)
-        next unless content.includes?("fun") && content.matches?(CLASS_OR_OBJECT_RE)
-
-        Noir::TreeSitter.parse_kotlin(content) do |root|
-          package_name = Noir::TreeSitterKotlinParameterExtractor.extract_package_name_from(root, content)
-          next if package_name.empty?
-
-          imports = Noir::TreeSitterKotlinParameterExtractor.extract_imports_from(root, content)
-          supertypes_by_class = class_supertypes_by_name(root, content, package_name, imports)
-          Noir::TreeSitterKotlinParameterExtractor.index_functions_from(root, content).each do |key, node|
-            parts = key.split("#", 2)
-            next unless parts.size == 2
-            class_name = parts[0]
-            method_name = parts[1]
-            next if class_name.empty? || method_name.empty? || method_name.includes?('@')
-
-            supertype_fqcns = supertypes_by_class[class_name]? || [] of String
-            supertype_names = supertype_fqcns.map(&.split('.').last)
-            supertype_names.uniq!
-            entry = SpringMethodEntry.new(
-              path, content, package_name, class_name, method_name,
-              Noir::TreeSitter.node_start_row(node) + 1
-            )
-            index.add(package_name, class_name, method_name, entry, supertype_names, supertype_fqcns)
-          end
-        end
-      end
-
-      index
+      {interface_index, method_index}
     end
 
     private def class_supertypes_by_name(root : LibTreeSitter::TSNode,
@@ -437,6 +549,18 @@ module Analyzer::Kotlin
       end
     end
 
+    # Whether `name` appears in any Kotlin or Java source but `path`, where it
+    # may mount a route-builder helper under a prefix this file cannot see.
+    private def name_used_in_other_source?(name : String, path : String) : Bool
+      sources = @jvm_source_files ||= get_files_by_extensions([".kt", ".kts", ".java"]).select do |file|
+        file.ends_with?(".kt") || file.ends_with?(".kts") || file.ends_with?(".java")
+      end
+      @name_uses.put_if_absent({name, path}) do
+        word = /\b#{Regex.escape(name)}\b/
+        sources.any? { |file| file != path && read_file_content(file).matches?(word) }
+      end
+    end
+
     private def stomp_route_file?(content : String) : Bool
       content.matches?(STOMP_ROUTE_MARKER_RE)
     end
@@ -458,8 +582,50 @@ module Analyzer::Kotlin
         spring_controller_interface_candidate_file?(content)
     end
 
+    private def collect_meta_mappings(file_list : Array(String),
+                                      string_constants : Hash(String, String),
+                                      local_string_constants : Hash(String, Hash(String, String)))
+      declared = Noir::TreeSitterKotlinRouteExtractor::MetaCandidates.new
+      file_list.each do |path|
+        content = read_file_content(path)
+        next unless content.includes?("annotation")
+        package, names = Noir::TreeSitterKotlinRouteExtractor.annotation_declarations(content)
+        mappings = Noir::TreeSitterKotlinRouteExtractor::MetaMappings.new
+        if content.includes?("annotation class") && content.matches?(SPRING_MAPPING_ANNOTATION_RE)
+          Noir::TreeSitter.parse_kotlin(content) do |root|
+            Noir::TreeSitterKotlinRouteExtractor.extract_meta_mappings_from(
+              root, content, mappings, string_constants, local_string_constants[path]? || Hash(String, String).new
+            )
+          end
+        end
+        (names | mappings.keys).each { |name| (declared[name] ||= [] of Tuple(String, Noir::TreeSitterKotlinRouteExtractor::MetaMapping?)) << {package, mappings[name]?} }
+      end
+      return if declared.each_value.all?(&.all?(&.[1].nil?))
+      # A Kotlin use can name a Java annotation type too.
+      get_files_by_extension(".java").each do |path|
+        content = read_file_content(path)
+        next unless content.includes?("@interface")
+        package, names = Noir::TreeSitterKotlinRouteExtractor.annotation_declarations(content)
+        names.each { |name| declared[name] << {package, nil} if declared.has_key?(name) }
+      end
+      declared.each do |name, entries|
+        first = entries.first[1]
+        if entries.all? { |entry| entry[1] == first }
+          @meta_mappings[name] = first if first
+        else
+          @meta_candidates[name] = entries
+        end
+      end
+    end
+
     private def kotlin_spring_mapping_route_file?(content : String) : Bool
-      content.matches?(SPRING_MAPPING_ANNOTATION_RE)
+      content.matches?(SPRING_MAPPING_ANNOTATION_RE) ||
+        @meta_mappings.each_key.any? { |name| content.includes?("@#{name}") } ||
+        @meta_candidates.each_key.any? { |name| content.includes?("@#{name}") }
+    end
+
+    private def meta_mappings_for(content : String) : Noir::TreeSitterKotlinRouteExtractor::MetaMappings
+      Noir::TreeSitterKotlinRouteExtractor.meta_mappings_for_source(content, @meta_mappings, @meta_candidates)
     end
 
     private def spring_gateway_route_file?(content : String) : Bool
@@ -476,9 +642,6 @@ module Analyzer::Kotlin
       prefixes = Hash(String, Array(String)).new
 
       file_list.each do |path|
-        next unless path.ends_with?(".#{KOTLIN_EXTENSION}") && File.exists?(path)
-        next if KotlinEngine.test_path?(base_relative_path(path))
-
         content = read_file_content(path)
         next unless content.includes?("setApplicationDestinationPrefixes")
 
@@ -501,65 +664,20 @@ module Analyzer::Kotlin
       project_roots = Set(String).new
 
       file_list.each do |path|
-        next unless path.ends_with?(".#{KOTLIN_EXTENSION}") && File.exists?(path)
-        next if KotlinEngine.test_path?(base_relative_path(path))
         project_roots << project_root_for(path)
       end
 
       project_roots.each do |root|
-        configs[root] = path_config_for(root)
+        configs[root] = spring_path_config(spring_config_values_for(root))
       end
 
       configs
-    end
-
-    private def path_config_for(project_root : String) : SpringPathConfig
-      values = Hash(String, String).new
-
-      resource_dirs_for(project_root).each do |dir|
-        properties_path = File.join(dir, "application.properties")
-        values.merge!(read_properties(properties_path)) if File.exists?(properties_path)
-
-        yml_path = File.join(dir, "application.yml")
-        yaml_path = File.join(dir, "application.yaml")
-        merge_yaml_path_config(values, yml_path) if File.exists?(yml_path)
-        merge_yaml_path_config(values, yaml_path) if File.exists?(yaml_path)
-      end
-
-      SpringPathConfig.new(
-        normalize_optional_path(values["server.servlet.context-path"]?),
-        normalize_optional_path(values["spring.webflux.base-path"]?)
-      )
-    end
-
-    private def merge_yaml_path_config(values : Hash(String, String), path : String)
-      document = YAML.parse(read_file_content(path))
-      if value = yaml_string_value(document, "server", "servlet", "context-path")
-        values["server.servlet.context-path"] = value
-      end
-      if value = yaml_string_value(document, "spring", "webflux", "base-path")
-        values["spring.webflux.base-path"] = value
-      end
-    rescue
-      # Ignore unreadable or malformed YAML.
-    end
-
-    private def yaml_string_value(document : YAML::Any, *keys : String) : String?
-      value = document
-      keys.each do |key|
-        value = value[key]
-      end
-      value.as_s?
-    rescue
-      nil
     end
 
     private def graphql_paths_for(file_list : Array(String), path_configs : Hash(String, SpringPathConfig)) : Hash(String, String)
       paths = Hash(String, String).new
       roots = Set(String).new
       file_list.each do |path|
-        next unless path.ends_with?(".#{KOTLIN_EXTENSION}") && File.exists?(path)
-        next if KotlinEngine.test_path?(base_relative_path(path))
         roots << project_root_for(path)
       end
 
@@ -578,7 +696,7 @@ module Analyzer::Kotlin
         begin
           read_file_content(properties_path).each_line do |line|
             if match = line.match(/^\s*spring\.graphql\.path\s*=\s*(\S+)/)
-              return normalize_graphql_path(match[1])
+              return Noir::URLPath.normalize(match[1].strip, empty: "/graphql")
             end
           end
         rescue
@@ -596,18 +714,12 @@ module Analyzer::Kotlin
           graphql = spring["graphql"]
           next unless graphql
           configured_path = graphql["path"]
-          return normalize_graphql_path(configured_path.as_s) if configured_path
+          return Noir::URLPath.normalize(configured_path.as_s.strip, empty: "/graphql") if configured_path
         rescue
         end
       end
 
       nil
-    end
-
-    private def normalize_graphql_path(path : String) : String
-      value = path.strip
-      value = "/graphql" if value.empty?
-      value.starts_with?("/") ? value : "/#{value}"
     end
 
     private def graphql_params(route : Noir::TreeSitterKotlinRouteExtractor::GraphqlRoute,
@@ -684,7 +796,8 @@ module Analyzer::Kotlin
                                     interface_route_index : SpringInterfaceRouteIndex,
                                     method_index : SpringMethodIndex,
                                     stomp_application_prefixes : Array(String),
-                                    graphql_path : String)
+                                    graphql_path : String,
+                                    spring_properties : Hash(String, String))
       include_callee = callees_needed?
       content = read_file_content(path)
       return unless kotlin_spring_route_candidate_file?(content)
@@ -703,17 +816,21 @@ module Analyzer::Kotlin
 
         project_root = project_root_for(path)
         webflux_base_path = (path_configs[project_root]? || SpringPathConfig.new).web_base_path
+        file_meta_mappings = meta_mappings_for(content)
 
         routes = Noir::TreeSitterKotlinRouteExtractor.extract_routes_from(
-          root, content, string_constants, local_string_constants
+          root, content, string_constants, local_string_constants,
+          spring6_module?(project_root) ? spring_inert_annotations(path) : nil, file_meta_mappings,
+          ->(name : String) { name_used_in_other_source?(name, path) }
         )
         implementations = Noir::TreeSitterKotlinRouteExtractor.extract_controller_interface_implementations_from(
-          root, content, string_constants, local_string_constants
+          root, content, string_constants, local_string_constants, file_meta_mappings
         )
         stomp_routes =
           if stomp_route_file?(content)
             Noir::TreeSitterKotlinRouteExtractor.extract_stomp_routes_from(
-              root, content, string_constants, local_string_constants, stomp_application_prefixes
+              root, content, string_constants, local_string_constants, stomp_application_prefixes,
+              spring_inert_annotations(path)
             )
           else
             [] of SpringRoute
@@ -728,7 +845,8 @@ module Analyzer::Kotlin
           end
         next if routes.empty? && implementations.empty? && stomp_routes.empty? && graphql_routes.empty?
 
-        dto_index = dto_builder.build_for_with_root(path, content, root)
+        index_spring_annotations(root, content, path)
+        dto_index = with_jackson_defaults(dto_builder.build_for_with_root(path, content, root), path)
         method_nodes = Noir::TreeSitterKotlinParameterExtractor.index_functions_from(root, content)
         file_callees = Noir::KotlinCalleeExtractor::FileCallees.new(root, content, path)
 
@@ -739,17 +857,18 @@ module Analyzer::Kotlin
           parameters =
             if method
               Noir::TreeSitterKotlinParameterExtractor.extract_method_parameters_from_method(
-                method, content, "POST", "json", dto_index, string_constants, local_string_constants || Hash(String, String).new
+                method, content, "POST", "json", dto_index, string_constants, local_string_constants || Hash(String, String).new,
+                resolver_injected_annotations(path), resolver_injected_types(path)
               )
             else
               [] of Param
             end
-          endpoint = Endpoint.new(route_path, route.verb, parameters, Details.new(PathInfo.new(path, line)))
+          endpoint = spring_endpoint(spring_properties, route_path, route.verb, parameters, Details.new(@annotations.bind(PathInfo.new(path, line), route.method_name)))
           endpoint.protocol = "ws"
           route.messaging_destinations.each do |destination|
             endpoint.add_tag(Tag.new("stomp-send-to", destination, "kotlin_spring_stomp_analyzer"))
           end
-          attach_method_security_tags(endpoint, method, content)
+          attach_method_security_tags(endpoint, method, content, path)
 
           if include_callee && !(route.class_name.empty? || route.method_name.empty?)
             before_callee_count = endpoint.callees.size
@@ -763,7 +882,7 @@ module Analyzer::Kotlin
             end
           end
           if include_callee && route.verb == "GET" && route.class_name.empty? && route.method_name.empty?
-            push_spring_callee(endpoint, "StompEndpointRegistry.addEndpoint", path, line)
+            push_spring_callee(endpoint, route.handler_reference || "StompEndpointRegistry.addEndpoint", path, line)
           end
 
           @result << endpoint
@@ -772,12 +891,13 @@ module Analyzer::Kotlin
         graphql_routes.each do |route|
           params = graphql_params(route, dto_index)
           line = route.line + 1
-          endpoint = Endpoint.new("#{graphql_path}##{route.root_kind}.#{route.field_name}", "POST", params, Details.new(PathInfo.new(path, line)))
+          endpoint = Endpoint.new("#{graphql_path}##{route.root_kind}.#{route.field_name}", "POST", params, Details.new(@annotations.bind(PathInfo.new(path, line), route.method_name)))
+          endpoint.mark_resolution("prefix") if graphql_path.includes?("${")
           endpoint.protocol = "ws" if route.root_kind == "Subscription"
           endpoint.add_tag(Tag.new("graphql", "#{route.root_kind}.#{route.field_name}", "kotlin_spring_graphql_analyzer"))
           endpoint.add_tag(Tag.new("graphql-root", route.root_kind, "kotlin_spring_graphql_analyzer"))
           method = route_method_node(method_nodes, route.class_name, route.method_name, route.line)
-          attach_method_security_tags(endpoint, method, content)
+          attach_method_security_tags(endpoint, method, content, path)
 
           if include_callee && !(route.class_name.empty? || route.method_name.empty?)
             before_callee_count = endpoint.callees.size
@@ -826,12 +946,14 @@ module Analyzer::Kotlin
           parameters =
             if method
               Noir::TreeSitterKotlinParameterExtractor.extract_method_parameters_from_method(
-                method, content, format_verb, parameter_format, dto_index, string_constants, local_string_constants || Hash(String, String).new
+                method, content, format_verb, parameter_format, dto_index, string_constants, local_string_constants || Hash(String, String).new,
+                resolver_injected_annotations(path), resolver_injected_types(path)
               )
             else
               Noir::TreeSitterKotlinParameterExtractor.extract_method_parameters_from(
                 root, content, route.class_name, route.method_name, format_verb, parameter_format, dto_index,
-                string_constants, local_string_constants || Hash(String, String).new
+                string_constants, local_string_constants || Hash(String, String).new, resolver_injected_annotations(path),
+                resolver_injected_types(path)
               )
             end
           if route.handler_reference && method
@@ -845,15 +967,16 @@ module Analyzer::Kotlin
           base_path = webflux_base_path
 
           line = route.line + 1
-          details = Details.new(PathInfo.new(path, line))
-          endpoint = Endpoint.new(Noir::URLPath.join_rooted(base_path, route.path), route.verb, parameters, details)
+          details = Details.new(@annotations.bind(PathInfo.new(path, line), route.method_name, offset: route.declaration_byte))
+          endpoint = spring_endpoint(spring_properties, Noir::URLPath.join_rooted(base_path, route.path), route.verb, parameters, details)
+          endpoint.mark_resolution("prefix") if route.prefix_unresolved?
           endpoint.handler = jvm_route_handler(route, path)
           if method
             endpoint.route_conditions = Noir::TreeSitterKotlinParameterExtractor.extract_route_conditions_from_method(
               method, content, format_verb, string_constants, local_string_constants || Hash(String, String).new
             )
           end
-          attach_method_security_tags(endpoint, method, content)
+          attach_method_security_tags(endpoint, method, content, path)
 
           # Functional router method references can point at a handler
           # class in another file; those are resolved below when callee /
@@ -923,7 +1046,8 @@ module Analyzer::Kotlin
           interface_path = pairs.first[1].path
 
           Noir::TreeSitter.parse_kotlin(interface_source) do |interface_root|
-            interface_dto_index = dto_builder.build_for_with_root(interface_path, interface_source, interface_root)
+            index_spring_annotations(interface_root, interface_source, interface_path)
+            interface_dto_index = with_jackson_defaults(dto_builder.build_for_with_root(interface_path, interface_source, interface_root), interface_path)
 
             pairs.each do |implementation, entry|
               entry_route = entry.route
@@ -935,7 +1059,8 @@ module Analyzer::Kotlin
               parameters = Noir::TreeSitterKotlinParameterExtractor.extract_method_parameters_from(
                 interface_root, interface_source, entry_route.class_name, entry_route.method_name,
                 entry_route.verb, parameter_format, interface_dto_index,
-                string_constants, local_string_constants || Hash(String, String).new
+                string_constants, local_string_constants || Hash(String, String).new, resolver_injected_annotations(interface_path),
+                resolver_injected_types(interface_path)
               )
 
               base_path = webflux_base_path
@@ -943,13 +1068,19 @@ module Analyzer::Kotlin
                 base_path = base_path[..-2]
               end
 
-              details = Details.new(PathInfo.new(entry.path, entry_route.line + 1))
-              details.add_path(PathInfo.new(path, implementation.line + 1))
-              endpoint = Endpoint.new(Noir::URLPath.join_rooted(base_path, inherited_path), entry_route.verb, parameters, details)
-              impl_function = method_nodes["#{implementation.class_name}##{entry_route.method_name}"]?
-              attach_method_security_tags(endpoint, impl_function, content)
+              implementation_location = PathInfo.new(path, implementation.line + 1)
+              declaration = @annotations.bind(PathInfo.new(entry.path, entry_route.line + 1), entry_route.method_name, implementation_location, entry_route.declaration_byte)
+              implementation_location.route_evidence = declaration.route_evidence
+              details = Details.new(declaration)
+              details.add_path(implementation_location)
+              endpoint = spring_endpoint(spring_properties, Noir::URLPath.join_rooted(base_path, inherited_path), entry_route.verb, parameters, details)
+              endpoint.mark_resolution("prefix") if entry_route.prefix_unresolved? || implementation.prefix_unresolved?
+              method_key = "#{implementation.class_name}##{entry_route.method_name}"
+              impl_function = method_nodes[method_key]?
+              attach_method_security_tags(endpoint, impl_function, content, path)
               # The body lives on the `override fun`, not the interface function.
               if impl_function && (impl_row = Noir::TreeSitterKotlinRouteExtractor.function_name_row(impl_function))
+                endpoint.mark_resolution("handler", Endpoint::RESOLUTION_HEURISTIC) if method_nodes.any? { |key, _| key.starts_with?("#{method_key}@") }
                 endpoint.handler = Handler.new("#{implementation.class_name}.#{entry_route.method_name}", path, impl_row + 1)
               end
 
@@ -1007,29 +1138,24 @@ module Analyzer::Kotlin
       "#{route.class_name}##{route.method_name}@#{row}"
     end
 
-    private def attach_method_security_tags(endpoint : Endpoint, method : LibTreeSitter::TSNode?, source : String)
+    # Preserve the analyzer's method-only tags (also used without -T) and
+    # their display order. Use the same declaration data as the auth tagger.
+    private def attach_method_security_tags(endpoint : Endpoint, method : LibTreeSitter::TSNode?, source : String, path : String)
       return unless method
-
-      annotations = spring_security_annotations(method, source)
-      return if annotations.empty?
-
-      endpoint.add_tag(Tag.new("auth", "Protected by #{annotations.join("; ")}", "kotlin_spring_security_analyzer"))
-    end
-
-    private def spring_security_annotations(method : LibTreeSitter::TSNode, source : String) : Array(String)
-      text = Noir::TreeSitter.node_text(method, source)
-      annotations = [] of String
-
-      text.scan(/@(PreAuthorize|PostAuthorize)\s*\(\s*"([^"]*)"\s*\)/m) do |match|
-        annotations << "@#{match[1]}(#{match[2]})"
+      annotations = @annotations.direct_annotations(path, method) || Noir::TreeSitterKotlinRouteExtractor.declaration_annotations(method, source, path)
+      expressions = [] of String
+      roles = [] of String
+      annotations.each do |ann|
+        value = ann.argument.try(&.strip) || next
+        case name = ann.name.split('.').last
+        when "PreAuthorize", "PostAuthorize"
+          expressions << "@#{name}(#{value[1...-1]})" if value.starts_with?('"') && value.ends_with?('"')
+        when "Secured", "RolesAllowed"
+          roles << "@#{name}(#{value.gsub(/\s+/, " ")})"
+        end
       end
-
-      text.scan(/@(Secured|RolesAllowed)\s*\(([^)]*)\)/m) do |match|
-        value = match[2].gsub(/\s+/, " ").strip
-        annotations << "@#{match[1]}(#{value})"
-      end
-
-      annotations.uniq
+      descriptions = (expressions + roles).uniq!
+      endpoint.add_tag(Tag.new("auth", "Protected by #{descriptions.join("; ")}", "kotlin_spring_security_analyzer")) unless descriptions.empty?
     end
 
     private def attach_cross_file_handler_details(endpoint : Endpoint,
@@ -1050,12 +1176,15 @@ module Analyzer::Kotlin
       return unless entries.size == 1
 
       entry = entries.first
-      endpoint.details.add_path(PathInfo.new(entry.path, entry.line))
+      location = PathInfo.new(entry.path, entry.line)
+      endpoint.details.add_path(location)
 
       Noir::TreeSitter.parse_kotlin(entry.source) do |handler_root|
-        handler_dto_index = dto_builder.build_for_with_root(entry.path, entry.source, handler_root)
+        handler_dto_index = with_jackson_defaults(dto_builder.build_for_with_root(entry.path, entry.source, handler_root), entry.path)
         method_nodes = Noir::TreeSitterKotlinParameterExtractor.index_functions_from(handler_root, entry.source)
         if method = method_nodes["#{entry.class_name}##{entry.method_name}"]?
+          index_spring_annotations(handler_root, entry.source, entry.path)
+          endpoint.details.code_paths[-1] = @annotations.bind(location, entry.method_name, offset: LibTreeSitter.ts_node_start_byte(method))
           Noir::TreeSitterKotlinParameterExtractor.extract_server_request_parameters_from_method(
             method, entry.source, verb, parameter_format, handler_dto_index
           ).each do |param|

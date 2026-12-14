@@ -50,6 +50,62 @@ describe Noir::TreeSitterKotlinParameterExtractor do
       ])
     end
 
+    it "binds a multipart file as form even when @RequestParam names it" do
+      source = <<-KT
+        @RestController
+        class C {
+            @PostMapping(value = ["/x"], consumes = [MediaType.MULTIPART_FORM_DATA_VALUE])
+            fun upload(
+                @RequestParam("file") file: MultipartFile,
+                @RequestParam("selected") selected: Boolean = true,
+                @RequestParam files: List<MultipartFile>?,
+                @RequestParam("part") part: jakarta.servlet.http.Part,
+                note: String,
+            ) {}
+
+            @GetMapping("/y")
+            fun list(@RequestParam("partition") partition: PartitionKey, @RequestParam("q") q: String) {}
+        }
+        KT
+
+      params = extract(source, "C", "upload", "POST")
+      params.map { |p| {p.name, p.param_type} }.should eq([
+        {"file", "form"},
+        {"selected", "query"},
+        {"files", "form"},
+        {"part", "form"},
+        {"note", "query"},
+      ])
+      extract(source, "C", "list", "GET").map { |p| {p.name, p.param_type} }.should eq([
+        {"partition", "query"},
+        {"q", "query"},
+      ])
+    end
+
+    it "keeps a project DTO named Part out of multipart binding" do
+      source = <<-KT
+        @RestController
+        class C {
+            @PostMapping("/parts")
+            fun create(@RequestBody part: Part) {}
+
+            @PostMapping("/parts/form")
+            fun form(part: Part) {}
+
+            @PostMapping("/upload")
+            fun upload(@RequestParam("p") p: jakarta.servlet.http.Part, @RequestParam("f") f: MultipartFile) {}
+        }
+        KT
+      fields = {
+        "Part" => [Noir::TreeSitterKotlinParameterExtractor::FieldInfo.new("name", "public", true, "")],
+      }
+
+      extract(source, "C", "create", "POST", fields: fields).map { |p| {p.name, p.param_type} }.should eq([{"name", "json"}])
+      extract(source, "C", "form", "POST", fields: fields).map { |p| {p.name, p.param_type} }.should eq([{"name", "form"}])
+      extract(source, "C", "form", "GET", fields: fields).map { |p| {p.name, p.param_type} }.should eq([{"name", "query"}])
+      extract(source, "C", "upload", "POST", fields: fields).map { |p| {p.name, p.param_type} }.should eq([{"p", "form"}, {"f", "form"}])
+    end
+
     it "resolves Kotlin constants in explicit request parameter names" do
       source = <<-KT
         @RestController
@@ -179,8 +235,9 @@ describe Noir::TreeSitterKotlinParameterExtractor do
         }
         KT
 
+      # Next to a JSON body, an implicitly bound `plain` can only be query (#3271).
       extract(source, "C", "d", "POST").map { |p| {p.name, p.param_type} }.should eq([
-        {"plain", "form"}, {"body", "json"},
+        {"plain", "query"}, {"body", "json"},
       ])
       extract(source, "C", "h", "POST").map { |p| {p.name, p.param_type} }.should eq([
         {"X-T", "header"}, {"sid", "cookie"}, {"plain", "form"},
@@ -287,6 +344,49 @@ describe Noir::TreeSitterKotlinParameterExtractor do
         {"body", "json"},
         {"slug", "json"},
       ])
+    end
+
+    it "resolves a qualified nested DTO type to the nested class, not the outer one" do
+      source = <<-KT
+        package com.example
+
+        @RestController
+        class OrderController(private val orderService: OrderService) {
+            data class CreateRequest(val itemId: Long, val quantity: Int)
+        }
+
+        class PaymentController {
+            data class CreateRequest(val cardNo: String)
+        }
+
+        class DemoController {
+            @PostMapping("/orders")
+            fun create(@RequestBody req: OrderController.CreateRequest): String = ""
+            @GetMapping("/orders")
+            fun search(req: OrderController.CreateRequest?): String = ""
+            @PostMapping("/orders/full")
+            fun full(@RequestBody req: com.example.OrderController.CreateRequest): String = ""
+        }
+        KT
+
+      fields = Noir::TreeSitterKotlinParameterExtractor.extract_class_fields(source)
+      extract(source, "DemoController", "create", "POST", fields: fields)
+        .map { |p| {p.name, p.param_type} }.should eq([{"itemId", "json"}, {"quantity", "json"}])
+      extract(source, "DemoController", "search", "GET", fields: fields)
+        .map { |p| {p.name, p.param_type} }.should eq([{"itemId", "query"}, {"quantity", "query"}])
+      # A package-qualified name resolves by its longest known suffix, not
+      # the simple name another nested class shares.
+      extract(source, "DemoController", "full", "POST", fields: fields)
+        .map { |p| {p.name, p.param_type} }.should eq([{"itemId", "json"}, {"quantity", "json"}])
+
+      # A resolver that supplies the nested type (`== OrderController.CreateRequest::class.java`)
+      # is recorded by its simple name; the qualified parameter still matches it.
+      Noir::TreeSitter.parse_kotlin(source) do |root|
+        Noir::TreeSitterKotlinParameterExtractor.extract_method_parameters_from(
+          root, source, "DemoController", "search", "GET", nil, fields,
+          injected_types: Set{"CreateRequest"}
+        ).should be_empty
+      end
     end
 
     it "names JSON body fields by @JsonProperty" do
@@ -695,12 +795,13 @@ describe Noir::TreeSitterKotlinParameterExtractor do
         }
         KT
       # The analyzer passes consumes-only (nil here); the POST verb default
-      # is applied per-parameter, so @RequestBody is json and the
-      # un-annotated command object is form.
+      # is applied per-parameter, so @RequestBody is json. The un-annotated
+      # command object binds from request values, which next to a JSON body
+      # can only be the query string (#3271).
       params = extract(source, "C", "create", "POST", parameter_format: nil, fields: fields)
       params.map { |p| {p.name, p.param_type} }.should eq([
         {"a", "json"},
-        {"b", "form"},
+        {"b", "query"},
       ])
     end
 
@@ -758,6 +859,94 @@ describe Noir::TreeSitterKotlinParameterExtractor do
         {"q", "query"},
       ])
     end
+
+    it "indexes methods of a controller parsed as an infix expression after a one-line class" do
+      # tree-sitter-kotlin reads `@RequestMapping("/r") class Api { ... }`
+      # after a one-line class as prefix_expression(annotation,
+      # infix_expression(class, Api, lambda_literal)), but only when the
+      # file ends in a newline, as a source file does.
+      source = <<-KT
+        package com.example
+
+        class Other { var z: String? = null }
+
+        @RestController
+        @RequestMapping("/r")
+        class Api {
+            @GetMapping("/a") fun a(q: String?) = ""
+        }
+
+        KT
+
+      params = [] of Param
+      Noir::TreeSitter.parse_kotlin(source) do |root|
+        # The shape under test: no `class_declaration` for `Api` at all.
+        top_level = [] of String
+        Noir::TreeSitter.each_named_child(root) { |child| top_level << Noir::TreeSitter.node_type(child) }
+        top_level.should eq(["package_header", "class_declaration", "annotation", "prefix_expression"])
+
+        method = Noir::TreeSitterKotlinParameterExtractor.index_functions_from(root, source)["Api#a"]
+        params = Noir::TreeSitterKotlinParameterExtractor.extract_method_parameters_from_method(
+          method, source, "GET", nil, {} of String => Array(Noir::TreeSitterKotlinParameterExtractor::FieldInfo)
+        )
+      end
+
+      params.map { |p| {p.name, p.param_type} }.should eq([{"q", "query"}])
+    end
+
+    it "skips Spring Data paging-typed fields of a command object" do
+      dto = <<-KT
+        class SearchCmd {
+            var keyword: String? = null
+            var pageable: Pageable? = null
+            var sort: org.springframework.data.domain.Sort? = null
+            var request: PageRequest? = null
+        }
+        KT
+      source = <<-KT
+        @RestController
+        class C {
+            @GetMapping("/search")
+            fun search(cmd: SearchCmd): String = ""
+        }
+        KT
+
+      fields = Noir::TreeSitterKotlinParameterExtractor.extract_class_fields(dto)
+      params = extract(source, "C", "search", "GET", nil, fields)
+      params.map { |p| {p.name, p.param_type} }.should eq([{"keyword", "query"}])
+    end
+  end
+
+  describe "#extract_route_conditions_from_method" do
+    it "keeps presence, empty-value, negated and != conditions apart" do
+      source = <<-KT
+        class C {
+            @GetMapping("/x", params = ["a", "b="])
+            fun one(): String = ""
+            @GetMapping("/x", params = ["a=", "b"])
+            fun two(): String = ""
+            @GetMapping("/y", params = ["a", "!b"], headers = ["!X-Mode"])
+            fun three(): String = ""
+            @GetMapping("/z", params = ["c=1", "d!=2"])
+            fun four(): String = ""
+        }
+        KT
+
+      conditions = Hash(String, Array(String)).new
+      Noir::TreeSitter.parse_kotlin(source) do |root|
+        Noir::TreeSitterKotlinParameterExtractor.index_functions_from(root, source).each do |key, method|
+          conditions[key] = Noir::TreeSitterKotlinParameterExtractor.extract_route_conditions_from_method(method, source, "GET")
+            .map { |p| "#{p.param_type}:#{p.name}=#{p.value}" }
+        end
+      end
+
+      # Spring tells `b` (present) from `b=` (present and empty), and `!b`
+      # (absent) from no condition; each is a separate handler.
+      conditions["C#one"].should eq(["query:a=", "query:b=="])
+      conditions["C#two"].should eq(["query:a==", "query:b="])
+      conditions["C#three"].should eq(["query:a=", "query:!b=", "header:!X-Mode="])
+      conditions["C#four"].should eq(["query:c=1", "query:d!=2="])
+    end
   end
 
   describe "#extract_consumes_from" do
@@ -793,6 +982,53 @@ describe Noir::TreeSitterKotlinParameterExtractor do
   end
 
   describe "#extract_class_fields" do
+    it "skips private and protected body properties unless @JsonProperty names them" do
+      source = <<-KT
+        class SettingsUpdateDto(private val token: String) {
+          private val isSet = mutableMapOf<String, Boolean>()
+          protected var internalState: Int = 0
+          @JsonProperty("wire_name") private var hidden: String? = null
+          internal var shared: Boolean? = null
+          var deleteEmptyCollections: Boolean? = null
+        }
+        KT
+      fields = Noir::TreeSitterKotlinParameterExtractor.extract_class_fields(source)
+      fields["SettingsUpdateDto"].map(&.name).should eq(["token", "hidden", "shared", "deleteEmptyCollections"])
+    end
+
+    it "keeps private properties any @JsonProperty marks or @JsonAutoDetect opts in" do
+      source = <<-KT
+        class Dto {
+          var pub: String? = null
+          @JsonProperty private var annotatedNoName: String? = null
+          @JsonProperty(required = true) private var annotatedRequired: String? = null
+          @field:JsonProperty("fieldNamed") private var fieldNamedRaw: String? = null
+          @get:JsonProperty("getterNamed") private var getterNamedRaw: String? = null
+          private var hiddenPriv: String? = null
+          protected var hiddenProt: String? = null
+          internal var internalOne: String? = null
+        }
+
+        @JsonAutoDetect(fieldVisibility = JsonAutoDetect.Visibility.ANY)
+        class AutoDto {
+          private var autoField: String? = null
+          var autoPub: String? = null
+          class Inner {
+            private var innerPriv: String? = null
+          }
+        }
+
+        data class CtorDto(private val ctorPriv: String, val ctorPub: String) {
+          private val isSet = mutableMapOf<String, Boolean>()
+        }
+        KT
+      fields = Noir::TreeSitterKotlinParameterExtractor.extract_class_fields(source)
+      fields["Dto"].map(&.name).should eq(["pub", "annotatedNoName", "annotatedRequired", "fieldNamedRaw", "getterNamedRaw", "internalOne"])
+      fields["AutoDto"].map(&.name).should eq(["autoField", "autoPub"])
+      fields.fetch("Inner", [] of Noir::TreeSitterKotlinParameterExtractor::FieldInfo).map(&.name).should be_empty
+      fields["CtorDto"].map(&.name).should eq(["ctorPriv", "ctorPub"])
+    end
+
     it "collects primary constructor properties as fields" do
       source = <<-KT
         data class Article(var title: String, var body: String = "todo")
@@ -877,6 +1113,45 @@ describe Noir::TreeSitterKotlinParameterExtractor do
       # `id` is a stored field; `isNew` (sibling getter) and
       # `inlineComputed` (inline getter) are derived, not bindable.
       fields["BaseEntity"].map(&.name).should eq(["id"])
+    end
+
+    it "drops the keys a class-level @JsonIgnoreProperties names, unless allowSetters keeps them" do
+      source = <<-KT
+        @JsonIgnoreProperties(value = ["secret"], ignoreUnknown = true)
+        data class ItemDto(
+            val name: String,
+            val secret: String? = null,
+        )
+
+        @JsonIgnoreProperties("internalNote")
+        class OrderDto {
+            var title: String? = null
+            var internalNote: String? = null
+        }
+
+        @JsonIgnoreProperties(value = ["password"], allowSetters = true)
+        class SignupDto {
+            var user: String? = null
+            var password: String? = null
+        }
+        KT
+      fields = Noir::TreeSitterKotlinParameterExtractor.extract_class_fields(source)
+      fields["ItemDto"].select(&.json_ignored?).map(&.name).should eq(["secret"])
+      fields["OrderDto"].select(&.json_ignored?).map(&.name).should eq(["internalNote"])
+      fields["SignupDto"].select(&.json_ignored?).map(&.name).should eq([] of String)
+
+      # Jackson only: form/query binding (`WebDataBinder`) still binds the key.
+      controller = <<-KT
+        @RestController
+        class C {
+            @PostMapping("/orders")
+            fun create(@RequestBody body: OrderDto): String = ""
+            @GetMapping("/orders")
+            fun search(cmd: OrderDto): String = ""
+        }
+        KT
+      extract(controller, "C", "create", "POST", nil, fields).map(&.name).should eq(["title"])
+      extract(controller, "C", "search", "GET", nil, fields).map(&.name).should eq(["title", "internalNote"])
     end
   end
 

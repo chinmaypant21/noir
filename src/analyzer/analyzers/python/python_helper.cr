@@ -1,3 +1,4 @@
+require "../../../utils/line_comment"
 # `Analyzer` must be the class before this file opens it as a namespace.
 require "../../../models/analyzer"
 
@@ -10,41 +11,18 @@ module Analyzer::Python
 
     # Collapse repeated slashes and ensure a single leading slash.
     def normalize_path(path : ::String) : ::String
-      normalized = path.gsub(/\/+/, "/")
-      normalized = "/#{normalized}" unless normalized.starts_with?("/")
-      normalized
+      Noir::URLPath.normalize(path, collapse: true)
     end
 
     # `line` up to its first `#` outside a single-line quoted string.
     # Per-line like `python_delimiter_delta`: a line inside a multi-line
     # triple-quoted string is not recognised as such.
     def strip_python_comment(line : ::String) : ::String
-      return line unless line.includes?('#')
-      in_quote : Char? = nil
-      escaped = false
-      line.each_char_with_index do |ch, index|
-        if in_quote
-          if escaped
-            escaped = false
-          elsif ch == '\\'
-            escaped = true
-          elsif ch == in_quote
-            in_quote = nil
-          end
-        elsif ch == '\'' || ch == '"'
-          in_quote = ch
-        elsif ch == '#'
-          return line[0, index]
-        end
-      end
-      line
+      Noir::LineComment.strip(line, '#')
     end
 
     def normalized_join(prefix : ::String, path : ::String) : ::String
-      return normalize_path(path) if prefix.empty?
-      return normalize_path(prefix) if path.empty?
-
-      normalize_path("#{prefix}/#{path}")
+      Noir::URLPath.join(prefix, path, :collapsed)
     end
 
     # For each line, whether its first character sits inside a
@@ -108,9 +86,38 @@ module Analyzer::Python
       flags
     end
 
+    PYTHON_STRING_PIECE_RE = /\A\s*[rf]?(?:'([^']*)'|"([^"]*)")/
+
+    # The leading string literal of `expression`, with Python's implicit
+    # concatenation joined (`r"^a/" r"b/"` is one pattern) and a
+    # parenthesised group of literals unwrapped (`(r"^a/" r"b/")`).
     def extract_python_string(expression : ::String) : ::String?
-      string_match = expression.strip.match(/^[rf]?['"]([^'"]*)['"]/)
-      string_match ? string_match[1] : nil
+      python_string_with_status(expression)[0]
+    end
+
+    def python_string_with_status(expression : ::String) : Tuple(::String?, Bool)
+      rest = expression.strip
+      interpolated = false
+      parens = 0
+      while rest.starts_with?('(')
+        rest = rest[1..].lstrip
+        parens += 1
+      end
+      value = nil
+      while piece = rest.match(PYTHON_STRING_PIECE_RE)
+        interpolated ||= piece[0].lstrip.starts_with?('f') && piece[0].matches?(/(?<!\{)\{(?!\{)/)
+        value = "#{value}#{piece[1]? || piece[2]}"
+        rest = rest[piece[0].size..]
+      end
+      return {nil, false} unless value
+      # Every opened `(` must close right after the literals; anything else
+      # (`("a", b)`, `("a" % x)`) is not a plain string.
+      parens.times do
+        rest = rest.lstrip
+        return {nil, false} unless rest.starts_with?(')')
+        rest = rest[1..]
+      end
+      {value, interpolated || !rest.blank?}
     end
 
     # `alias=` renames a parameter on the wire. Every Pydantic-backed Python

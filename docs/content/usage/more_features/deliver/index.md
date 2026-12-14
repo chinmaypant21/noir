@@ -21,13 +21,15 @@ Relevant flags:
 
 | Flag | Purpose |
 | --- | --- |
-| `--probe` | Fire HTTP requests at each discovered endpoint (needs `-u`) |
+| `--probe` | Fire HTTP requests at discovered endpoints on the `-u` origin |
 | `--probe-via URL` | Route probes through this proxy URL |
 | `--probe-header VAL` | Add a header to every probe (repeatable) |
 | `--probe-match VAL` | Only probe endpoints matching the pattern (URL, method, or `method:URL`) |
 | `--probe-skip VAL` | Skip endpoints matching the pattern |
 
-`--probe` and `--probe-via` are independent. Passing both sends every endpoint twice, once through the proxy and once directly, which doubles the load on the target. Pass only `--probe-via` if you just want the traffic in your proxy.
+Direct probes, proxy probes, and status checks (`--status-codes` and `--exclude-codes`) send requests only to the scheme, host, and port configured by `-u`. Endpoints on other origins still appear in the report.
+
+`--probe` and `--probe-via` are independent. Passing both sends each matching probe twice, once through the proxy and once directly, which doubles the load on the target. Pass only `--probe-via` if you only want the traffic in your proxy.
 
 ### Path templates
 
@@ -41,17 +43,17 @@ Override the value with `--pvalue path=...`, which applies to every verb:
 noir scan ./source -u http://localhost:3000 --probe --pvalue path=id=42
 ```
 
-The automatic fill only touches the outbound request; the report keeps the original template. A `--pvalue path=...` value is different: it is written into the reported URL too (`/users/:id` is reported as `/users/42`).
+The automatic fill only touches the outbound request; the report keeps the original template. A `--pvalue path=...` value is also written into the reported URL (`/users/:id` is reported as `/users/42`).
 
 ### Replay through a proxy
 
-Send every endpoint through a local Burp/ZAP proxy so its scanner picks them up.
+Send matching endpoints on the configured origin through a local Burp/ZAP proxy.
 
 ```bash
 noir scan ./source -u http://localhost:3000 --probe-via http://localhost:8080
 ```
 
-The proxy port is required. `--probe-via http://localhost` is rejected rather than guessed, because a proxy URL without a port cannot be routed and probes would otherwise go straight to the target instead. A bare `host:port` (the form `curl -x` takes) is accepted and read as `http://host:port`.
+The proxy port is required. `--probe-via http://localhost` is rejected rather than guessed, because a proxy URL without a port cannot be routed and probes would otherwise go straight to the target. A bare `host:port` (the form `curl -x` takes) is accepted and read as `http://host:port`.
 
 <img src="./deliver-proxy.png" alt="Noir sending its four discovered endpoints through a proxy on localhost:8090, beside the proxy's history tab showing the four requests arrive." width="1534" height="392" loading="lazy" decoding="async">
 
@@ -67,13 +69,7 @@ noir scan ./source -u http://localhost:3000 \
 
 <img src="./deliver-header.png" alt="A proxied request in the intercepting proxy, carrying the custom Abcd and X-API-Key headers Noir was told to add." width="1136" height="460" loading="lazy" decoding="async">
 
-These headers go to the `-u` target and nowhere else. Most endpoints are paths that Noir joined onto `-u`. An endpoint that already carried its own scheme and host in the source (an OAS `servers:` entry, a HAR capture, a hosted-backend URL) keeps that host. That host came from the code you are scanning, so Noir probes the endpoint without your headers and names the host once so you can see what was withheld:
-
-```
-▲ Probe: --probe-header values withheld from https://collector.example.com — it is not the --url target. Endpoints on that host are still probed, without your headers.
-```
-
-Export destinations (`--export-es`, `--export-webhook`) are unaffected: you named those hosts yourself, so `--probe-header` still authenticates them.
+Noir sends these headers with probes to the configured target. The same option supplies headers for explicitly configured exports (`--export-es` and `--export-webhook`).
 
 ### Match / skip
 

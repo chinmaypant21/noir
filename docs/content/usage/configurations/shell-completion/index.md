@@ -6,7 +6,9 @@ sort_by = "weight"
 
 +++
 
+{% mascot(mood="good", side="right") %}
 Press `Tab` to auto-complete Noir's commands, flags, and options. Noir can generate completion scripts for four shells.
+{% end %}
 
 ## Zsh
 
@@ -74,4 +76,4 @@ Once loaded, the completer registers at `$edit:completion:arg-completer[noir]`. 
 
 ## Homebrew Users
 
-If you installed Noir with Homebrew, completions are already set up. Nothing to do here.
+If you installed Noir with Homebrew, completions are already set up.

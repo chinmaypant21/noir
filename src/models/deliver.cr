@@ -4,6 +4,7 @@ require "../ext/crest_origin_form"
 require "openssl"
 require "wait_group"
 require "./logger"
+require "./endpoint"
 require "./skipped_files"
 require "../utils/utils"
 require "../utils/http_symbols"
@@ -17,13 +18,8 @@ class Deliver
   getter headers : Hash(String, String) = {} of String => String
   @matchers : Array(String)
   @filters : Array(String)
-  # Origin of `--url`, resolved lazily (see `target_origin`) and the set of
-  # off-target origins already warned about, so the warning fires once per
-  # host instead of once per endpoint.
-  @target_origin : String? = nil
-  @target_origin_resolved = false
-  @offhost_origins = Set(String).new
-  @offhost_mutex = Mutex.new
+  @target_authority : String?
+  @target_origin : String?
 
   # Max concurrent in-flight probe requests. Bounds the fiber/socket fan-out
   # so a large endpoint set can't exhaust file descriptors. Backed by the
@@ -74,9 +70,12 @@ class Deliver
     end
   end
 
-  def initialize(options : Hash(String, YAML::Any), @logger : NoirLogger = NoirLogger.from_options(options))
+  def initialize(options : Hash(String, YAML::Any), @logger : NoirLogger = NoirLogger.from_options(options),
+                 @skipped_probe_origins : Set(String) = Set(String).new)
     @options = options
     @proxy = options["probe_via"].to_s
+    @target_authority = http_authority(options["url"]?.to_s)
+    @target_origin = probe_origin(@target_authority)
 
     options["probe_header"].as_a.each do |set_header|
       raw = set_header.to_s
@@ -181,19 +180,26 @@ class Deliver
       # fired those paths at the `-u` target, which does not own them. They
       # stay in the catalog (export ships it as data); only the probe skips.
       next if endpoint.internal
+      requests = requestable_http_methods(endpoint.method).compact_map do |method|
+        if url = probe_url(endpoint, method)
+          {method, url}
+        end
+      end
+      next if requests.empty?
+
       # Built once per endpoint, outside the spawn: every fiber for this
       # endpoint sends the same headers and body.
       request_headers = probe_headers(endpoint)
       endpoint_hash = endpoint.params_to_hash
       is_json = !endpoint_hash["json"].empty?
       body = is_json ? endpoint_hash["json"] : endpoint_hash["form"]
-      requestable_http_methods(endpoint.method).each do |request_method|
+      requests.each do |request_method, url|
         wg.add(1)
         sem.send(nil) # acquire a slot (blocks once `concurrency_limit` are in flight)
         spawn do
           Crest::Request.execute(
             method: get_symbol(request_method),
-            url: probe_url(endpoint, request_method),
+            url: url,
             p_addr: p_addr,
             p_port: p_port,
             tls: tls,
@@ -310,6 +316,56 @@ class Deliver
   # get `1`; anything else gets a harmless string.
   NUMERIC_PATH_PARAM_RE = /\A(?:.*_)?(?:id|ids|pk|no|num|number|count|page|size|limit|offset|index|idx|version|seq|year|month|day|port)\z/i
 
+  # Check both the catalog URL and the concrete wire URL. All analyzers can
+  # produce absolute URLs from scanned files. Keep those URLs in the report,
+  # but take the authority used on the wire from the configured target.
+  protected def probe_url(endpoint : Endpoint, request_method : String) : String?
+    url = concrete_probe_url(endpoint, request_method)
+    catalog_authority = http_authority(endpoint.url)
+    wire_authority = url == endpoint.url ? catalog_authority : http_authority(url)
+    if (target = @target_origin) && (wire = wire_authority)
+      if allowed_probe_authority?(catalog_authority) &&
+         (wire == catalog_authority || allowed_probe_authority?(wire))
+        return target + url[wire.size..]
+      end
+    end
+
+    display_origin = probe_origin(wire_authority) || "(unknown origin)"
+    if @skipped_probe_origins.add?(display_origin)
+      @logger.log(NoirLogger::LogLevel::WARNING,
+        "Probe: skipping endpoints on #{display_origin} because their authority does not match a valid --url target. " \
+        "They stay in the report.", force: true)
+    end
+    nil
+  end
+
+  # Require an explicit HTTP authority and reject ambiguous separators before
+  # parsing it. A forward proxy may parse the URL differently from Crystal.
+  private def http_authority(url : String) : String?
+    url.match(%r{\Ahttps?://[^/?#\\\x00-\x20\x7f]+(?=[/?#]|\z)}i).try(&.[0])
+  end
+
+  private def probe_origin(authority : String?) : String?
+    return unless authority
+    return if authority.count('@') > 1
+    uri = URI.parse(authority)
+    host = uri.host
+    return if host.nil? || host.empty? || host.includes?('%')
+    return if host.each_char.any? { |char| char.whitespace? || char.control? }
+    return if (port = uri.port) && !(1..65535).includes?(port)
+    Noir::UrlOrigin.of(uri)
+  rescue URI::Error
+    nil
+  end
+
+  private def allowed_probe_authority?(authority : String?) : Bool
+    return false unless authority
+    # Only the operator's configured URL may carry userinfo. The authority
+    # handed to Crest is the origin, which omits userinfo.
+    return true if authority == @target_authority
+    !authority.includes?('@') && probe_origin(authority) == @target_origin
+  end
+
   # The URL to probe for this endpoint and verb. Leaves `endpoint.url`
   # untouched — the reported catalog keeps the template, which is what the
   # user wants to read; only the outbound request is concretized.
@@ -325,7 +381,7 @@ class Deliver
   # against a live record. Read-only verbs get the benefit without that risk;
   # for the rest the literal template still reaches an intercepting proxy,
   # where the user can edit and replay it deliberately.
-  protected def probe_url(endpoint : Endpoint, request_method : String) : String
+  private def concrete_probe_url(endpoint : Endpoint, request_method : String) : String
     url = wire_url(endpoint.url)
     return url unless SAFE_HTTP_METHODS.includes?(request_method.upcase)
 
@@ -464,7 +520,7 @@ class Deliver
   # fiber, so merging into it in place would race and leak one endpoint's
   # headers onto another's request.
   protected def probe_headers(endpoint : Endpoint) : Hash(String, String)
-    user_headers = user_headers_for(endpoint)
+    user_headers = @headers
     params = endpoint.params_to_hash
     discovered = params["header"]
     cookies = params["cookie"]
@@ -486,63 +542,6 @@ class Deliver
       result["Cookie"] = cookies.map { |name, value| "#{name}=#{value}" }.join("; ")
     end
     result.merge(user_headers)
-  end
-
-  # `--probe-header` values are the user's own secrets — a session cookie, a
-  # bearer token for the app they are testing. They are meant for the `-u`
-  # target and nowhere else.
-  #
-  # Most endpoints are paths that `combine_url_and_endpoints` prefixed with
-  # `-u`, so they carry the target's origin by construction. But an endpoint
-  # that already had a scheme and host in the source — an OAS `servers:`
-  # entry, a HAR capture, a hosted-backend URL in a schema-generated client —
-  # is passed through untouched by design, and the source is the tree being
-  # scanned. Attaching the token to those means a repo can name a host and
-  # have Noir hand the user's credential to it.
-  #
-  # `send_req` already refuses to follow redirects for exactly this reason
-  # ("Crest copies the request headers onto the redirected request, including
-  # a --probe-header Authorization token"); the same leak was reachable
-  # without any redirect at all. Off-origin endpoints are still probed — that
-  # part is intentional — just without the user's headers, and the dropped
-  # hosts are named once so the omission is visible rather than silent.
-  private def user_headers_for(endpoint : Endpoint) : Hash(String, String)
-    return @headers if @headers.empty?
-
-    target = target_origin
-    # No `-u` means no origin to trust or distrust: the user pointed the
-    # probe straight at whatever the catalog holds, so their headers ride
-    # along as before.
-    return @headers if target.nil?
-
-    origin = Noir::UrlOrigin.of(endpoint.url)
-    return @headers if origin.nil? || origin == target
-
-    note_offhost_header_drop(origin)
-    {} of String => String
-  end
-
-  private def target_origin : String?
-    origin = @target_origin
-    return origin unless origin.nil?
-    return if @target_origin_resolved
-
-    @target_origin_resolved = true
-    @target_origin = Noir::UrlOrigin.of(@options["url"]?.to_s)
-  end
-
-  private def note_offhost_header_drop(origin : String)
-    fresh = false
-    @offhost_mutex.synchronize do
-      unless @offhost_origins.includes?(origin)
-        @offhost_origins << origin
-        fresh = true
-      end
-    end
-    return unless fresh
-
-    @logger.warning "Probe: --probe-header values withheld from #{origin} — it is not the --url target. " \
-                    "Endpoints on that host are still probed, without your headers."
   end
 
   # Read timeouts go through accessors rather than the constants directly so

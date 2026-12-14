@@ -34,6 +34,7 @@ module Analyzer::Javascript
     analyzer_for "js_oak"
 
     def analyze
+      reset_route_recording_index
       result = [] of Endpoint
       include_callee = callees_needed?
 
@@ -49,14 +50,7 @@ module Analyzer::Javascript
             endpoint.details = Details.new(PathInfo.new(path))
           end
 
-          if endpoint.url.includes?(":")
-            endpoint.url.scan(/:(\w+)/) do |m|
-              if m.size > 0
-                param = Param.new(m[1], "", "path")
-                endpoint.push_param(param)
-              end
-            end
-          end
+          Noir::URLPath.add_params(endpoint, endpoint.url, Noir::URLPath::COLON_WORD)
           result << endpoint
         end
       rescue e
@@ -111,10 +105,10 @@ module Analyzer::Javascript
           imports[var] = resolved if resolved
         end
         content.scan(/(?:const|let|var)\s+(\w+)\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |m|
-          record_import.call(m[1], m[2]) if m.size >= 3
+          record_import.call(m[1], m[2])
         end
         content.scan(/import\s+(\w+)\s+from\s+['"]([^'"]+)['"]/) do |m|
-          record_import.call(m[1], m[2]) if m.size >= 3
+          record_import.call(m[1], m[2])
         end
 
         # Collect mount edges: parent.use('/prefix', child[.routes()]) and
@@ -128,10 +122,10 @@ module Analyzer::Javascript
         # `child`.
         edges = [] of Tuple(String, String, String)
         content.scan(/(\w+)\.use\s*\(\s*['"]([^'"]+)['"]\s*,\s*(\w+)(?:\.routes\s*\(\s*\))?/) do |m|
-          edges << {m[1], m[2], m[3]} if m.size >= 4
+          edges << {m[1], m[2], m[3]}
         end
         content.scan(/(\w+)\.use\s*\(\s*(\w+)(?:\.routes\s*\(\s*\))?/) do |m|
-          edges << {m[1], "", m[2]} if m.size >= 3
+          edges << {m[1], "", m[2]}
         end
         next if edges.empty?
 
@@ -200,9 +194,7 @@ module Analyzer::Javascript
         endpoint = Endpoint.new(full_path, http_method)
         endpoint.details = Details.new(PathInfo.new(path, 1))
 
-        route_path.scan(/:(\w+)/) do |m|
-          endpoint.push_param(Param.new(m[1], "", "path")) if m.size > 0
-        end
+        Noir::URLPath.add_params(endpoint, route_path, Noir::URLPath::COLON_WORD)
 
         extract_oak_params_from_content(file_content, router_var || "app", match[2], route_path, endpoint)
 
@@ -220,34 +212,32 @@ module Analyzer::Javascript
       handler_pattern = /#{Regex.escape(router_name)}\.#{method}\s*\(\s*['"]#{Regex.escape(path)}['"][^{]*\{([^}]*(?:\{[^}]*\})*[^}]*)\}/m
 
       match = content.match(handler_pattern)
-      return unless match && match.size > 1
+      return unless match
 
       handler_body = match[1]
       return if handler_body.empty?
 
       handler_body.scan(/ctx\.request\.url\.searchParams\.get\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |m|
-        endpoint.push_param(Param.new(m[1], "", "query")) if m.size > 0
+        endpoint.push_param(Param.new(m[1], "", "query"))
       end
 
       handler_body.scan(/(?:const|let|var)\s*\{\s*([^}]+)\s*\}\s*=\s*await\s+ctx\.request\.body\.json\s*\(/) do |m|
-        if m.size > 0
-          m[1].split(",").map(&.strip).each do |param|
-            clean_param = param.split("=").first.strip.split(":").first.strip
-            endpoint.push_param(Param.new(clean_param, "", "json")) unless clean_param.empty?
-          end
+        m[1].split(",").map(&.strip).each do |param|
+          clean_param = param.split("=").first.strip.split(":").first.strip
+          endpoint.push_param(Param.new(clean_param, "", "json")) unless clean_param.empty?
         end
       end
 
       handler_body.scan(/ctx\.request\.headers\.get\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |m|
-        endpoint.push_param(Param.new(m[1], "", "header")) if m.size > 0
+        endpoint.push_param(Param.new(m[1], "", "header"))
       end
 
       handler_body.scan(/ctx\.cookies\.get\s*\(\s*['"]([^'"]+)['"]\s*\)/) do |m|
-        endpoint.push_param(Param.new(m[1], "", "cookie")) if m.size > 0
+        endpoint.push_param(Param.new(m[1], "", "cookie"))
       end
 
       handler_body.scan(/ctx\.params\.(\w+)/) do |m|
-        endpoint.push_param(Param.new(m[1], "", "path")) if m.size > 0
+        endpoint.push_param(Param.new(m[1], "", "path"))
       end
     end
   end

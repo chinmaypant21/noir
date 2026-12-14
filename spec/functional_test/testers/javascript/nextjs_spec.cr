@@ -13,34 +13,76 @@ expected_endpoints = [
     Param.new("page", "", "query"),
     Param.new("username", "", "body"),
     Param.new("email", "", "body"),
+    Param.new("limit", "", "query"),
+    Param.new("search", "", "query"),
   ]),
-  Endpoint.new("/api/users", "PUT"),
-  Endpoint.new("/api/users", "DELETE"),
-  Endpoint.new("/api/users", "PATCH"),
+  Endpoint.new("/api/users", "PUT", [
+    Param.new("email", "", "body"),
+    Param.new("limit", "", "query"),
+    Param.new("page", "", "query"),
+    Param.new("search", "", "query"),
+    Param.new("username", "", "body"),
+  ]),
+  Endpoint.new("/api/users", "DELETE", [
+    Param.new("email", "", "body"),
+    Param.new("limit", "", "query"),
+    Param.new("page", "", "query"),
+    Param.new("search", "", "query"),
+    Param.new("username", "", "body"),
+  ]),
+  Endpoint.new("/api/users", "PATCH", [
+    Param.new("email", "", "body"),
+    Param.new("limit", "", "query"),
+    Param.new("page", "", "query"),
+    Param.new("search", "", "query"),
+    Param.new("username", "", "body"),
+  ]),
 
   # ---- Pages Router: /api/users/{id} ([id].ts) ----
   Endpoint.new("/api/users/{id}", "GET", [
     Param.new("id", "", "path"),
     Param.new("x-token", "", "header"),
-    Param.new("SIGNATURE_HEADER", "", "header"),
     Param.new("session", "", "cookie"),
-    Param.new("SESSION_COOKIE", "", "cookie"),
+    Param.new("session-token", "", "cookie"),
+    Param.new("stripe-signature", "", "header"),
   ]),
   Endpoint.new("/api/users/{id}", "POST", [
     Param.new("id", "", "path"),
+    Param.new("session", "", "cookie"),
+    Param.new("session-token", "", "cookie"),
+    Param.new("stripe-signature", "", "header"),
+    Param.new("x-token", "", "header"),
   ]),
-  Endpoint.new("/api/users/{id}", "PUT"),
-  Endpoint.new("/api/users/{id}", "DELETE"),
-  Endpoint.new("/api/users/{id}", "PATCH"),
+  Endpoint.new("/api/users/{id}", "PUT", [
+    Param.new("id", "", "path"),
+    Param.new("session", "", "cookie"),
+    Param.new("session-token", "", "cookie"),
+    Param.new("stripe-signature", "", "header"),
+    Param.new("x-token", "", "header"),
+  ]),
+  Endpoint.new("/api/users/{id}", "DELETE", [
+    Param.new("id", "", "path"),
+    Param.new("session", "", "cookie"),
+    Param.new("session-token", "", "cookie"),
+    Param.new("stripe-signature", "", "header"),
+    Param.new("x-token", "", "header"),
+  ]),
+  Endpoint.new("/api/users/{id}", "PATCH", [
+    Param.new("id", "", "path"),
+    Param.new("session", "", "cookie"),
+    Param.new("session-token", "", "cookie"),
+    Param.new("stripe-signature", "", "header"),
+    Param.new("x-token", "", "header"),
+  ]),
 
-  # ---- Pages Router: /api/posts/{slug} ([...slug] catch-all) ----
-  Endpoint.new("/api/posts/{slug}", "GET", [
+  # ---- Pages Router: /api/posts/{*slug} ([...slug] catch-all) ----
+  Endpoint.new("/api/posts/{*slug}", "GET", [
     Param.new("slug", "", "path"),
   ]),
-  Endpoint.new("/api/posts/{slug}", "POST"),
-  Endpoint.new("/api/posts/{slug}", "PUT"),
-  Endpoint.new("/api/posts/{slug}", "DELETE"),
-  Endpoint.new("/api/posts/{slug}", "PATCH"),
+  Endpoint.new("/api/posts/{*slug}", "POST", [Param.new("slug", "", "path")]),
+  Endpoint.new("/api/posts/{*slug}", "PUT", [Param.new("slug", "", "path")]),
+  Endpoint.new("/api/posts/{*slug}", "DELETE", [Param.new("slug", "", "path")]),
+  Endpoint.new("/api/posts/{*slug}", "PATCH", [Param.new("slug", "", "path")]),
 
   # ---- Pages Router: /api/auth/login (POST-only inferred from req.method check) ----
   Endpoint.new("/api/auth/login", "POST", [
@@ -51,10 +93,8 @@ expected_endpoints = [
   # ---- Pages Router: switch(req.method) inference ----
   Endpoint.new("/api/switch", "GET", [
     Param.new("cursor", "", "query"),
-    Param.new("id", "", "body"),
   ]),
   Endpoint.new("/api/switch", "DELETE", [
-    Param.new("cursor", "", "query"),
     Param.new("id", "", "body"),
   ]),
   # ---- Pages Router: negated early-exit guard (`!==` / `!=` chain) ----
@@ -76,7 +116,7 @@ expected_endpoints = [
   Endpoint.new("/api/method-validate", "DELETE", [Param.new("id", "", "body")]),
   Endpoint.new("/api/method-validate", "PATCH", [Param.new("id", "", "body")]),
   # ---- Pages Router: METHOD_NOT_ALLOWED constant + nested destructuring ----
-  Endpoint.new("/api/method-status-const", "DELETE"),
+  Endpoint.new("/api/method-status-const", "DELETE", [Param.new("id", "", "query")]),
   # ---- Pages Router: unrelated HTTP-like switch cases should not suppress fallback methods ----
   Endpoint.new("/api/unrelated-switch", "GET", [
     Param.new("type", "", "query"),
@@ -164,7 +204,7 @@ FunctionalTester.new("fixtures/javascript/nextjs/", {
 }, expected_endpoints).perform_tests
 
 describe "Next.js variable header keys", tags: "functional" do
-  it "surfaces identifier names for req.headers[CONST] and request.headers.get(CONST)" do
+  it "resolves literal Pages Router keys and keeps App Router identifier evidence" do
     options = ConfigInitializer.new.default_options
     options["base"] = YAML::Any.new([YAML::Any.new("./spec/functional_test/fixtures/javascript/nextjs/")])
     options["nolog"] = YAML::Any.new(true)
@@ -174,8 +214,8 @@ describe "Next.js variable header keys", tags: "functional" do
     app.analyze
 
     pages_get = app.endpoints.find! { |ep| ep.method == "GET" && ep.url == "/api/users/{id}" }
-    pages_get.params.any? { |p| p.name == "SIGNATURE_HEADER" && p.param_type == "header" }.should be_true
-    pages_get.params.any? { |p| p.name == "SESSION_COOKIE" && p.param_type == "cookie" }.should be_true
+    pages_get.params.any? { |p| p.name == "stripe-signature" && p.param_type == "header" }.should be_true
+    pages_get.params.any? { |p| p.name == "session-token" && p.param_type == "cookie" }.should be_true
 
     app_get = app.endpoints.find! { |ep| ep.method == "GET" && ep.url == "/api/products/{id}" }
     app_get.params.any? { |p| p.name == "WEBHOOK_SECRET" && p.param_type == "header" }.should be_true

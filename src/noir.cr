@@ -2,10 +2,11 @@ require "option_parser"
 require "colorize"
 
 module Noir
-  VERSION = "1.4.0"
+  VERSION = "1.6.0"
 end
 
 require "./cli/router"
+require "./ext/macos_ca"
 
 # Crystal 1.22 makes STDOUT/STDERR `exit 141` on a broken pipe before any
 # rescue runs. Keep handling it ourselves so `noir ... | head` still exits 0

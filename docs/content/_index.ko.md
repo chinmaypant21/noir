@@ -1,6 +1,6 @@
 +++
 title = "OWASP Noir"
-description = "코드 속 모든 엔드포인트를 찾아냅니다. Noir는 32개 언어와 261개 프레임워크의 소스를 정적 분석하여 섀도우 API를 드러내고 공격 표면을 그립니다."
+description = "코드 속 모든 엔드포인트를 찾아냅니다. Noir는 32개 언어와 277개 프레임워크의 소스를 정적 분석하여 섀도우 API를 드러내고 공격 표면을 그립니다."
 template = "landing"
 +++
 
@@ -15,15 +15,19 @@ template = "landing"
   <div class="hero-sentinel" aria-hidden="true"></div>
   <div class="hero-media">
     <picture class="hero-plate hero-plate-dark">
-      <source type="image/webp" sizes="100vw"
-              srcset="../images/noir-wallpaper.webp 1168w, ../images/noir-wallpaper-2x.webp 2336w, ../images/noir-wallpaper-3x.webp 3504w">
+      <source type="image/webp"
+              sizes="(max-width: 767px) 100vw, (max-aspect-ratio: 1/1) 100vw, max(100vw, calc(100dvh * 1168 / 784))"
+              srcset="../images/noir-wallpaper.webp 1168w, ../images/noir-wallpaper-2x.webp 2336w,
+                      ../images/noir-wallpaper-3x.webp 3504w, ../images/noir-wallpaper-4k.webp 4096w">
       <img class="hero-art" src="../images/noir-wallpaper.jpg"
            alt="흑백으로 촬영한 인적 없는 밤거리 위에 OWASP Noir 워드마크가 빛으로 새겨져 있다."
            width="1168" height="784" fetchpriority="high" decoding="async">
     </picture>
     <picture class="hero-plate hero-plate-light">
-      <source type="image/webp" sizes="100vw"
-              srcset="../images/noir-wallpaper-white.webp 1248w, ../images/noir-wallpaper-white-2x.webp 2496w, ../images/noir-wallpaper-white-3x.webp 3744w">
+      <source type="image/webp"
+              sizes="(max-width: 767px) 100vw, (max-aspect-ratio: 1/1) 100vw, max(100vw, calc(100dvh * 1248 / 832))"
+              srcset="../images/noir-wallpaper-white.webp 1248w, ../images/noir-wallpaper-white-2x.webp 2496w,
+                      ../images/noir-wallpaper-white-3x.webp 3744w, ../images/noir-wallpaper-white-4k.webp 4096w">
       <img class="hero-art" src="../images/noir-wallpaper-white.jpg"
            alt="안개 낀 대낮의 인적 없는 거리 위로 OWASP Noir 워드마크가 그림자로 드리워져 있다."
            width="1248" height="832" fetchpriority="high" decoding="async">
@@ -38,6 +42,10 @@ template = "landing"
         <a class="btn btn-primary" href="./get_started/overview/">
           시작하기
           <svg class="ic" aria-hidden="true"><use href="#i-arrow-right"/></svg>
+        </a>
+        <a class="btn btn-ghost" href="./playground/">
+          <svg class="ic" aria-hidden="true"><use href="#i-terminal-2"/></svg>
+          플레이그라운드
         </a>
         <a class="btn btn-ghost" href="https://github.com/owasp-noir/noir" target="_blank" rel="noopener noreferrer">
           <svg class="ic" aria-hidden="true"><use href="#i-brand-github"/></svg>
@@ -69,13 +77,13 @@ template = "landing"
 <section class="section wrap">
   <header class="section-head" data-reveal>
     <h2 class="section-title">무엇을 하나요</h2>
-    <p class="section-lede">소스를 한 번 훑어, 리뷰어와 모델과 스캐너가 모두 필요로 하는 엔드포인트 목록을 만듭니다.</p>
+    <p class="section-lede">소스를 한 번 훑어, 리뷰어와 모델, 스캐너 모두에게 필요한 엔드포인트 목록을 만듭니다.</p>
   </header>
   <div class="bento">
     <article class="cell cell-a" data-reveal>
       <div class="cell-body">
         <h3>엔드포인트 추출</h3>
-        <p>정적 분석으로 코드에서 경로와 메서드, 파라미터, 헤더, 쿠키를 뽑아냅니다. 섀도우 API와 잊힌 핸들러도 별도 모드가 아니라 같은 패스에서 함께 드러납니다.</p>
+        <p>정적 분석으로 코드에서 경로와 메서드, 파라미터, 헤더, 쿠키를 뽑아냅니다. 섀도우 API와 잊힌 핸들러도 같은 패스에서 함께 드러납니다.</p>
       </div>
       <div class="cell-shot">
         <img src="../images/landing/bento-endpoints.webp" alt="코드베이스에서 추출한 HTTP 메서드와 경로, 헤더, idor 태그가 소스 트리와 나란히 표시된 Noir 출력." width="1420" height="564" loading="lazy" decoding="async">
@@ -96,7 +104,7 @@ template = "landing"
         <p>플러그인도, 언어별 설정도 없는 단일 바이너리입니다. 정적 규칙이 놓친 프레임워크는 LLM에 맡길 수 있습니다.</p>
         <div class="stat-row">
           <span><span class="stat-val">32</span><span class="stat-key">언어</span></span>
-          <span><span class="stat-val">261</span><span class="stat-key">프레임워크</span></span>
+          <span><span class="stat-val">277</span><span class="stat-key">프레임워크</span></span>
         </div>
       </div>
     </article>
@@ -109,9 +117,20 @@ template = "landing"
     <article class="cell cell-e" data-reveal style="--reveal-delay: 140ms">
       <div class="cell-body">
         <h3>의미 태그</h3>
-        <p>17개의 태거가 어디부터 살펴봐야 하는지 알려주는 속성을 엔드포인트에 붙입니다.</p>
+        <p>일반 태거 69개가 엔드포인트와 파라미터에 태그를 붙입니다.</p>
         <div class="tag-cloud">
-          <code>cors</code><code>jwt</code><code>oauth</code><code>graphql</code><code>pii</code><code>payment</code><code>file_upload</code><code>webhook</code><code>websocket</code><code>soap</code><code>crypto</code><code>debug</code><code>admin</code><code>account_recovery</code><code>api_docs</code><code>hunt</code><code>mcp</code>
+          <code>account_recovery</code><code>address</code><code>admin</code><code>api_docs</code><code>api_key</code><code>approval</code>
+          <code>audit</code><code>backup</code><code>bulk</code><code>cache</code><code>calendar</code><code>captcha</code>
+          <code>comment</code><code>consent</code><code>cors</code><code>cron</code><code>crypto</code><code>debug</code>
+          <code>device</code><code>export</code><code>feed</code><code>file</code><code>file_upload</code><code>gift</code>
+          <code>graphql</code><code>health</code><code>hunt</code><code>identity_verification</code><code>image</code><code>inventory</code>
+          <code>invite</code><code>jwt</code><code>legacy</code><code>llm</code><code>location</code><code>login</code>
+          <code>mcp</code><code>member</code><code>messaging</code><code>notification</code><code>oauth</code><code>order</code><code>payment</code>
+          <code>permission</code><code>pii</code><code>product</code><code>profile</code><code>promotion</code><code>proxy</code>
+          <code>reaction</code><code>redirect</code><code>report</code><code>reservation</code><code>rpc</code><code>search</code>
+          <code>session</code><code>settings</code><code>share</code><code>shipping</code><code>soap</code><code>stream</code>
+          <code>subscription</code><code>support</code><code>survey</code><code>sync</code><code>tenant</code><code>version</code>
+          <code>webhook</code><code>websocket</code>
         </div>
       </div>
     </article>
@@ -131,7 +150,7 @@ template = "landing"
       </div>
       <div class="flow-step" data-reveal>
         <h3>찾아낸 결과를 읽으세요</h3>
-        <p>모든 엔드포인트는 출처가 된 파일과 줄 번호를 함께 갖고 있어, 결과에서 코드까지 한 번에 이동합니다.</p>
+        <p>엔드포인트마다 출처가 된 파일과 줄 번호가 붙어 있어, 결과에서 코드까지 한 번에 이동합니다.</p>
         <code class="flow-cmd">noir scan ./your-project -f json -o endpoints.json</code>
       </div>
       <div class="flow-step" data-reveal>
@@ -202,9 +221,9 @@ template = "landing"
     <div class="community-copy" data-reveal style="--reveal-delay: 90ms">
       <h2 class="section-title">오픈 소스로 함께 만듭니다</h2>
       <p>Noir는 OWASP 재단 프로젝트이며 MIT 라이선스로 배포되고, 실제로 사용하는 사람들이 관리합니다. 프레임워크 지원과 스캔 규칙, 출력 형식은 모두 기여로 채워집니다.</p>
-      <a class="btn btn-outline" href="https://github.com/owasp-noir/noir/blob/main/.github/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">
+      <a class="btn btn-outline" href="./contributing/">
         기여 가이드 읽기
-        <svg class="ic" aria-hidden="true"><use href="#i-arrow-up-right"/></svg>
+        <svg class="ic" aria-hidden="true"><use href="#i-arrow-right"/></svg>
       </a>
     </div>
   </div>

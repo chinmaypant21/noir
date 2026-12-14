@@ -1,6 +1,7 @@
 require "../../../models/analyzer"
 require "../../engines/go_engine"
 require "../../engines/specification_engine"
+require "../specification/grpc"
 
 module Analyzer::Go
   # Connect (https://connectrpc.com/) is Buf's gRPC-compatible RPC
@@ -77,7 +78,7 @@ module Analyzer::Go
     # `connect.NewXxxHandler(XxxProcedure, ...)` constructor.
     private def discover_connect_go_endpoints(seen_urls : Set(String))
       get_files_by_extension(".go").each do |path|
-        next if GoEngine.go_test_file?(base_relative_path(path))
+        next if go_test_path?(path)
         begin
           content = read_file_content(path)
           next unless content_matches?(content, IMPORT_MARKER_RE)
@@ -129,7 +130,7 @@ module Analyzer::Go
       mounts = {} of ServiceMountKey => ServiceMount
       begin
         get_files_by_extension(".go").each do |path|
-          next if GoEngine.go_test_file?(base_relative_path(path))
+          next if go_test_path?(path)
           base_path = configured_base_for(path)
           content = read_file_content(path)
           next unless content_matches?(content, IMPORT_OR_HANDLER_RE)
@@ -180,20 +181,7 @@ module Analyzer::Go
         msg_body = extract_brace_block(content, chars, brace_pos)
         next if msg_body.nil?
 
-        fields = [] of Param
-
-        msg_body.each_line do |line|
-          line = line.strip
-          next if line.empty? || line.starts_with?("//") || line.starts_with?("reserved") || line.starts_with?("option")
-          next if line.starts_with?("message ") || line.starts_with?("enum ") || line.starts_with?("oneof ")
-          next if line == "}"
-
-          if field_match = line.match(/^\s*(?:optional\s+|repeated\s+|required\s+)?(?:map<[\w.]+\s*,\s*[\w.]+>|[\w.]+)\s+(\w+)\s*=\s*\d+/)
-            fields << Param.new(field_match[1], "", "json")
-          end
-        end
-
-        messages[msg_name] = fields
+        messages[msg_name] = Analyzer::Specification::Grpc.message_fields(msg_body)
       end
 
       messages

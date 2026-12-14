@@ -27,6 +27,10 @@ describe "OutputBuilderHtml" do
     # Verify output is valid HTML and contains expected data
     output.should contain("<!DOCTYPE html>")
     output.should contain("OWASP Noir")
+    output.should contain(%(<h1 class="brand-text">))
+    output.should contain(%(<th scope="col">Parameter</th>))
+    output.should contain(%(<th scope="col">Type</th>))
+    output.should contain(%(<th scope="col">Value</th>))
     output.should contain("/test")
     output.should contain("GET")
     output.should contain("id")
@@ -87,6 +91,8 @@ describe "OutputBuilderHtml" do
     output.should contain("Test Rule Name")
     output.should contain("test.cr")
     output.should contain("high")
+    output.should contain("<code>[REDACTED]</code>")
+    output.should_not contain("test finding")
   end
 
   it "generates summary statistics" do
@@ -108,11 +114,34 @@ describe "OutputBuilderHtml" do
     builder.print(endpoints)
     output = builder.io.to_s
 
-    # Check summary card content
-    output.should contain("Endpoints")
-    output.should contain("HTTP Methods")
-    output.should contain("Parameters")
-    output.should contain("Passive Findings")
+    output.should contain(%(<dl class="summary" aria-label="Report summary">))
+    output.should match(%r{<dt>Endpoints</dt>\s*<dd>2</dd>})
+    output.should match(%r{<dt>HTTP Methods</dt>\s*<dd>2</dd>})
+    output.should match(%r{<dt>Parameters</dt>\s*<dd>1</dd>})
+    output.should match(%r{<dt>Passive Findings</dt>\s*<dd>0</dd>})
+  end
+
+  it "counts methods case-insensitively like the method filters" do
+    options = {
+      "debug"   => YAML::Any.new(false),
+      "verbose" => YAML::Any.new(false),
+      "color"   => YAML::Any.new(false),
+      "nolog"   => YAML::Any.new(false),
+      "output"  => YAML::Any.new(""),
+    }
+    builder = OutputBuilderHtml.new(options)
+    builder.io = IO::Memory.new
+
+    builder.print([
+      Endpoint.new("/upper", "GET"),
+      Endpoint.new("/lower", "get"),
+      Endpoint.new("/create", "POST"),
+    ])
+    output = builder.io.to_s
+
+    output.should match(%r{<dt>HTTP Methods</dt>\s*<dd>2</dd>})
+    output.should contain("data-filter-method=\"GET\"")
+    output.should contain("data-filter-method=\"POST\"")
   end
 
   it "escapes HTML special characters" do
@@ -535,6 +564,16 @@ describe "OutputBuilderHtml" do
     output.should contain("noir-view")
   end
 
+  it "keeps compact table mode off the printed page and expands card details" do
+    # A portrait A4 page can also match the desktop min-width breakpoint.
+    css = HtmlReportAssets::STYLES
+    css.should match(/@media screen and \(min-width: [^)]+\)\s*\{\s*html\[data-view="table"\]/)
+    print_styles = css.partition("@media print").last
+    print_styles.should contain(".card-collapse { display: block; }")
+    print_styles.should contain(".group.collapsed .group-body")
+    print_styles.should contain(".card-pane { overflow: visible; }")
+  end
+
   it "renders copy buttons with a precomputed curl command" do
     options = {
       "debug"   => YAML::Any.new(false),
@@ -573,12 +612,15 @@ describe "OutputBuilderHtml" do
     endpoint = Endpoint.new("/upload.php", "POST")
     endpoint.push_param(Param.new("name", "@/etc/passwd", "form"))
     endpoint.push_param(Param.new("avatar", "", "file"))
+    endpoint.push_param(Param.new(".env", "", "file"))
 
     builder.print([endpoint])
     output = builder.io.to_s
 
     output.should contain("--form-string &#39;name=@/etc/passwd&#39;")
-    output.should contain("-F &#39;avatar=@avatar&#39;")
+    output.should contain("-F &#39;avatar=@/path/to/file&#39;")
+    output.should contain("-F &#39;.env=@/path/to/file&#39;")
+    output.should_not contain("-F &#39;.env=@.env&#39;")
     output.should_not contain("-F &#39;name=")
   end
 

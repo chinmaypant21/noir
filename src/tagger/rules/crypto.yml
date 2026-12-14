@@ -1,0 +1,113 @@
+# Cryptographic operation endpoints.
+key: crypto
+name: Crypto Tagger
+summary: Identifies cryptographic operation endpoints (encryption, signing, hashing, key management)
+order: 140
+tag:
+  tagger: Crypto
+  description: Cryptographic operation endpoint (encryption/decryption, signing, hashing, or key management); review for weak or obsolete algorithms, padding/signing oracles, static IV/salt/nonce reuse, and key exposure.
+match:
+  not:
+    path_extension: [css, js, mjs, map, png, jpg, jpeg, gif, svg, ico, webp,
+                     woff, woff2, ttf, otf, eot]
+  any:
+    - path_segment: [encrypt, decrypt, encryption, decryption, cipher,
+                     crypto, cryptography, hmac, jwks, jwk, jwt, jws, jwe,
+                     keystore, kms, pgp, gpg, unseal, x509,
+                     pkcs7, pkcs8, pkcs12, pfx,
+                     aes, rsa, dsa, ecdsa, ecdh, ed25519, ed448,
+                     x25519, x448, curve25519, secp256k1,
+                     sha1, sha224, sha256, sha384, sha512, sha3, keccak,
+                     ripemd, ripemd160, md5, blake2, blake3,
+                     rc4, 3des, blowfish, twofish, chacha20, salsa20,
+                     bcrypt, argon2, scrypt, pbkdf2, hkdf, totp, hotp]
+    - param:
+        name: [plaintext, ciphertext, cleartext, public_key, private_key,
+               pubkey, privkey, secret_key, signing_key, encryption_key,
+               decryption_key, passphrase, pem, hmac]
+    # Each word is generic alone (a `hash` route param, a `/signature`
+    # e-sign page), so take two different ones. A word (including plural or
+    # abbreviation forms) that can be either a path segment or a param counts once.
+    - at_least:
+        count: 2
+        of:
+          - any: [{ path_segment: [signature, signatures] }, { param: { name: [signature, signatures] } }]
+          - any: [{ path_segment: hash }, { param: { name: hash } }]
+          - any: [{ path_segment: digest }, { param: { name: digest } }]
+          - any: [{ path_segment: checksum }, { param: { name: checksum } }]
+          - any: [{ path_segment: [certificate, cert] }, { param: { name: [certificate, cert] } }]
+          - any: [{ path_segment: csr }, { param: { name: csr } }]
+          - path_segment: signing
+          - param: { name: algorithm }
+          - param: { name: salt }
+          - param: { name: nonce }
+          - param: { name: cipher }
+          - param: { name: [key_id, kid] }
+    # SEED, the Korean standard block cipher (RFC 4269). `seed` is also
+    # database seeding (`/db/seed`) and a PRNG seed, so it needs a cipher
+    # mode or operation next to it.
+    - all:
+        - path_segment: seed
+        - path_segment: [cbc, ecb, ctr, gcm, ccm, cfb, ofb, cmac, enc, dec,
+                         encode, decode, sign, verify]
+    # ARIA, the Korean standard block cipher (RFC 5794). `aria` is also
+    # WAI-ARIA (`aria-label`, `/docs/aria/roles`), so it needs a cipher mode
+    # somewhere in the URL. The key size forms are taken alone.
+    - path_segment: [aria128, aria192, aria256]
+    - all:
+        - path_segment: aria
+        - path_segment: [cbc, ecb, ctr, gcm, ccm, cfb, ofb, cmac]
+    # LEA, the Korean lightweight block cipher (TTAK.KO-12.0223). `lea` is
+    # also a law enforcement agency (`/lea/requests`) or a local education
+    # agency, so it needs a cipher mode somewhere in the URL. The key size
+    # forms are taken alone.
+    - path_segment: [lea128, lea192, lea256]
+    - all:
+        - path_segment: lea
+        - path_segment: [cbc, ecb, ctr, gcm, ccm, cfb, ofb, cmac]
+    # LSH, the Korean standard hash function. Only the digest size forms are
+    # taken; a bare `lsh` segment is not enough on its own.
+    - path_segment: [lsh256, lsh512]
+    - all:
+        - path_segment: lsh
+        - path_segment: ["256", "384", "512"]
+    # KCDSA and EC-KCDSA are Korean digital signature algorithms. Require
+    # signing or verification context so a documentation page is excluded.
+    - all:
+        - path_segment: kcdsa
+        - path_segment: [sign, signing, verify, signature, signatures, keygen]
+examples:
+  match:
+    - { method: POST, url: /kcdsa/verify }
+    - { method: POST, url: /ec-kcdsa/sign }
+    - { method: POST, url: /api/encrypt }
+    - { method: POST, url: /api/data, params: [{ name: privateKey, type: json }] }
+    - { method: POST, url: /api/verify, params: [{ name: signature, type: json }, { name: algorithm, type: json }] }
+    - { method: POST, url: /signing/digest }
+    - { method: POST, url: /api/seed-cbc }
+    - { method: POST, url: /api/aria/cbc }
+    - { method: POST, url: /api/aria-256-gcm }
+    - { method: POST, url: /api/aria256 }
+    - { method: POST, url: /api/lea/gcm }
+    - { method: POST, url: /api/lea-128-ctr }
+    - { method: POST, url: /api/lea256 }
+    - { method: POST, url: /api/lsh256 }
+  no_match:
+    - { url: /docs/kcdsarchive }
+    - { url: /docs/kcdsa }
+    - { url: /files/hash }
+    - { method: POST, url: /db/seed }
+    - { url: /random/seed, params: [{ name: length }] }
+    - { url: /docs/aria/roles }
+    - { url: /components/aria-label, params: [{ name: text }] }
+    - { method: POST, url: /api/aria }
+    - { url: /tools/aria-label/encode }
+    - { method: POST, url: /api/lsh }
+    - { method: POST, url: /api/signature, params: [{ name: signature, type: json }] }
+    - { method: POST, url: /docs/signatures, params: [{ name: signature, type: json }] }
+    - { url: /api/certificate, params: [{ name: cert }] }
+    - { url: /static/js/crypto.js }
+    - { url: /docs/signatures, params: [{ name: page }] }
+    - { method: POST, url: /api/lea }
+    - { url: /api/lea/requests, params: [{ name: case_id }] }
+    - { url: /districts/lea, params: [{ name: state }] }

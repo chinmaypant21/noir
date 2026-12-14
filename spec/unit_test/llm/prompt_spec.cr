@@ -41,6 +41,15 @@ describe LLM do
     LLM::AGENT_PROMPT.should contain("Do not fabricate")
   end
 
+  it "uses file roles and route registration in every extraction prompt" do
+    {LLM::ANALYZE_PROMPT, LLM::BUNDLE_ANALYZE_PROMPT, LLM::AGENT_PROMPT}.each do |prompt|
+      prompt.should contain("registers or serves a route")
+      prompt.should contain("from its path")
+      prompt.should contain("*_test.*")
+      prompt.should contain("*.spec.*")
+    end
+  end
+
   it "system prompts steer full-path, per-method, no-fabrication" do
     LLM::SYSTEM_ANALYZE.should contain("full request paths")
     LLM::SYSTEM_ANALYZE.should contain("never fabricate")
@@ -109,16 +118,56 @@ describe LLM do
         openai["gpt-5.5"].should eq(1000000)
       end
 
-      it "includes gpt-5.6-sol with 1000000 tokens" do
-        openai["gpt-5.6-sol"].should eq(1000000)
+      it "includes gpt-5.6-sol with 922000 tokens" do
+        openai["gpt-5.6-sol"].should eq(922000)
       end
 
-      it "includes gpt-5.6-terra with 1000000 tokens" do
-        openai["gpt-5.6-terra"].should eq(1000000)
+      it "includes gpt-5.6-terra with 922000 tokens" do
+        openai["gpt-5.6-terra"].should eq(922000)
       end
 
-      it "includes gpt-5.6-luna with 1000000 tokens" do
-        openai["gpt-5.6-luna"].should eq(1000000)
+      it "includes gpt-5.6-luna with 922000 tokens" do
+        openai["gpt-5.6-luna"].should eq(922000)
+      end
+
+      it "sizes the gpt-5.6 alias like GPT-5.6 Sol, which it routes to" do
+        openai["gpt-5.6"].should eq(openai["gpt-5.6-sol"])
+        # gpt-5.6-cyber is a separate, Responses-only model, not a snapshot
+        # of the alias.
+        LLM.model_token_limit(openai, "gpt-5.6-cyber").should be_nil
+      end
+
+      it "includes gpt-6-astra with 922000 tokens" do
+        openai["gpt-6-astra"].should eq(922000)
+      end
+
+      it "includes gpt-6-sol with 922000 tokens" do
+        openai["gpt-6-sol"].should eq(922000)
+      end
+
+      it "includes gpt-6-luna with 922000 tokens" do
+        openai["gpt-6-luna"].should eq(922000)
+      end
+
+      it "includes gpt-6-cyber with 922000 tokens" do
+        openai["gpt-6-cyber"].should eq(922000)
+      end
+
+      it "includes gpt-6.1-sol with 922000 tokens" do
+        openai["gpt-6.1-sol"].should eq(922000)
+      end
+
+      it "includes gpt-6.1-terra with 922000 tokens" do
+        openai["gpt-6.1-terra"].should eq(922000)
+      end
+
+      it "includes gpt-6.2-astra with 922000 tokens" do
+        openai["gpt-6.2-astra"].should eq(922000)
+        LLM.model_token_limit(openai, "openai/gpt-6.2-astra").should eq(922000)
+      end
+
+      it "includes gpt-6.2-sol with 922000 tokens" do
+        openai["gpt-6.2-sol"].should eq(922000)
       end
 
       it "has default of 8000" do
@@ -149,12 +198,14 @@ describe LLM do
         xai["grok-code-fast-1"].should eq(2000000)
       end
 
-      it "includes grok-4.20 with 2000000 tokens" do
-        xai["grok-4.20"].should eq(2000000)
+      it "includes grok-4.20 with 1000000 tokens" do
+        xai["grok-4.20"].should eq(1000000)
+        LLM.model_token_limit(xai, "grok-4.20-0309").should eq(1000000)
       end
 
-      it "includes grok-4.3 with 2000000 tokens" do
-        xai["grok-4.3"].should eq(2000000)
+      it "includes grok-4.3 with 1000000 tokens" do
+        xai["grok-4.3"].should eq(1000000)
+        LLM.model_token_limit(xai, "grok-4.3-latest").should eq(1000000)
       end
 
       it "includes grok-4.5 with 500000 tokens" do
@@ -171,6 +222,38 @@ describe LLM do
 
       it "includes grok-build-0.1 with 256000 tokens" do
         xai["grok-build-0.1"].should eq(256000)
+      end
+
+      it "includes grok-4.6 with 500000 tokens" do
+        xai["grok-4.6"].should eq(500000)
+        LLM.model_token_limit(xai, "grok-4.6-latest").should eq(500000)
+      end
+
+      it "includes grok-4.7 with 500000 tokens" do
+        xai["grok-4.7"].should eq(500000)
+        LLM.model_token_limit(xai, "grok-4.7-latest").should eq(500000)
+      end
+
+      it "includes grok-build-latest with 500000 tokens" do
+        xai["grok-build-latest"].should eq(500000)
+      end
+
+      it "includes grok-4.20-reasoning with 1000000 tokens" do
+        xai["grok-4.20-reasoning"].should eq(1000000)
+        LLM.model_token_limit(xai, "grok-4.20-reasoning-latest").should eq(1000000)
+      end
+
+      it "includes grok-4.20-non-reasoning with 1000000 tokens" do
+        xai["grok-4.20-non-reasoning"].should eq(1000000)
+        LLM.model_token_limit(xai, "grok-4.20-non-reasoning-latest").should eq(1000000)
+      end
+
+      it "includes grok-4.20-0309-reasoning with 1000000 tokens" do
+        xai["grok-4.20-0309-reasoning"].should eq(1000000)
+      end
+
+      it "includes grok-4.20-0309-non-reasoning with 1000000 tokens" do
+        xai["grok-4.20-0309-non-reasoning"].should eq(1000000)
       end
 
       it "has default of 8000" do
@@ -219,7 +302,8 @@ describe LLM do
       end
 
       it "includes the Claude 5.x models with 1000000 tokens" do
-        %w[claude-opus-5 claude-opus-5-5 claude-sonnet-5-5 claude-haiku-5-5 claude-fable-5-1 claude-mythos-5-1].each do |m|
+        %w[claude-opus-5 claude-opus-5-5 claude-sonnet-5-5 claude-haiku-5-5 claude-fable-5-1 claude-mythos-5-1
+          claude-fable-5-2 claude-mythos-5-2].each do |m|
           anthropic[m].should eq(1000000)
         end
       end
@@ -252,16 +336,56 @@ describe LLM do
         azure["gpt-4.1"].should eq(1000000)
       end
 
-      it "includes gpt-5.6-sol with 1000000 tokens" do
-        azure["gpt-5.6-sol"].should eq(1000000)
+      it "includes gpt-5.6-sol with 922000 tokens" do
+        azure["gpt-5.6-sol"].should eq(922000)
       end
 
-      it "includes gpt-5.6-terra with 1000000 tokens" do
-        azure["gpt-5.6-terra"].should eq(1000000)
+      it "includes gpt-5.6-terra with 922000 tokens" do
+        azure["gpt-5.6-terra"].should eq(922000)
       end
 
-      it "includes gpt-5.6-luna with 1000000 tokens" do
-        azure["gpt-5.6-luna"].should eq(1000000)
+      it "includes gpt-5.6-luna with 922000 tokens" do
+        azure["gpt-5.6-luna"].should eq(922000)
+      end
+
+      it "includes gpt-5.4 with 922000 tokens" do
+        azure["gpt-5.4"].should eq(922000)
+      end
+
+      it "includes gpt-5.4-mini with 272000 tokens" do
+        azure["gpt-5.4-mini"].should eq(272000)
+      end
+
+      it "includes gpt-5.5 with 922000 tokens" do
+        azure["gpt-5.5"].should eq(922000)
+      end
+
+      it "includes gpt-6-astra with 922000 tokens" do
+        azure["gpt-6-astra"].should eq(922000)
+      end
+
+      it "includes gpt-6-sol with 922000 tokens" do
+        azure["gpt-6-sol"].should eq(922000)
+      end
+
+      it "includes gpt-6-luna with 922000 tokens" do
+        azure["gpt-6-luna"].should eq(922000)
+      end
+
+      it "includes gpt-6.1-sol with 922000 tokens" do
+        azure["gpt-6.1-sol"].should eq(922000)
+      end
+
+      it "includes gpt-6.1-terra with 922000 tokens" do
+        azure["gpt-6.1-terra"].should eq(922000)
+      end
+
+      it "includes gpt-6.2-astra with 922000 tokens" do
+        azure["gpt-6.2-astra"].should eq(922000)
+      end
+
+      it "includes gpt-6.2-sol with 922000 tokens" do
+        azure["gpt-6.2-sol"].should eq(922000)
       end
 
       it "has default of 8000" do
@@ -291,6 +415,11 @@ describe LLM do
 
     context "ollama" do
       ollama = limits["ollama"].as(Hash(String, Int32))
+
+      it "includes exaone3.5 with 32768 tokens" do
+        ollama["exaone3.5"].should eq(32768)
+        LLM.model_token_limit(ollama, "exaone3.5:7.8b").should eq(32768)
+      end
 
       it "includes llama3.1 with 128000 tokens" do
         ollama["llama3.1"].should eq(128000)
@@ -384,6 +513,38 @@ describe LLM do
         google["gemini-3-flash"].should eq(1048576)
       end
 
+      it "includes gemini-3.5-flash-lite with 1048576 tokens" do
+        google["gemini-3.5-flash-lite"].should eq(1048576)
+      end
+
+      it "includes gemini-3.6-flash with 1048576 tokens" do
+        google["gemini-3.6-flash"].should eq(1048576)
+      end
+
+      it "includes gemini-3.8-flash with 1048576 tokens" do
+        google["gemini-3.8-flash"].should eq(1048576)
+      end
+
+      it "includes gemini-4-argon with 983040 tokens" do
+        google["gemini-4-argon"].should eq(983040)
+      end
+
+      it "includes gemini-4-carbon with 983040 tokens" do
+        google["gemini-4-carbon"].should eq(983040)
+      end
+
+      it "includes gemini-4-hydrogen with 983040 tokens" do
+        google["gemini-4-hydrogen"].should eq(983040)
+      end
+
+      it "includes gemini-4-neon with 983040 tokens" do
+        google["gemini-4-neon"].should eq(983040)
+      end
+
+      it "includes gemini-flash-latest with 1048576 tokens" do
+        google["gemini-flash-latest"].should eq(1048576)
+      end
+
       it "has default of 32760" do
         google["default"].should eq(32760)
       end
@@ -452,6 +613,8 @@ describe LLM do
       LLM.model_token_limit(xai, "grok-4-0709").should eq(xai["grok-4"])
       LLM.model_token_limit(anthropic, "us.anthropic.claude-opus-4-7-v1:0").should eq(anthropic["claude-opus-4-7"])
       LLM.model_token_limit(anthropic, "anthropic/claude-opus-4.7").should eq(anthropic["claude-opus-4-7"])
+      # "-2" is a minor version, not a snapshot suffix, so 5.2 needs its own key.
+      LLM.model_token_limit(anthropic, "anthropic/claude-fable-5.2").should eq(anthropic["claude-fable-5-2"])
       LLM.model_token_limit(openai, "GPT-4o").should eq(openai["gpt-4o"])
       LLM.model_token_limit(openai, "o3-2025-04-16").should eq(openai["o3"])
       LLM.model_token_limit(openai, "openai/gpt-5-mini").should eq(openai["gpt-5-mini"])

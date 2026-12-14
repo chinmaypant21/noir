@@ -3,6 +3,7 @@ require "../ext/tree_sitter/tree_sitter"
 require "./java_callee_extractor"
 require "./java_route_extractor_ts"
 require "../models/endpoint"
+require "./jvm_ts_helpers"
 
 module Noir
   # Tree-sitter-backed walker for JVM "lambda DSL" routing styles —
@@ -46,6 +47,7 @@ module Noir
   # in the same file.
   module TreeSitterJvmLambdaDslExtractor
     extend self
+    extend JvmTsHelpers::JavaCalls
 
     # A slash, `{param}`, `<param>` or leading `:param`: a pattern that reads
     # as a route even without the leading `/`.
@@ -74,6 +76,9 @@ module Noir
       # last dotted segment, so both `redirect.get(...)` and
       # `Spark.redirect.get(...)` resolve to `redirect`.
       getter router_receivers : Set(String)
+      # Required receiver member, or nil for legacy setters on any receiver.
+      getter static_methods : Hash(String, String?)
+      getter body_read_re : Regex?
 
       def initialize(@verb_methods,
                      @nest_methods,
@@ -87,7 +92,9 @@ module Noir
                      @body_methods = Set(String).new,
                      @body_typed_methods = Set(String).new,
                      @websocket_methods = Set(String).new,
-                     @router_receivers = Set(String).new)
+                     @router_receivers = Set(String).new,
+                     @static_methods = Hash(String, String?).new)
+        @body_read_re = @body_methods.empty? ? nil : /\b(?:#{@body_methods.map { |method| Regex.escape(method) }.join("|")})\s*\(\s*\)/
       end
     end
 
@@ -102,6 +109,7 @@ module Noir
       getter form_params : Array(String)
       getter header_params : Array(String)
       getter cookie_params : Array(String)
+      getter body_params : Array(String)
       # 1-hop callees out of the handler lambda body. `path` is filled
       # in by the analyzer (the route extractor doesn't carry the file
       # path itself); each tuple is (callee_name, line_1_based).
@@ -109,7 +117,7 @@ module Noir
 
       def initialize(@verb, @path, @line, @body_type, @has_body,
                      @query_params, @form_params, @header_params, @cookie_params,
-                     @callees, @protocol = "http")
+                     @callees, @protocol = "http", @body_params = [] of String)
       end
     end
 
@@ -120,8 +128,30 @@ module Noir
         method_bodies = method_body_index(root, source)
         handler_vars = handler_variable_index(root, source, method_bodies)
         walk(root, source, "", config, routes, constants, method_bodies, handler_vars, 0, include_callees)
+        routes.concat(static_routes(root, source, config.static_methods)) unless config.static_methods.empty?
       end
       routes
+    end
+
+    private def static_routes(root : LibTreeSitter::TSNode, source : String, selectors : Hash(String, String?)) : Array(Route)
+      found = Hash(String, Array(Route)).new
+      Noir::TreeSitter.walk(root) do |node|
+        next unless Noir::TreeSitter.node_type(node) == "method_invocation"
+        name = method_invocation_method_name(node, source)
+        next unless selectors.has_key?(name)
+        if selector = selectors[name]
+          receiver = Noir::TreeSitter.field(node, "object") || next
+          receiver = Noir::TreeSitter.unwrap_expression(receiver)
+          member = Noir::TreeSitter.field(receiver, "field")
+          member ||= receiver if Noir::TreeSitter.node_type(receiver) == "identifier"
+          next unless member && Noir::TreeSitter.node_text(member, source) == selector
+        end
+        route = Route.new("GET", "/**", Noir::TreeSitter.call_name_row(node), nil, false,
+          [] of String, [] of String, [] of String, [] of String, [] of Tuple(String, Int32))
+        (found[name] ||= [] of Route) << route
+      end
+      # Keep static endpoints after verb routes, in configured method order.
+      selectors.keys.flat_map { |name| found[name]? || [] of Route }
     end
 
     # ---- traversal ---------------------------------------------------
@@ -204,6 +234,7 @@ module Noir
       form_params = [] of String
       header_params = [] of String
       cookie_params = [] of String
+      body_params = [] of String
       body_type : String? = nil
       has_body = false
       callees = [] of Tuple(String, Int32)
@@ -225,6 +256,9 @@ module Noir
             has_body = true
           end
         end
+        if has_body && body_type.nil? && (body_re = config.body_read_re)
+          body_params = JvmTsHelpers.extract_json_body_keys(Noir::TreeSitter.node_text(body, source), body_re)
+        end
         # JavaCalleeExtractor takes (name, file_path, line); the route
         # extractor doesn't carry the file path, so drop the placeholder
         # here and let the analyzer attach the real path when it builds
@@ -238,7 +272,7 @@ module Noir
       end
 
       routes << Route.new(verb, full_path, line, body_type, has_body,
-        query_params, form_params, header_params, cookie_params, callees, protocol)
+        query_params, form_params, header_params, cookie_params, callees, protocol, body_params)
     end
 
     private def emit_handler_route(call : LibTreeSitter::TSNode,
@@ -341,29 +375,6 @@ module Noir
 
     # ---- shape helpers ----------------------------------------------
 
-    # `app.get("/x", ...)` and `Spark.get("/x", ...)` both produce
-    # a `method_invocation` whose last `identifier` child before the
-    # `argument_list` is the method name. Static unqualified calls
-    # (`get("/x", ...)` after a static import) only have a single
-    # `identifier` child preceding the `argument_list`.
-    private def method_invocation_method_name(call : LibTreeSitter::TSNode, source : String) : String
-      if name_node = Noir::TreeSitter.field(call, "name")
-        return Noir::TreeSitter.node_text(name_node, source)
-      end
-
-      result = ""
-      Noir::TreeSitter.each_named_child(call) do |child|
-        ty = Noir::TreeSitter.node_type(child)
-        case ty
-        when "identifier"
-          result = Noir::TreeSitter.node_text(child, source)
-        when "argument_list"
-          break
-        end
-      end
-      result
-    end
-
     # A route path starts with `/` (or `*`); anything else that survives the
     # route-invocation test is a `Map#put` / `ResultSet#get` / `Config#get`
     # key (`templateMap.put("k", new Foo())`, `row.get("C", String.class)`).
@@ -373,7 +384,8 @@ module Noir
     # `post("new", new CreateHandler())`) when something else says "route":
     # the pattern has a slash or a `{param}` / `:param` / `<param>`, the call
     # sits in a `path()` / `routes()` body, or it is `addHandler(HandlerType.X,
-    # ..)`. A class literal never counts as a handler here: it is `Config#get`'s
+    # ..)`. A `Handler` field or factory call (`Ctrl.feed`, `ctrl.feed()`)
+    # counts as a handler object there. A class literal never counts as a handler here: it is `Config#get`'s
     # type argument.
     private def route_path?(call : LibTreeSitter::TSNode,
                             source : String,
@@ -392,7 +404,7 @@ module Noir
       return false unless args
       Noir::TreeSitter.each_named_arg(args) do |arg|
         case Noir::TreeSitter.node_type(arg)
-        when "object_creation_expression"
+        when "object_creation_expression", "field_access", "method_invocation"
           return true
         when "identifier"
           return true if handler_vars.has_key?(Noir::TreeSitter.node_text(arg, source))
@@ -416,31 +428,6 @@ module Noir
       false
     end
 
-    private def lambda_or_reference_argument?(call : LibTreeSitter::TSNode) : Bool
-      args = argument_list_node(call)
-      return false unless args
-      Noir::TreeSitter.each_named_arg(args) do |arg|
-        return true if {"lambda_expression", "method_reference"}.includes?(Noir::TreeSitter.node_type(arg))
-      end
-      false
-    end
-
-    private def first_string_argument(call : LibTreeSitter::TSNode,
-                                      source : String,
-                                      constants : Hash(String, String)) : String?
-      args = argument_list_node(call)
-      return unless args
-      Noir::TreeSitter.each_named_arg(args) do |arg|
-        case Noir::TreeSitter.node_type(arg)
-        when "string_literal", "identifier", "field_access", "scoped_identifier", "binary_expression", "parenthesized_expression"
-          if value = resolve_string_value(arg, source, constants)
-            return value
-          end
-        end
-      end
-      nil
-    end
-
     private def first_http_method_argument(call : LibTreeSitter::TSNode, source : String) : String?
       args = argument_list_node(call)
       return unless args
@@ -455,68 +442,6 @@ module Noir
       nil
     end
 
-    private def resolve_string_value(node : LibTreeSitter::TSNode,
-                                     source : String,
-                                     constants : Hash(String, String),
-                                     depth = 0) : String?
-      return if depth > 16
-
-      case Noir::TreeSitter.node_type(node)
-      when "string_literal"
-        Noir::TreeSitter.decode_string_literal(node, source)
-      when "identifier", "field_access", "scoped_identifier"
-        resolve_constant_reference(Noir::TreeSitter.node_text(node, source), constants)
-      when "binary_expression"
-        return unless Noir::TreeSitter.node_text(node, source).includes?("+")
-        left = Noir::TreeSitter.field(node, "left")
-        right = Noir::TreeSitter.field(node, "right")
-        return unless left && right
-        left_value = resolve_string_value(left, source, constants, depth + 1)
-        right_value = resolve_string_value(right, source, constants, depth + 1)
-        return unless left_value && right_value
-        "#{left_value}#{right_value}"
-      when "parenthesized_expression"
-        Noir::TreeSitter.each_named_child(node) do |child|
-          if value = resolve_string_value(child, source, constants, depth + 1)
-            return value
-          end
-        end
-      end
-    end
-
-    private def resolve_constant_reference(name : String, constants : Hash(String, String)) : String?
-      if resolved = constants[name]?
-        return resolved
-      end
-
-      suffix = ".#{name}"
-      matches = constants.compact_map do |key, value|
-        key.ends_with?(suffix) ? value : nil
-      end.uniq!
-      matches.size == 1 ? matches.first : nil
-    end
-
-    private def first_class_literal_type(call : LibTreeSitter::TSNode, source : String) : String?
-      args = argument_list_node(call)
-      return unless args
-      Noir::TreeSitter.each_named_arg(args) do |arg|
-        next unless Noir::TreeSitter.node_type(arg) == "class_literal"
-        Noir::TreeSitter.each_named_child(arg) do |child|
-          if Noir::TreeSitter.node_type(child) == "type_identifier"
-            return Noir::TreeSitter.node_text(child, source)
-          end
-        end
-      end
-      nil
-    end
-
-    private def argument_list_node(call : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
-      Noir::TreeSitter.each_named_child(call) do |child|
-        return child if Noir::TreeSitter.node_type(child) == "argument_list"
-      end
-      nil
-    end
-
     # True when `call` has exactly one argument. Used to tell apart
     # Javalin's `header`/`cookie` request-read overload (1 arg) from
     # their response-setter overloads (2+ args: name, value[, maxAge]).
@@ -524,24 +449,6 @@ module Noir
       args = argument_list_node(call)
       return false unless args
       Noir::TreeSitter.named_arg_count(args) == 1
-    end
-
-    # Pull the lambda's body (`block` or expression) out of the
-    # call's argument list. Returns nil if no lambda is passed.
-    private def lambda_body_in_args(call : LibTreeSitter::TSNode) : LibTreeSitter::TSNode?
-      args = argument_list_node(call)
-      return unless args
-      Noir::TreeSitter.each_named_arg(args) do |arg|
-        next unless Noir::TreeSitter.node_type(arg) == "lambda_expression"
-        Noir::TreeSitter.each_named_arg(arg) do |child|
-          ty = Noir::TreeSitter.node_type(child)
-          # The lambda parameter list (identifier / formal_parameters /
-          # inferred_parameters) precedes the body — skip it.
-          next if ty == "identifier" || ty == "formal_parameters" || ty == "inferred_parameters"
-          return child
-        end
-      end
-      nil
     end
 
     private def method_reference_body_in_args(call : LibTreeSitter::TSNode,
@@ -618,21 +525,6 @@ module Noir
       nil
     end
 
-    private def method_body_index(root : LibTreeSitter::TSNode, source : String) : Hash(String, LibTreeSitter::TSNode)
-      bodies = Hash(String, LibTreeSitter::TSNode).new
-
-      walk_method_declarations(root) do |method|
-        name_node = Noir::TreeSitter.field(method, "name")
-        body = Noir::TreeSitter.field(method, "body")
-        next unless name_node && body
-
-        name = Noir::TreeSitter.node_text(name_node, source)
-        bodies[name] ||= body
-      end
-
-      bodies
-    end
-
     # Local variables declared as `Handler` (or `*Handler`) whose
     # initializer is a lambda / method reference / anonymous Handler
     # class. Used both to accept `app.get("/x", handlerVar)` as a real
@@ -697,22 +589,6 @@ module Noir
         return object_creation_handle_body(init, source)
       end
       nil
-    end
-
-    private def walk_method_declarations(node : LibTreeSitter::TSNode, depth : Int32 = 0, &block : LibTreeSitter::TSNode ->)
-      # Bound recursion like the sibling `walk`/`scan_handler` walkers in
-      # this file. Real code never nests method declarations anywhere near
-      # MAX_AST_DEPTH, so this is output-preserving; it only stops runaway
-      # recursion on pathologically deep input (see extractor_recursion_depth_spec).
-      return if depth > Noir::TreeSitter::MAX_AST_DEPTH
-
-      if Noir::TreeSitter.node_type(node) == "method_declaration"
-        block.call(node)
-      end
-
-      Noir::TreeSitter.each_named_child(node) do |child|
-        walk_method_declarations(child, depth + 1, &block)
-      end
     end
 
     private def walk_local_variable_declarations(node : LibTreeSitter::TSNode, depth : Int32 = 0, &block : LibTreeSitter::TSNode ->)
@@ -800,7 +676,23 @@ module Noir
       receiver = Noir::TreeSitter.field(call, "object")
       return true unless receiver
       return true if functional_handler_argument?(call, source, handler_vars)
+      return true if handler_expression_argument?(call, source)
       config.router_receivers.includes?(receiver_key(receiver, source))
+    end
+
+    # `app.get("/users", UserController.fetchAll)` / `users.create()`: a
+    # `Handler` field or factory call. Taken only after a `/` path literal,
+    # because `map.put("k", other.value)` has the same shape.
+    private def handler_expression_argument?(call : LibTreeSitter::TSNode, source : String) : Bool
+      args = argument_list_node(call)
+      return false unless args
+      first = Noir::TreeSitter.first_named_arg(args)
+      return false unless first && Noir::TreeSitter.node_type(first) == "string_literal"
+      return false unless Noir::TreeSitter.node_text(first, source).starts_with?("\"/")
+      Noir::TreeSitter.each_named_arg(args) do |arg|
+        return true if Noir::TreeSitter.node_type(arg).in?("field_access", "method_invocation")
+      end
+      false
     end
 
     # Last dotted segment of the receiver expression: `redirect` for

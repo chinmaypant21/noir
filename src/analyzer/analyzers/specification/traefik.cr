@@ -1,5 +1,6 @@
 require "../../engines/specification_engine"
 require "../../../utils/top_level_split"
+require "../../../miniparsers/traefik_compose"
 require "set"
 
 module Analyzer::Specification
@@ -7,11 +8,12 @@ module Analyzer::Specification
     analyzer_for "traefik"
 
     METHOD_ANY = "ANY"
+    MATCHER_RE = /([A-Za-z]+)\s*\(((?:\s*+(?:`[^`]*+`|'[^']*+'|"[^"]*+")\s*+,?)*+)\s*\)/
 
     def analyze
       # Shared across every file so one route defined in two providers
       # (a TOML and a YAML dynamic-config pair) is emitted once.
-      seen = Set(String).new
+      seen = Hash({String, String}, Int32).new
 
       each_spec_file_with_details(Noir::LocatorKeys::TRAEFIK_SPEC) do |path, details|
         content = read_file_content(path)
@@ -25,22 +27,17 @@ module Analyzer::Specification
       @result
     end
 
-    private def process_yaml(content : String, details : Details, seen : Set(String))
-      docs = split_yaml_documents(content)
-      docs.each do |doc|
-        next if doc.strip.empty?
-        begin
-          data = YAML.parse(doc)
-          extract_dynamic_config_rules(data).each { |rule| parse_rule(rule, details, seen) }
-          extract_compose_label_rules(data).each { |rule| parse_rule(rule, details, seen) }
-          extract_ingress_route_rules(data).each { |rule| parse_rule(rule, details, seen) }
-        rescue e
-          logger.debug "Failed to parse Traefik YAML document: #{e}"
-        end
+    private def process_yaml(content : String, details : Details, seen : Hash({String, String}, Int32))
+      parse_all_yaml_template(content).each do |data|
+        extract_dynamic_config_rules(data).each { |rule| parse_rule(rule, details, seen) }
+        Noir::TraefikCompose.each_router_rule(data) { |rule| parse_rule(rule, details, seen) }
+        extract_ingress_route_rules(data).each { |rule| parse_rule(rule, details, seen) }
       end
+    rescue e
+      logger.debug "Failed to parse Traefik YAML document: #{e}"
     end
 
-    private def process_toml(content : String, details : Details, seen : Set(String))
+    private def process_toml(content : String, details : Details, seen : Hash({String, String}, Int32))
       current_section = ""
 
       content.each_line do |line|
@@ -60,11 +57,6 @@ module Analyzer::Specification
       end
     end
 
-    private def split_yaml_documents(content : String) : Array(String)
-      docs = content.split(/^---\s*$/)
-      docs.empty? ? [content] : docs
-    end
-
     private def extract_dynamic_config_rules(data : YAML::Any) : Array(String)
       rules = [] of String
       return rules unless root = data.as_h?
@@ -76,39 +68,8 @@ module Analyzer::Specification
 
       routers_h.each_value do |router_any|
         next unless router = router_any.as_h?
-        rule = router[YAML::Any.new("rule")]?.try(&.to_s)
+        rule = router[YAML::Any.new("rule")]?.try(&.as_s?)
         rules << rule if rule
-      end
-
-      rules
-    end
-
-    private def extract_compose_label_rules(data : YAML::Any) : Array(String)
-      rules = [] of String
-      return rules unless root = data.as_h?
-      services = root[YAML::Any.new("services")]?
-      return rules unless services_h = services.try(&.as_h?)
-
-      services_h.each_value do |service_any|
-        next unless service = service_any.as_h?
-        labels = service[YAML::Any.new("labels")]?
-        next if labels.nil?
-
-        if labels_h = labels.try(&.as_h?)
-          labels_h.each do |k, v|
-            key = k.to_s
-            next unless traefik_rule_label?(key)
-            rules << v.to_s
-          end
-        elsif labels_a = labels.try(&.as_a?)
-          labels_a.each do |entry|
-            value = entry.to_s
-            next unless match = value.match(/^(traefik\.http\.routers\.[^.]+\.rule)\s*=\s*(.+)$/)
-            key = match[1]
-            next unless traefik_rule_label?(key)
-            rules << strip_quotes(match[2].strip)
-          end
-        end
       end
 
       rules
@@ -128,31 +89,33 @@ module Analyzer::Specification
 
       routes_a.each do |route_any|
         next unless route = route_any.as_h?
-        match = route[YAML::Any.new("match")]?.try(&.to_s)
+        match = route[YAML::Any.new("match")]?.try(&.as_s?)
         rules << match if match
       end
 
       rules
     end
 
-    private def traefik_rule_label?(key : String) : Bool
-      key.starts_with?("traefik.http.routers.") && key.ends_with?(".rule")
-    end
-
-    private def parse_rule(rule : String, details : Details, seen : Set(String))
+    private def parse_rule(rule : String, details : Details, seen : Hash({String, String}, Int32))
       alternatives = split_top_level(rule, "||")
       alternatives.each do |alt|
         methods = [] of String
         paths = [] of String
         regex_paths = Set(String).new
+        literal_prefix = false
 
         scan_matchers(alt) do |name, args|
           case name.downcase
-          when "path", "pathprefix"
-            args.each { |arg| paths << normalize_path(arg) }
+          when "path"
+            args.each { |arg| paths << Noir::URLPath.normalize(arg.strip) }
+          when "pathprefix"
+            args.each do |arg|
+              literal_prefix = arg.starts_with?('/') && !arg.matches?(/[{}*?#]/)
+              paths << Noir::URLPath.normalize(arg.strip)
+            end
           when "pathregexp"
             args.each do |arg|
-              path = normalize_path(Noir::URLPath.strip_regex_anchors(arg))
+              path = Noir::URLPath.normalize(Noir::URLPath.strip_regex_anchors(arg).strip)
               paths << path
               regex_paths << path if Noir::URLPath.regex_route?(arg.strip)
             end
@@ -161,6 +124,13 @@ module Analyzer::Specification
           end
         end
 
+        # A second path/method matcher or a nested alternative changes the
+        # scope of the prefix. Only mark a literal prefix that bounds the
+        # whole branch, since the query uses it to cover other paths.
+        prefix_tag = if literal_prefix && paths.size == 1 && methods.size <= 1 && !alt.includes?('!') && !alt.includes?("||")
+                       location = details.code_paths.first?
+                       Tag.new("traefik-path-type", "prefix", "traefik_analyzer", location.try(&.path), location.try(&.line))
+                     end
         paths = ["/"] of String if paths.empty?
         # A rule with no `Method()` matcher matches every verb. `GET` claimed
         # the route answered one verb and hid the rest; `ANY` is the label the
@@ -169,11 +139,15 @@ module Analyzer::Specification
 
         paths.each do |path|
           methods.each do |method|
-            key = "#{method}::#{path}"
-            next if seen.includes?(key)
-            seen << key
+            key = {method, path}
+            if index = seen[key]?
+              @result[index].add_tag(prefix_tag) if prefix_tag
+              next
+            end
+            seen[key] = @result.size
             endpoint = Endpoint.new(path, method, [] of Param, details)
             endpoint.kind = "regex" if regex_paths.includes?(path)
+            endpoint.add_tag(prefix_tag) if prefix_tag
             @result << endpoint
           end
         end
@@ -181,7 +155,9 @@ module Analyzer::Specification
     end
 
     private def scan_matchers(expression : String, & : String, Array(String) ->)
-      expression.scan(/([A-Za-z]+)\s*\(([^)]*)\)/) do |match|
+      # The argument list is read as quoted strings, so a `)` inside one
+      # (`PathRegexp(`^/(v1|v2)/`)`) does not end the matcher.
+      expression.scan(MATCHER_RE) do |match|
         next unless match.size >= 3
         name = match[1]
         args = extract_quoted_values(match[2])
@@ -227,18 +203,6 @@ module Analyzer::Specification
 
     private def split_top_level(input : String, delimiter : String) : Array(String)
       Noir::TopLevelSplit.split(input, delimiter, SPLIT_RULES)
-    end
-
-    private def normalize_path(path : String) : String
-      cleaned = path.strip
-      return "/" if cleaned.empty?
-      cleaned.starts_with?('/') ? cleaned : "/#{cleaned}"
-    end
-
-    private def strip_quotes(value : String) : String
-      return value[1...-1] if value.starts_with?('"') && value.ends_with?('"') && value.size >= 2
-      return value[1...-1] if value.starts_with?('\'') && value.ends_with?('\'') && value.size >= 2
-      value
     end
 
     private def unescape_toml_string(value : String) : String

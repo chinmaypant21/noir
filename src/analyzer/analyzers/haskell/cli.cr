@@ -38,6 +38,11 @@ module Analyzer::Haskell
     # won't match.
     TURTLE_ARG_FN = /(?<![A-Za-z0-9_'])arg\s+(?:[A-Za-z_][\w.']*|\([^()]*\))\s+"([A-Za-z0-9][\w-]*)"\s+"[^"]*"/
 
+    # System.Console.GetOpt: `Option "i" ["include"] ...` or `Option ['v'] ["verbose", "debug"] ...`
+    GETOPT_MARKER = /\bimport\s+(?:qualified\s+)?System\.Console\.GetOpt\b/
+    GETOPT_OPTION = /(?<![A-Za-z0-9_'])Option\s+(?:"[^"]*"|\[[^\]]*\])\s+\[([^\]]+)\]/
+    QUOTED_FLAG   = /"([A-Za-z0-9][\w-]*)"/
+
     # Turtle re-exports Turtle.Options from the top-level Turtle module,
     # which is used pervasively for plain shell scripting too, so gate on
     # either the qualified submodule import or an explicit `options` name
@@ -47,56 +52,60 @@ module Analyzer::Haskell
     MARKERS = /\bimport\s+(?:qualified\s+)?Options\.Applicative\b|\b(?:execParser|strOption|subparser|hsubparser)\b|\bimport\s+(?:qualified\s+)?System\.Console\.(?:GetOpt|CmdArgs)\b|\bgetArgs\b|#{TURTLE_MARKERS}/
     WEB_RE  = /\bimport\s+(?:qualified\s+)?(?:Web\.Scotty|Servant|Yesod|Network\.Wai)\b/
 
-    # Per-path test-file gate. A precompiled `Regex.union` (PCRE2 JIT)
-    # replaces the two OR-ed `String#includes?` scans it used to run --
-    # provably equivalent since union auto-escapes each literal, and a
-    # single regex pass over `lower` is cheaper than two substring scans.
-    TEST_PATH_RE = Regex.union("/test/", "_spec.")
-
     def analyze
       endpoints = {} of String => Endpoint
       [".hs", ".lhs"].each do |ext|
         get_files_by_extension(ext).each do |path|
-          next if cli_test_path?(path)
+          next if file_role(path, Noir::FileRole::CLI_SPEC, Noir::FileRole::HASKELL_TEST_DIR).test?
           next unless File.exists?(path)
           begin
             content = read_file_content(path)
             next unless content.matches?(MARKERS)
+            next if file_role(path, Noir::FileRole::HASKELL_TEST_FILE, content: content).test?
+
             root_url = "cli://#{cli_binary_name(path)}"
             emit_env = !content.matches?(WEB_RE)
-            content.each_line.with_index do |raw_line, index|
+            has_getopt = content.matches?(GETOPT_MARKER)
+            # Strip both `--` line comments and nested `{- -}` block comments
+            # while preserving line numbers so commented-out options never leak.
+            cleaned = Helper.strip_haskell_comments(content)
+
+            cleaned.each_line.with_index do |line, index|
               line_no = index + 1
-              # Strip trailing `-- ...` line comments before matching so
-              # commented-out/stale code (e.g. `-- arg count "old" "x"`)
-              # never contributes bogus params.
-              line = strip_line_comment(raw_line)
               # optparse-applicative defines subcommand option parsers in
               # separate top-level bindings, so a sticky cursor would
               # misattribute later root globals. Scope a `command "x"` only to
               # options on the SAME line (the common inline shape); otherwise
               # attribute to the root.
               target = root_url
-              if m = line.match(COMMAND)
-                target = "#{root_url}/#{m[1]}"
+              if cmd = line.match(COMMAND)
+                target = "#{root_url}/#{cmd[1]}"
                 fetch_endpoint(endpoints, target, path, line_no)
               end
-              if m = line.match(LONG)
-                fetch_endpoint(endpoints, target, path, line_no).push_param(Param.new(m[1], "", "flag"))
+              line.scan(LONG) do |match|
+                fetch_endpoint(endpoints, target, path, line_no).push_param(Param.new(match[1], "", "flag"))
               end
-              if m = line.match(ARGUMENT)
-                fetch_endpoint(endpoints, target, path, line_no).push_param(Param.new(m[1].downcase, "", "argument"))
+              line.scan(ARGUMENT) do |match|
+                fetch_endpoint(endpoints, target, path, line_no).push_param(Param.new(match[1].downcase, "", "argument"))
               end
-              if m = line.match(TURTLE_OPT)
-                fetch_endpoint(endpoints, target, path, line_no).push_param(Param.new(m[1], "", "flag"))
+              line.scan(TURTLE_OPT) do |match|
+                fetch_endpoint(endpoints, target, path, line_no).push_param(Param.new(match[1], "", "flag"))
               end
-              if m = line.match(TURTLE_SWITCH)
-                fetch_endpoint(endpoints, target, path, line_no).push_param(Param.new(m[1], "", "flag"))
+              line.scan(TURTLE_SWITCH) do |match|
+                fetch_endpoint(endpoints, target, path, line_no).push_param(Param.new(match[1], "", "flag"))
               end
-              if m = line.match(TURTLE_ARG)
-                fetch_endpoint(endpoints, target, path, line_no).push_param(Param.new(m[1], "", "argument"))
+              line.scan(TURTLE_ARG) do |match|
+                fetch_endpoint(endpoints, target, path, line_no).push_param(Param.new(match[1], "", "argument"))
               end
-              if m = line.match(TURTLE_ARG_FN)
-                fetch_endpoint(endpoints, target, path, line_no).push_param(Param.new(m[1], "", "argument"))
+              line.scan(TURTLE_ARG_FN) do |match|
+                fetch_endpoint(endpoints, target, path, line_no).push_param(Param.new(match[1], "", "argument"))
+              end
+              if has_getopt && line.includes?("Option")
+                line.scan(GETOPT_OPTION) do |gm|
+                  gm[1].scan(QUOTED_FLAG) do |fm|
+                    fetch_endpoint(endpoints, root_url, path, line_no).push_param(Param.new(fm[1], "", "flag"))
+                  end
+                end
               end
               if emit_env
                 line.scan(GET_ENV) { |em| fetch_endpoint(endpoints, root_url, path, line_no).push_param(Param.new(em[1], "", "env")) }
@@ -120,41 +129,6 @@ module Analyzer::Haskell
         end
       end
       stem
-    end
-
-    # Truncates a line at the start of a `--` line comment, ignoring any
-    # `--` that appears inside a double-quoted string literal. Naive (no
-    # handling of nested block comments or non-string escapes beyond `\"`)
-    # but sufficient to keep stale/commented-out code from feeding the
-    # option/argument extractors above.
-    private def strip_line_comment(line : String) : String
-      in_string = false
-      escaped = false
-      chars = line.chars
-      chars.each_with_index do |c, i|
-        if in_string
-          if escaped
-            escaped = false
-          elsif c == '\\'
-            escaped = true
-          elsif c == '"'
-            in_string = false
-          end
-        else
-          if c == '"'
-            in_string = true
-          elsif c == '-' && chars[i + 1]? == '-'
-            return chars[0...i].join
-          end
-        end
-      end
-      line
-    end
-
-    private def cli_test_path?(path : String) : Bool
-      # Scan-base-relative, never absolute: a `test/` directory ABOVE the
-      # scan base is not this project's test tree.
-      base_relative_path(path).downcase.matches?(TEST_PATH_RE)
     end
   end
 end

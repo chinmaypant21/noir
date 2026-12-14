@@ -27,10 +27,14 @@ module Analyzer::Javascript
     PACKAGE_MARKERS  = ["@react-router/dev"]
     CONFIG_BASENAMES = ["react-router.config.ts", "react-router.config.js", "react-router.config.mjs", "react-router.config.cjs"]
 
+    # `basename: "/my-app"` in the React Router config, literal strings only.
+    BASENAME_RE = /\bbasename\s*:\s*(['"`])(\/[^'"`$]*)\1/
+
     def analyze
       result = [] of Endpoint
       include_callee = callees_needed?
       apps = react_router_apps
+      bases = config_base_paths(CONFIG_BASENAMES, BASENAME_RE)
 
       # Expanded path → path as scanned, so a config's `routes/user.tsx`
       # lands on the same path string every other endpoint reports.
@@ -41,12 +45,16 @@ module Analyzer::Javascript
 
       # Expanded app directory → whether it opts into the file convention.
       flat_dirs = {} of String => Bool
+      # App directories built by `react-router-auto-routes`' `autoRoutes()`.
+      auto_dirs = Set(String).new
       apps.each do |app_dir, config_paths|
         flat = false
         declared = false
         config_paths.each do |config_path|
           config = begin
-            Noir::TreeSitterReactRouterConfigExtractor.extract(read_file_content(config_path))
+            source = read_file_content(config_path)
+            auto_dirs << app_dir if source.matches?(AUTO_ROUTES_RE)
+            Noir::TreeSitterReactRouterConfigExtractor.extract(source, config_path)
           rescue e
             logger.debug "Error reading route config #{config_path}: #{e.message}"
             Noir::SkippedFiles.record(tech, config_path, e.message.presence || e.class.name)
@@ -56,7 +64,7 @@ module Analyzer::Javascript
           declared ||= !config.routes.empty?
 
           config.routes.each do |route|
-            url = config_url(route.path)
+            url = with_config_base(config_url(route.path), config_path, bases)
             if module_path = modules[File.expand_path(route.file, app_dir)]?
               endpoints = module_endpoints(url, module_path, include_callee)
               result.concat(endpoints) if endpoints
@@ -68,20 +76,41 @@ module Analyzer::Javascript
         end
         # A config that declares nothing we read (a community convention such
         # as `autoRoutes()`) falls back to the file convention.
-        flat_dirs[app_dir] = flat || !declared
+        flat_dirs[app_dir] = flat || (!declared && !auto_dirs.includes?(app_dir))
       end
 
       roots = project_roots
       mutex = Mutex.new
       parallel_file_scan(EXTENSIONS) do |path|
         next unless path_under_project_roots?(path, roots)
-        next unless name = flat_route_name(path, flat_dirs)
+        next unless name = auto_route_name(path, auto_dirs) || flat_route_name(path, flat_dirs)
 
-        endpoints = module_endpoints(url_for(name), path, include_callee)
+        endpoints = module_endpoints(with_config_base(url_for(name), path, bases), path, include_callee)
         mutex.synchronize { result.concat(endpoints) } if endpoints
       end
 
       result
+    end
+
+    AUTO_ROUTES_RE = /\bautoRoutes\s*\(/
+    # Index and layout modules sit at their folder's URL; `route` is the
+    # legacy name for the index.
+    AUTO_FOLDER_MODULES = Set{"index", "_index", "route", "_layout"}
+
+    # `react-router-auto-routes`: every module under `<app>/routes/` is a
+    # route; folders are path segments like dots (`blog/$slug.tsx` and
+    # `blog.$slug.tsx` are `/blog/{slug}`), `+`-prefixed entries are
+    # colocated files, and dotfiles are ignored. The flat name it returns
+    # goes through Remix's `url_for`, which owns `$x`, `$`, `_x` and `(x)`.
+    private def auto_route_name(path : String, auto_dirs : Set(String)) : String?
+      return if auto_dirs.empty?
+      expanded = Noir::PathScope.expand(path)
+      app_dir = auto_dirs.find { |dir| expanded.starts_with?("#{dir}/routes/") } || return
+      parts = expanded[(app_dir.size + "/routes/".size)..].split('/')
+      leaf = strip_extension(parts.pop)
+      return if (parts + [leaf]).any? { |part| part.starts_with?('+') || part.starts_with?('.') }
+      parts << leaf unless AUTO_FOLDER_MODULES.includes?(leaf)
+      parts.join('.')
     end
 
     private def project_roots : Array(String)

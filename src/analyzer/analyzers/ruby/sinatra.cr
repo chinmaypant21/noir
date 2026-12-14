@@ -1,5 +1,7 @@
 require "../../engines/ruby_engine"
 require "../../../utils/call_fold"
+require "../../../utils/jvm_delimiter"
+require "../../../utils/top_level_split"
 
 module Analyzer::Ruby
   class Sinatra < RubyEngine
@@ -13,6 +15,7 @@ module Analyzer::Ruby
         next unless path.ends_with?(".rb") || path.ends_with?(".ru")
         next if ruby_non_production_path?(path)
         content = ruby_source(path)
+        next unless ruby_sinatra_route_candidate?(content)
         # `get "/books", to: "books.index"` inside a Rails or Hanami route
         # table is the same line as a Sinatra route to a line-based matcher.
         # Sinatra has no `config/routes.rb` convention of its own, so a file
@@ -31,6 +34,7 @@ module Analyzer::Ruby
         prefix_stack = [] of NamedTuple(depth: Int32, path: String)
         mount_prefix = ""
         depth = 0
+        json_body = RubyJsonBody.new
         lines.each_with_index do |line, index|
           next unless line.valid_encoding?
           # Skip Ruby comment lines — `sinatra-contrib/lib/sinatra/
@@ -55,6 +59,8 @@ module Analyzer::Ruby
 
           route_endpoints = line_to_endpoints(stripped)
           unless route_endpoints.empty?
+            # A body parsed in an earlier route is not this route's body.
+            json_body = RubyJsonBody.new
             route_endpoints.each do |endpoint|
               endpoint.url = sinatra_prefixed_path(prefix_stack, endpoint.url, mount_prefix)
               details = Details.new(PathInfo.new(path, index + 1))
@@ -72,19 +78,21 @@ module Analyzer::Ruby
             end
           end
 
-          line_to_params(param_lines[index].lstrip).each do |param|
-            target_endpoints = if route_endpoints.empty?
-                                 if (route_depth = active_route_depth) && !active_route_endpoints.empty? && depth >= route_depth
-                                   active_route_endpoints
-                                 else
-                                   [] of Endpoint
-                                 end
+          target_endpoints = if route_endpoints.empty?
+                               if (route_depth = active_route_depth) && !active_route_endpoints.empty? && depth >= route_depth
+                                 active_route_endpoints
                                else
-                                 route_endpoints
+                                 [] of Endpoint
                                end
+                             else
+                               route_endpoints
+                             end
 
+          unless target_endpoints.empty?
+            params = line_to_params(param_lines[index].lstrip)
+            params.concat ruby_json_body_params(param_lines[index], json_body)
             target_endpoints.each do |endpoint|
-              endpoint.push_param(param)
+              params.each { |param| endpoint.push_param(param) }
             end
           end
 
@@ -111,12 +119,12 @@ module Analyzer::Ruby
     RACK_URLMAP_RE    = /Rack::URLMap\.new\s*\(([^)]*)\)/m
     RACK_URLMAP_PAIR  = /['"]([^'"]*)['"]\s*=>\s*(?:::)?([A-Z][\w:]*)/
     RACK_CLASS_DEF_RE = /^class\s+(?:::)?([A-Z][\w:]*)/
+    # The `run` of a one-line `map('/users') { run UsersController }`.
+    RACK_INLINE_RUN_RE = /\brun\s*\(?\s*(?:::)?([A-Z][\w:]*)/
 
     # `map "/api/v1" do run Api end` and `run Rack::URLMap.new("/x" => App)`
     # in every rackup file. Class names compare on their last `::` segment.
-    # ponytail: a mapped class's prefix applies from its `class` line to the
-    # end of the file (or the next mapped class), not to its exact `end`;
-    # good enough for one-app-per-file.
+    # The prefix extends from the class declaration to the next mapped class or the end of the file.
     private def build_rack_mounts : Array(RackMount)
       mounts = [] of RackMount
       get_files_by_extension(".ru").each do |path|
@@ -129,7 +137,11 @@ module Analyzer::Ruby
           stripped = Noir::RubyCalleeExtractor.strip_comment(line, preserve_strings: true).strip
           if mm = stripped.match(RACK_MAP_RE)
             maps << {depth: depth + 1, path: mm[1]}
-          elsif rm = stripped.match(RACK_RUN_RE)
+            rm = mm.post_match.match(RACK_INLINE_RUN_RE)
+          else
+            rm = stripped.match(RACK_RUN_RE)
+          end
+          if rm
             prefix = sinatra_prefixed_path(maps, "")
             mounts << RackMount.new(root, rm[1].split("::").last, prefix) unless prefix == "/"
           end
@@ -213,16 +225,22 @@ module Analyzer::Ruby
       return params unless content.includes?('[') || content.includes?("fetch")
 
       content.scan(/param\[\s*(?::(\w+)|['"]([^'"]+)['"])\s*\]/) do |m|
+        next unless ruby_code_position?(content, m.begin(0))
+
         name = (m[1]? || m[2]?).to_s.strip
         params << Param.new(name, "", "query") unless name.empty? || SINATRA_RESERVED_PARAMS.includes?(name)
       end
 
       content.scan(/params\[\s*(?::(\w+)|['"]([^'"]+)['"])\s*\]/) do |m|
+        next unless ruby_code_position?(content, m.begin(0))
+
         name = (m[1]? || m[2]?).to_s.strip
         params << Param.new(name, "", "query") unless name.empty? || SINATRA_RESERVED_PARAMS.includes?(name)
       end
 
       content.scan(/params\.fetch\s*\(\s*(?::(\w+)|['"]([^'"]+)['"])/) do |m|
+        next unless ruby_code_position?(content, m.begin(0))
+
         name = (m[1]? || m[2]?).to_s.strip
         params << Param.new(name, "", "query") unless name.empty?
       end
@@ -232,11 +250,15 @@ module Analyzer::Ruby
       end
 
       content.scan(/headers\[\s*(?::(\w+)|['"]([^'"]+)['"])\s*\]/) do |m|
+        next unless ruby_code_position?(content, m.begin(0))
+
         name = (m[1]? || m[2]?).to_s.strip
         params << Param.new(name, "", "header") unless name.empty?
       end
 
       content.scan(/cookies\[\s*(?::(\w+)|['"]([^'"]+)['"])\s*\]/) do |m|
+        next unless ruby_code_position?(content, m.begin(0))
+
         name = (m[1]? || m[2]?).to_s.strip
         params << Param.new(name, "", "cookie") unless name.empty?
       end
@@ -246,17 +268,10 @@ module Analyzer::Ruby
 
     private def sinatra_prefixed_path(prefix_stack : Array(NamedTuple(depth: Int32, path: String)), path : String, mount_prefix : String = "") : String
       parts = [] of String
-      append_sinatra_path(parts, mount_prefix)
-      prefix_stack.each { |entry| append_sinatra_path(parts, entry[:path]) }
-      append_sinatra_path(parts, path)
+      parts.concat(Noir::URLPath.trimmed_segments(mount_prefix))
+      prefix_stack.each { |entry| parts.concat(Noir::URLPath.trimmed_segments(entry[:path])) }
+      parts.concat(Noir::URLPath.trimmed_segments(path))
       parts.empty? ? "/" : "/#{parts.join("/")}"
-    end
-
-    private def append_sinatra_path(parts : Array(String), raw : String)
-      raw.split("/").each do |piece|
-        trimmed = piece.strip
-        parts << trimmed unless trimmed.empty?
-      end
     end
 
     # Net change in block nesting contributed by a single line. Unlike a

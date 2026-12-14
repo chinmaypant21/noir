@@ -26,7 +26,7 @@ See the [official Nix installation guide](https://nixos.org/download.html) for d
 
 ### Enable Flakes
 
-[Flakes](https://wiki.nixos.org/wiki/Flakes) are Nix's modern approach to reproducible project definitions. Enable them by adding this line to `~/.config/nix/nix.conf` (or `/etc/nix/nix.conf`).
+[Flakes](https://wiki.nixos.org/wiki/Flakes) are Nix's newer way to define a reproducible project. Enable them by adding this line to `~/.config/nix/nix.conf` (or `/etc/nix/nix.conf`).
 
 ```
 experimental-features = nix-command flakes
@@ -62,7 +62,7 @@ nix develop
 
 ## Building the Package
 
-The flake also builds the release binary, exactly as `nix profile add github:owasp-noir/noir` does for users. Same flags as every other official build: `--release --no-debug`.
+The flake also builds the release binary, exactly as `nix profile add github:owasp-noir/noir` does for users. It compiles with `--release --no-debug`, like every other official build. The others also pass `--production` to shards; under Nix the pinned `packaging/nix/shards.nix` does that job.
 
 ```sh
 just nix-build
@@ -71,7 +71,7 @@ just nix-build
 
 ## Updating Dependencies
 
-`shards.nix` pins every dependency of the Nix build by revision and hash, and it is generated rather than hand-written. Regenerate it whenever `shard.lock` changes, then verify the two agree.
+`packaging/nix/shards.nix` pins every dependency of the Nix build by revision and hash, and it is generated rather than hand-written. Regenerate it whenever `shard.lock` changes, then verify the two agree.
 
 ```sh
 just nix-update
@@ -88,4 +88,4 @@ nix flake update
 
 ## Next Steps
 
-Proceed with the standard [build and test procedures](../how_to_build/).
+Continue with the usual [build and test steps](../how_to_build/).

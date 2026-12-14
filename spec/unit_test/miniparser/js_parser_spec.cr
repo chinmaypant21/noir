@@ -2,6 +2,23 @@ require "../../spec_helper"
 require "../../../src/miniparsers/js_parser"
 
 describe Noir::JSParser do
+  it "keeps loop paths after a bare return and inside a typed callback" do
+    code = <<-TS
+      import express from 'express';
+      const app = express();
+      ['/asi'].forEach(p => {
+        if (disabled) return
+        app.get(p, handler);
+      });
+      ['/typed'].forEach(function(p): "try" {
+        app.get(p, handler);
+        return "try";
+      });
+      TS
+    routes = Noir::JSParser.new(code, source_path: "app.ts").parse_routes
+    routes.map(&.path).sort!.should eq(["/asi", "/typed"])
+  end
+
   describe "empty route paths" do
     it "keeps '' on app/router receivers, including an inline Fastify plugin's instance" do
       code = <<-JS
@@ -25,6 +42,93 @@ describe Noir::JSParser do
         api.post('', payload);
         JS
       Noir::JSParser.new(code).parse_routes.should be_empty
+    end
+  end
+
+  describe "TypeScript type arguments" do
+    it "reads a route whose verb carries type arguments" do
+      code = <<-TS
+        import Fastify from 'fastify';
+        const app = Fastify();
+        app.post<{ Body: { a: string } }>('/generic', async (req) => req.body.a);
+        app.put<{ Params: P; Body: B }>('/items/:id', async () => 1);
+        app.get<{
+          Querystring: { q?: string; cb: () => void }
+        }>(
+          '/multi',
+          async () => 1
+        );
+        router.get<Promise<Array<T>>>('/nested', handler);
+        TS
+      routes = Noir::JSParser.new(code).parse_routes
+      routes.map { |r| "#{r.method} #{r.raw_path}" }.sort!.should eq(["GET /multi", "GET /nested", "POST /generic", "PUT /items/:id"])
+    end
+
+    it "keeps a comparison around a route intact" do
+      code = <<-JS
+        const express = require('express');
+        if (items.length < 2) { app.get('/inside', (req, res) => {}) }
+        if (n > (m)) { app.post('/after', (req, res) => {}) }
+        JS
+      routes = Noir::JSParser.new(code).parse_routes
+      routes.map(&.raw_path).sort!.should eq(["/after", "/inside"])
+    end
+  end
+
+  describe "TypeScript type arguments next to comparisons" do
+    it "keeps a route between two semicolon-less comparisons" do
+      code = <<-JS
+        const express = require('express')
+        const tooFew = config.workers < 2
+        app.get('/asi-swallowed', (req, res) => res.send('x'))
+        const expired = Date.now() > (config.start + config.ttl)
+        app.get('/asi-after', (req, res) => res.send('y'))
+        JS
+      routes = Noir::JSParser.new(code).parse_routes
+      routes.map(&.raw_path).sort!.should eq(["/asi-after", "/asi-swallowed"])
+    end
+
+    it "keeps a keyword-named verb call between two comparisons" do
+      code = <<-JS
+        const express = require('express')
+        cfg.n < 2
+        router.delete('/asi-keyword-method', h)
+        a > (b)
+        cfg.n < 2
+        this.app.delete('/asi-this-delete', h)
+        x > (y)
+        JS
+      routes = Noir::JSParser.new(code).parse_routes
+      routes.map(&.raw_path).sort!.should eq(["/asi-keyword-method", "/asi-this-delete"])
+    end
+
+    it "keeps a route inside a ternary between comparisons" do
+      code = <<-JS
+        const express = require('express');
+        const x = opts.all < limit ? app.get('/ternary-route', h) : n > (m);
+        const y = a.b < c && app.post('/and-route', h) || d > (e);
+        JS
+      routes = Noir::JSParser.new(code).parse_routes
+      routes.map(&.raw_path).sort!.should eq(["/and-route", "/ternary-route"])
+    end
+
+    it "still reads the type shapes TypeScript route calls use" do
+      code = <<-TS
+        import Fastify from 'fastify';
+        app.get<A<B>, C>('/nested-list', h);
+        app.get<Record<string, Array<{ a: number }>>>('/record', h);
+        app.get<() => void>('/fn', h);
+        app.get<{ cb: (x) => (string) }>('/fn-member', h);
+        app.get<T,>('/trailing', h);
+        app.get<'literal'>('/string-arg', h);
+        app.get<T extends U ? A : B>('/conditional', h);
+        app.get<{
+          a: string;
+          b: number
+        }>('/multi-line', h);
+        TS
+      routes = Noir::JSParser.new(code).parse_routes
+      routes.map(&.raw_path).sort!.should eq(["/conditional", "/fn", "/fn-member", "/multi-line", "/nested-list", "/record", "/string-arg", "/trailing"])
     end
   end
 
@@ -489,6 +593,95 @@ describe Noir::JSParser do
       elapsed.should be < 5.seconds
       routes.map(&.path).uniq!.size.should eq(Noir::JSParser::MAX_MOUNT_PREFIXES)
       parser.mount_prefixes_capped?.should be_true
+    end
+  end
+
+  describe "method chains" do
+    line_of = ->(code : String, pos : Int32) { code[0, pos].count('\n') + 1 }
+
+    it "applies the receiver's prefix to every link, once, on its own line" do
+      code = <<-JS
+        const router = new Router({ prefix: '/api' });
+        router
+          .get('/users', (ctx) => {})
+          .post('/users', (ctx) => {})
+          .del('/users/:id', (ctx) => {});
+        JS
+      routes = Noir::JSParser.new(code).parse_routes
+      routes.map { |r| {r.method, r.path, line_of.call(code, r.start_pos)} }.should eq([
+        {"GET", "/api/users", 2},
+        {"POST", "/api/users", 4},
+        {"DEL", "/api/users/:id", 5},
+      ])
+    end
+
+    it "reads every link in an Express file" do
+      code = <<-JS
+        const express = require('express');
+        const router = express.Router();
+        router.get('/a', (req, res) => {}).post('/b', (req, res) => {}).delete('/c', h);
+        JS
+      Noir::JSParser.new(code).parse_routes.map { |r| {r.method, r.path} }.sort!.should eq([
+        {"DELETE", "/c"}, {"GET", "/a"}, {"POST", "/b"},
+      ])
+    end
+
+    it "mounts a chained .route() and keeps basePath on the assigned instance" do
+      code = <<-JS
+        const books = new Hono().get('/', (c) => c.json(1));
+        const app = new Hono().basePath('/api').get('/health', (c) => c.text('ok')).route('/books', books);
+        const root = new Hono();
+        root.get('/ping', (c) => c.text('pong'));
+        const v2 = root.basePath('/v2');
+        v2.get('/users', (c) => c.json([]));
+        JS
+      Noir::JSParser.new(code).parse_routes.map { |r| {r.method, r.path} }.sort!.should eq([
+        {"GET", "/api/books/"}, {"GET", "/api/health"}, {"GET", "/ping"}, {"GET", "/v2/users"},
+      ])
+    end
+
+    it "gives a path-less link the path of the verb link before it" do
+      code = <<-JS
+        app.get('/endpoint', (c) => c.text('a')).post((c) => c.text('b')).delete(handler);
+        request(app).get('/x', (err, res) => {}).post(done);
+        JS
+      Noir::JSParser.new(code).parse_routes.map { |r| {r.method, r.path} }.sort!.should eq([
+        {"DELETE", "/endpoint"}, {"GET", "/endpoint"}, {"POST", "/endpoint"},
+      ])
+    end
+  end
+
+  describe "member paths" do
+    it "reads object-constant members and string class fields" do
+      constants = {"ROUTES.users" => "/users"}
+      code = <<-JS
+        app.get(ROUTES.users, (req, res) => {});
+        app.get(ROUTES.unknown, (req, res) => {});
+        class UserRoute {
+          public path = '/accounts';
+          constructor() {
+            this.router.get(`${this.path}`, h);
+            this.router.delete(this.path + '/:id', h);
+          }
+        }
+        JS
+      Noir::JSParser.new(code, constants: constants).parse_routes.map { |r| {r.method, r.path} }.sort!.should eq([
+        {"DELETE", "/accounts/:id"}, {"GET", "/accounts"}, {"GET", "/users"},
+      ])
+    end
+  end
+
+  describe "use() with several routers" do
+    it "mounts every known router of the call" do
+      code = <<-JS
+        const a = express.Router();
+        const b = express.Router();
+        a.get('/a', h);
+        b.get('/b', h);
+        app.use('/p', a, b);
+        app.use('/q', [a, b]);
+        JS
+      Noir::JSParser.new(code).parse_routes.map(&.path).sort!.should eq(["/p/a", "/p/b", "/q/a", "/q/b"])
     end
   end
 

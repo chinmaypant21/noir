@@ -1,5 +1,6 @@
 require "./taggers/*"
 require "./framework_taggers/**"
+require "./rule_tagger"
 require "../models/tagger"
 require "../models/framework_tagger"
 
@@ -11,25 +12,26 @@ module NoirTaggers
   # so every read would need a cast back. The two macro-generated `case`
   # dispatchers below resolve per concrete class instead, the same shape
   # `Noir::OutputFormats.render` uses.
-  record Entry, key : String, name : String, desc : String, framework : Bool
+  record Entry, key : String, name : String, desc : String, framework : Bool, order : Int32
 
   # Every annotated tagger, in `order`. Derived from the classes, so a
   # tagger joins the registry by existing: the two hand-maintained hash
   # literals this replaces were a second place to remember, where
   # forgetting produced no error and no failing spec — just a tagger that
-  # never ran.
+  # never ran. The YAML rules in `src/tagger/rules/` join the same list
+  # (`NoirTagRules::BUILTIN`) and sort in among the classes by `order`.
   ENTRIES = begin
-    {% begin %}
+    classes = {% begin %}
       [
-        {% for tagger in Tagger.all_subclasses
-                           .select(&.annotation(Noir::TaggerFor))
-                           .sort_by { |sub| sub.annotation(Noir::TaggerFor)[:order] } %}
+        {% for tagger in Tagger.all_subclasses.select(&.annotation(Noir::TaggerFor)) %}
           {% ann = tagger.annotation(Noir::TaggerFor) %}
           Entry.new({{ ann[:key] }}, {{ ann[:name] }}, {{ ann[:desc] }},
-            {{ tagger.ancestors.includes?(FrameworkTagger) }}),
+            {{ tagger.ancestors.includes?(FrameworkTagger) }}, {{ ann[:order] }}),
         {% end %}
       ] of Entry
     {% end %}
+    rules = NoirTagRules::BUILTIN.map { |rule| Entry.new(rule.key, rule.name, rule.summary, false, rule.order) }
+    (classes + rules).sort_by! { |entry| {entry.order, entry.key} }
   end
 
   PLAIN_ENTRIES     = ENTRIES.reject(&.framework)
@@ -55,7 +57,7 @@ module NoirTaggers
         {{ tagger }}.new(options)
       {% end %}
       else
-        nil
+        NoirTagRules.find(key).try { |rule| RuleTagger.new(options, rule) }
       end
     {% end %}
   end
@@ -82,9 +84,17 @@ module NoirTaggers
     names.sort
   end
 
-  def self.unknown_tagger_names(use_taggers : String) : Array(String)
+  # The `--tagger-rules` rules for this scan. Loading raises
+  # `NoirTagRules::RuleError` on a bad file or a key some tagger already has.
+  def self.user_rules(options : Hash(String, YAML::Any)) : Array(NoirTagRules::Rule)
+    NoirTagRules.user_rules(options, ENTRIES.map(&.key).to_set)
+  end
+
+  # `extra_keys` are the user rules' keys, which are valid `--use-taggers`
+  # values for this scan only.
+  def self.unknown_tagger_names(use_taggers : String, extra_keys : Array(String) = [] of String) : Array(String)
     requested = use_taggers.split(",").map(&.strip).reject(&.empty?)
-    valid_names = available_tagger_names
+    valid_names = available_tagger_names + extra_keys
     # Case-insensitive match: canonical names in `valid_names` are
     # lowercase. `--use-taggers Hunt` and `--use-taggers HUNT` were
     # rejected pre-fix even though the user clearly intended `hunt`;
@@ -93,15 +103,16 @@ module NoirTaggers
     requested.reject { |name| valid_names.includes?(name.downcase) }
   end
 
-  def self.validate_tagger_names!(use_taggers : String)
-    unknown = unknown_tagger_names(use_taggers)
+  def self.validate_tagger_names!(use_taggers : String, extra_keys : Array(String) = [] of String)
+    unknown = unknown_tagger_names(use_taggers, extra_keys)
     return if unknown.empty?
 
     raise ArgumentError.new("Unknown tagger(s): #{unknown.join(", ")}")
   end
 
   def self.run_tagger(endpoints : Array(Endpoint), options : Hash(String, YAML::Any), use_taggers : String)
-    validate_tagger_names!(use_taggers)
+    custom_rules = user_rules(options)
+    validate_tagger_names!(use_taggers, custom_rules.map(&.key))
 
     # Parsing use_taggers — normalize to lowercase so case-insensitive
     # input matches the lowercase canonical tagger names. Validation
@@ -118,13 +129,26 @@ module NoirTaggers
     # appended in the order taggers run and nothing sorts them before
     # output. A single tagger raising must not abort the rest of the pass
     # (here or in the framework pass below) — degrade to "this tagger failed".
-    PLAIN_ENTRIES.each do |entry|
-      next unless is_all || use_taggers_arr.includes?(entry.key)
-      begin
-        build(entry.key, options).try(&.perform(endpoints))
-      rescue ex
-        logger.warning "Tagger '#{entry.key}' failed: #{ex.message}"
+    #
+    # `--tagger-rules` rules always run (passing the flag is the opt-in) and
+    # sort in among the selected ones by `order`. They have no spec to keep
+    # their examples honest, so a wrong example is a warning here instead.
+    custom_rules.each do |rule|
+      NoirTagRules.example_failures(rule).each do |failure|
+        logger.warning "Tag rule '#{rule.key}' (#{rule.source}) example #{failure}"
       end
+    end
+
+    runs = PLAIN_ENTRIES.select { |entry| is_all || use_taggers_arr.includes?(entry.key) }
+      .map { |entry| {entry.order, entry.key, nil.as(NoirTagRules::Rule?)} }
+    runs.concat(custom_rules.map { |rule| {rule.order, rule.key, rule.as(NoirTagRules::Rule?)} })
+    runs.sort_by! { |(order, key, _)| {order, key} }
+
+    runs.each do |(_, key, rule)|
+      tagger = rule ? RuleTagger.new(options, rule) : build(key, options)
+      tagger.try(&.perform(endpoints))
+    rescue ex
+      logger.warning "Tagger '#{key}' failed: #{ex.message}"
     end
 
     # Run framework taggers (tech-aware, only instantiated when matching endpoints exist)

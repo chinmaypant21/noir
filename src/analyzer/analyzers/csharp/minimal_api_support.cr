@@ -1,3 +1,8 @@
+require "../../../miniparsers/csharp_handler_declarations"
+require "../../../miniparsers/csharp_minimal_api_config"
+require "../../../miniparsers/csharp_iteration_scopes"
+require "../../../miniparsers/csharp_local_values"
+
 module Analyzer::CSharp::MinimalApiSupport
   MAP_METHODS = %w[Get Post Put Delete Patch Head Options]
 
@@ -16,15 +21,21 @@ module Analyzer::CSharp::MinimalApiSupport
   # `app.MapPut<Person>("/", …)` and the typed `MapGet<T>` helpers some
   # libraries ship. Without the optional `<…>` the route literal was never
   # reached and the registration produced no endpoint at all.
-  MAP_VERB_ROUTE_RE = /(?:\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?Map(Get|Post|Put|Delete|Patch|Head|Options)\s*(?:<[^<>()]*>\s*)?\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?@?"([^"]+)"/m
-  MAP_METHODS_RE    = /(?:\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?MapMethods\s*(?:<[^<>()]*>\s*)?\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?@?"([^"]+)"\s*,\s*([\s\S]+?)(?:=>|\);)/m
-  MAP_CALL_RE       = /\bMap(?:Get|Post|Put|Delete|Patch|Head|Options|Methods)?\s*(?:<[^<>()]*>\s*)?\(/
-  MAP_ANY_PREFIX_RE = /\.?\s*Map(?:Get|Post|Put|Delete|Patch|Head|Options|Methods)?\s*(?:<[^<>()]*>\s*)?\(/
+  # The route capture is set only when a plain literal is the whole first
+  # argument; anything else is evaluated by `route_template_value`.
+  MAP_VERB_ROUTE_RE = /(?:\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?Map(Get|Post|Put|Delete|Patch|Head|Options)\s*(?:<[^<>()]*>\s*)?\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?(?:@?"([^"]*)"(?=\s*[,)]))?/m
+  MAP_METHODS_RE    = /(?:\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?MapMethods\s*(?:<[^<>()]*>\s*)?\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?@?"([^"]*)"\s*,\s*([\s\S]+?)(?:=>|\);)/m
+  MAP_CALL_RE       = /\bMap(?:Get|Post|Put|Delete|Patch|Head|Options|Methods|HealthChecks|Forwarder)?\s*(?:<[^<>()]*>\s*)?\(/
+  MAP_ANY_PREFIX_RE = /\.?\s*Map(?:Get|Post|Put|Delete|Patch|Head|Options|Methods|HealthChecks|Forwarder)?\s*(?:<[^<>()]*>\s*)?\(/
+  # `Map(pattern, …)` and the extensions that wrap it with no method filter:
+  # `MapHealthChecks("/health")`, YARP's `MapForwarder("/x/{id}", …)`.
+  MAP_ANY_METHOD_RE = /\.\s*Map(?:HealthChecks|Forwarder)?\s*\(/
+  MAP_ANY_ROUTE_RE  = /(?:\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?Map(?:HealthChecks|Forwarder)?\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?(?:@?"([^"]*)"(?=\s*[,)]))?/m
 
   private def analyze_minimal_api_files(include_callee : Bool)
+    @loop_aware = true
     sources = [] of Tuple(String, String)
     get_files_by_extension(".cs").each do |file|
-      next unless File.exists?(file)
       next if Common.csharp_test_path?(base_relative_path(file))
 
       content = read_file_content(file)
@@ -34,11 +45,41 @@ module Analyzer::CSharp::MinimalApiSupport
       sources << {file, content}
     end
 
-    extension_scopes = route_group_extension_scopes(sources)
-    sources.each do |file, content|
-      next unless minimal_api_source?(content)
-      analyze_minimal_api_content(file, content, include_callee, extension_scopes[file]? || [] of ExtensionScope)
+    roots = Common.project_roots(get_files_by_extension(".csproj"))
+    sources.group_by { |file, _| Common.project_root_for(file, roots) || configured_base_for(file) }.each_value do |project|
+      @binding_config = Noir::CSharpMinimalApiConfig.new
+      project.each { |_, content| @binding_config.read(content) }
+      @binding_config.finish
+      extension_scopes = route_group_extension_scopes(project)
+      project.each do |file, content|
+        next unless minimal_api_source?(content)
+        analyze_minimal_api_content(file, content, include_callee, extension_scopes[file]? || [] of ExtensionScope)
+      end
     end
+  end
+
+  @binding_config = Noir::CSharpMinimalApiConfig.new
+  @handler_declarations = Hash(String, Noir::CSharpHandlerDeclarations).new
+
+  record RoutePart, text : String = "", unread : Bool = false, versioned : Bool? = nil
+  record LoopBinding, name : String, values : Array(String)?, body : Range(Int32, Int32)
+
+  # One combination of loop values in scope at a `Map*` call at `at`. `bound`
+  # declares each in scope at `offset`; an unread (nil) one as a non-string,
+  # so it stays a `{name}` placeholder and no outer local of its name leaks in.
+  record LoopContext, values : Array(Tuple(LoopBinding, String?)), at : Int32 do
+    def bound(offset : Int32 = at) : String
+      values.join { |scope, value| scope.body.includes?(offset) ? "\nvar #{scope.name} = #{value ? value.inspect : 0};" : "" }
+    end
+  end
+
+  # Set by the Minimal API analyzer only, so Carter keeps its own output.
+  @loop_aware = false
+  @loop_bindings = Hash(String, Array(LoopBinding)).new
+
+  private def version_metadata(masked : String) : Bool?
+    return false if masked.matches?(Noir::CSharpMinimalApiConfig::NEUTRAL_METADATA)
+    true if masked.matches?(Noir::CSharpMinimalApiConfig::VERSION_METADATA)
   end
 
   # A `static … MapTodosApi(this RouteGroupBuilder group)` extension method:
@@ -50,7 +91,7 @@ module Analyzer::CSharp::MinimalApiSupport
   ROUTE_BUILDER_EXTENSION_RE = /\bstatic\s[^;{}()=]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^<>()]*>\s*)?\(\s*this\s+(?:RouteGroupBuilder|IEndpointRouteBuilder|WebApplication)\b/
 
   # `{body_line_range, caller_prefixes}` of one extension method in a file.
-  alias ExtensionScope = Tuple(Range(Int32, Int32), Array(String))
+  alias ExtensionScope = Tuple(Range(Int32, Int32), Array(RoutePart))
 
   # Maps each file to its route-builder extension method bodies and the group
   # prefix of every call site of each, so a route inside one is emitted once
@@ -60,7 +101,7 @@ module Analyzer::CSharp::MinimalApiSupport
     decls = [] of Tuple(String, String, Range(Int32, Int32))
     sources.each do |file, content|
       next unless content.matches?(ROUTE_BUILDER_EXTENSION_RE)
-      lexer = Noir::CSharpLexer.new(content)
+      lexer = csharp_code(file)
       code = lexer.code_source
       lines = lexer.code_lines
       masked_lines = lexer.masked_lines
@@ -77,25 +118,27 @@ module Analyzer::CSharp::MinimalApiSupport
 
     names = decls.map(&.[0]).uniq!
     call_re = /\.\s*(#{names.map { |n| Regex.escape(n) }.join('|')})\s*(?:<[^<>()]*>\s*)?\(/
-    calls = [] of Tuple(String, String, Int32, String)
+    calls = [] of Tuple(String, String, Int32, RoutePart)
     sources.each do |file, content|
       next unless content.matches?(call_re)
-      lexer = Noir::CSharpLexer.new(content)
+      lexer = csharp_code(file)
       masked = lexer.masked_source
       code = lexer.code_source
-      group_prefixes = extract_map_group_prefixes(code)
+      group_scopes = group_prefix_scopes(file, lexer)
       masked.scan(call_re) do |m|
         stmt_start = (masked.rindex(/[;{}]/, m.begin) || -1) + 1
         head = code[stmt_start...m.begin]
-        local = group_chain_prefix(head, group_prefixes)
-        if local.empty? && (receiver = head.match(/([A-Za-z_][A-Za-z0-9_]*)\s*\z/))
-          local = group_prefixes[receiver[1]]? || ""
+        line = masked[0...m.begin].count('\n')
+        group_prefixes = group_scopes.find(&.[0].includes?(line)).try(&.[1]) || Hash(String, RoutePart).new
+        local = group_chain_prefix(head, group_prefixes, file, line - head.count('\n'))
+        if local.text.empty? && !local.unread && (receiver = head.match(/([A-Za-z_][A-Za-z0-9_]*)\s*\z/))
+          local = group_prefixes[receiver[1]]? || RoutePart.new
         end
-        calls << {m[1], file, masked[0...m.begin].count('\n'), local}
+        calls << {m[1], file, line, local}
       end
     end
 
-    memo = Hash(String, Array(String)).new
+    memo = Hash(String, Array(RoutePart)).new
     decls.each do |name, file, range|
       prefixes = extension_caller_prefixes(name, decls, calls, memo, Set(String).new)
       (scopes[file] ||= [] of ExtensionScope) << {range, prefixes}
@@ -103,33 +146,31 @@ module Analyzer::CSharp::MinimalApiSupport
     scopes
   end
 
-  # ponytail: extensions are keyed by method name, so two same-named
-  # extensions share their callers' prefixes; key by declaring type if that
-  # ever surfaces.
+  # Extensions with the same method name share the prefixes of their callers.
   private def extension_caller_prefixes(name : String, decls : Array(Tuple(String, String, Range(Int32, Int32))),
-                                        calls : Array(Tuple(String, String, Int32, String)),
-                                        memo : Hash(String, Array(String)), seen : Set(String)) : Array(String)
+                                        calls : Array(Tuple(String, String, Int32, RoutePart)),
+                                        memo : Hash(String, Array(RoutePart)), seen : Set(String)) : Array(RoutePart)
     if cached = memo[name]?
       return cached
     end
-    return [""] unless seen.add?(name)
+    return [RoutePart.new] unless seen.add?(name)
 
     sites = calls.select { |call| call[0] == name }
-    return memo[name] = [""] if sites.empty?
+    return memo[name] = [RoutePart.new] if sites.empty?
 
     prefixes = sites.flat_map do |_, file, line, local|
       outer = decls.find { |decl| decl[1] == file && decl[2].includes?(line) }
-      outer_prefixes = outer ? extension_caller_prefixes(outer[0], decls, calls, memo, seen) : [""]
+      outer_prefixes = outer ? extension_caller_prefixes(outer[0], decls, calls, memo, seen) : [RoutePart.new]
       outer_prefixes.map { |outer_prefix| join_route_parts(outer_prefix, local) }
     end
-    memo[name] = prefixes.uniq.map { |prefix| prefix == "/" ? "" : prefix }
+    memo[name] = prefixes.uniq.map { |prefix| prefix.text == "/" ? prefix.copy_with(text: "") : prefix }
   end
 
   MINIMAL_API_MARKER_RE = /\.\s*Map(?:Get|Post|Put|Delete|Patch|Head|Options|Methods)\s*(?:<[^<>()]*>\s*)?\(/
 
   private def minimal_api_source?(content : String) : Bool
     content_matches?(content, MINIMAL_API_MARKER_RE) ||
-      (content.matches?(/\.\s*Map\s*\(/) && minimal_api_context?(content))
+      (content.matches?(MAP_ANY_METHOD_RE) && minimal_api_context?(content))
   end
 
   private def minimal_api_context?(content : String) : Bool
@@ -140,7 +181,7 @@ module Analyzer::CSharp::MinimalApiSupport
 
   private def analyze_minimal_api_content(file : String, content : String, include_callee : Bool,
                                           extension_scopes : Array(ExtensionScope) = [] of ExtensionScope)
-    lexer = Noir::CSharpLexer.new(content)
+    lexer = csharp_code(file)
     # Scan comment-blanked source: ASP.NET Core's own libraries carry
     # `/// app.MapGet("/from-route/{id}", …)` inside `<example>` XML docs and
     # `// app.MapGet("/form-todo", …)` in explanatory comments, each of which
@@ -148,17 +189,52 @@ module Analyzer::CSharp::MinimalApiSupport
     # are preserved, so reported locations are unchanged.
     lines = lexer.code_lines
     masked_lines = lexer.masked_lines
-    group_prefixes = extract_map_group_prefixes(lexer.code_source)
 
-    each_map_block(lines, masked_lines, 0...lines.size, group_prefixes) do |block, index, chain_prefix|
-      caller_prefixes = extension_scopes.find(&.[0].includes?(index)).try(&.[1]) || [""]
-      caller_prefixes.each do |route_prefix|
-        extract_endpoints_from_map_block(block, group_prefixes, file, index + 1, lines, masked_lines,
-          include_callee, route_prefix: route_prefix, chain_prefix: chain_prefix).each do |endpoint|
-          @result << endpoint
+    group_prefix_scopes(file, lexer).each do |range, group_prefixes|
+      each_map_block(lines, masked_lines, range, group_prefixes, file) do |block, index, chain_prefix, column|
+        caller_prefixes = extension_scopes.find(&.[0].includes?(index)).try(&.[1]) || [RoutePart.new]
+        caller_prefixes.each do |route_prefix|
+          extract_endpoints_from_map_block(block, group_prefixes, file, index + 1, lines, masked_lines,
+            include_callee, route_prefix: route_prefix, chain_prefix: chain_prefix, column: column).each do |endpoint|
+            @result << endpoint
+          end
         end
       end
     end
+  end
+
+  alias GroupScope = Tuple(Range(Int32, Int32), Hash(String, RoutePart))
+
+  # The `MapGroup` variables of each method or constructor body, and of the
+  # top-level statements outside them, over line ranges that cover the file
+  # in order. Two methods that each declare `var group` must not share it,
+  # nor may a `this RouteGroupBuilder group` parameter take a sibling's local.
+  # Local functions and lambdas see their enclosing member's map.
+  private def group_prefix_scopes(file : String, lexer : Noir::CSharpLexer) : Array(GroupScope)
+    lines = lexer.code_lines
+    last = lines.size - 1
+    return [GroupScope.new(0..last, Hash(String, RoutePart).new)] unless lexer.code_source.includes?("MapGroup")
+
+    members = [] of Range(Int32, Int32)
+    Noir::CSharpDeclParser.parse(lexer).types.each do |type|
+      type.members.each do |member|
+        members << (member.attr_line..Math.min(member.end_line, last)) if member.kind.in?(:method, :constructor)
+      end
+    end
+
+    top_lines = lines.dup
+    spans = [] of Tuple(Range(Int32, Int32), Hash(String, RoutePart)?)
+    cursor = 0
+    members.sort_by(&.begin).each do |range|
+      next if range.begin < cursor
+      spans << {cursor..range.begin - 1, nil} if range.begin > cursor
+      range.each { |index| top_lines[index] = "" }
+      spans << {range, extract_map_group_prefixes(lines[range].join('\n'), file, range.begin)}
+      cursor = range.end + 1
+    end
+    spans << {cursor..last, nil} if cursor <= last
+    top = extract_map_group_prefixes(top_lines.join('\n'), file, 0)
+    spans.map { |range, prefixes| GroupScope.new(range, prefixes || top) }
   end
 
   # Yields `{block, line_index, chain_prefix}` for every `Map*` registration
@@ -169,28 +245,29 @@ module Analyzer::CSharp::MinimalApiSupport
   #   app.MapGroup("/api")
   #      .MapGet("/items", ...);
   private def each_map_block(lines : Array(String), masked_lines : Array(String), range : Range(Int32, Int32),
-                             group_prefixes : Hash(String, String), &)
-    chain_prefix = ""
+                             group_prefixes : Hash(String, RoutePart), file : String, &)
+    chain_prefix = RoutePart.new
     range.each do |index|
       line = lines[index]
       masked = masked_lines[index]? || line
       # A comment or blank line inside a chain does not end it.
       next if masked.blank?
       continuation = masked.lstrip.starts_with?('.')
-      chain_prefix = "" unless continuation
+      chain_prefix = RoutePart.new unless continuation
       if route_builder_line?(line)
         starts = map_statement_starts(masked)
         start_chars = {line.chars, masked.chars} if starts.size > 1
         starts.each do |column|
-          prefix = column == 0 && continuation ? chain_prefix : ""
-          yield extract_map_block(lines, masked_lines, index, column, start_chars), index, prefix
+          prefix = column == 0 && continuation ? chain_prefix : RoutePart.new
+          yield extract_map_block(lines, masked_lines, index, column, start_chars), index, prefix, column
         end
       end
       next unless line.includes?("MapGroup")
       # Both sides are already normalized (`/a`, `/a/b`), so a plain append
       # joins them without re-normalizing the whole chain on every line.
-      line_prefix = group_chain_prefix(line, group_prefixes).rchop("/")
-      chain_prefix = continuation ? chain_prefix + line_prefix : line_prefix
+      part = group_chain_prefix(line, group_prefixes, file, index)
+      line_prefix = part.copy_with(text: part.text.rchop("/"))
+      chain_prefix = continuation ? RoutePart.new(chain_prefix.text + line_prefix.text, chain_prefix.unread || line_prefix.unread, inherit_version(chain_prefix, line_prefix)) : line_prefix
     end
   end
 
@@ -221,40 +298,54 @@ module Analyzer::CSharp::MinimalApiSupport
   private def route_builder_line?(line : String) : Bool
     MAP_METHODS.any? { |verb| line.includes?("Map#{verb}") } ||
       line.includes?("MapMethods") ||
-      line.matches?(/\.\s*Map\s*\(/)
+      line.matches?(MAP_ANY_METHOD_RE)
   end
 
   private def extract_endpoints_from_map_block(block : String,
-                                               group_prefixes : Hash(String, String),
+                                               group_prefixes : Hash(String, RoutePart),
                                                file : String,
                                                line : Int32,
                                                file_lines : Array(String),
                                                masked_lines : Array(String),
                                                include_callee : Bool,
-                                               route_prefix : String = "",
-                                               chain_prefix : String = "") : Array(Endpoint)
-    route, methods = extract_route_and_methods(block, group_prefixes, chain_prefix)
-    return [] of Endpoint unless route && methods.size > 0
+                                               route_prefix : RoutePart = RoutePart.new,
+                                               chain_prefix : RoutePart = RoutePart.new, column : Int32 = 0) : Array(Endpoint)
+    routes, methods = extract_route_and_methods(block, group_prefixes, chain_prefix, file, line - 1, column)
+    return [] of Endpoint if methods.empty?
+    routes.flat_map do |route|
+      endpoints_for_route(route, methods, block, file, line, file_lines, masked_lines, include_callee, route_prefix)
+    end
+  end
 
-    route = join_route_parts(route_prefix, route) unless route_prefix.empty?
+  private def endpoints_for_route(route : RoutePart, methods : Array(String), block : String, file : String, line : Int32,
+                                  file_lines : Array(String), masked_lines : Array(String), include_callee : Bool,
+                                  route_prefix : RoutePart) : Array(Endpoint)
+    part = prepend_route_part(route_prefix, route)
+    route = part.text
 
-    extra_params = extract_params_from_block(block)
+    consts = string_consts(file_lines) if block.matches?(CONST_REFERENCE_RE)
+    extra_params = extract_params_from_block(block, consts)
     extra_params.concat(extract_bind_params_from_file(block, file_lines, masked_lines))
-    extra_params.concat(extract_delegate_params(block, route, methods.first, file_lines, masked_lines))
+    binding = HandlerInputs.new(extra_params)
+    handler_argument = map_call_arguments(block).last? || ""
+    lambda_params = extract_lambda_param_list(handler_argument)
+    unless lambda_params.empty?
+      bind_handler_params(binding, lambda_params, route, methods.first, file)
+      extra_params.concat(extract_json_body_reads(handler_argument, lambda_params, file, implicit_context: true))
+    end
 
-    # Method-group handlers — `MapGet("/items", GetItems)` — carry the route
-    # on the `Map` line but keep their parameters and body in the referenced
-    # method. Resolve it so params, callees and ai-context aren't lost. The
-    # dominant style in modern minimal APIs (eShop, vertical-slice/REPR).
-    callee_block = block
-    callee_line = line
-    callee_skip_first = false
-    if handler = resolve_handler_method(block, file_lines, masked_lines)
-      sig, handler_block, handler_line, skip_first = handler
-      extra_params.concat(handler_signature_params(sig, route, methods.first, file_lines, masked_lines))
-      callee_block = handler_block
-      callee_line = handler_line
-      callee_skip_first = skip_first
+    name = handler_method_name(handler_argument)
+    handlers = name ? resolve_handler_methods(name, file, line - 1) : [] of BoundMethod
+    handlers.each do |handler_file, decl|
+      bind_handler_params(binding, decl.parameters, route, methods.first, handler_file)
+      handler_consts = string_consts(csharp_code(handler_file).code_lines) if decl.body.matches?(CONST_REFERENCE_RE)
+      extra_params.concat(extract_params_from_block(decl.body, handler_consts))
+      extra_params.concat(extract_json_body_reads(decl.body, decl.parameters, handler_file))
+    end
+
+    if versioned_route?(part, block)
+      @binding_config.readers.each { |location, key| extra_params << Param.new(key, "", location) } if @binding_config.versioning?
+      binding.unresolved = true if !@binding_config.versioning? || @binding_config.unknown_reader?
     end
 
     endpoints = [] of Endpoint
@@ -262,45 +353,95 @@ module Analyzer::CSharp::MinimalApiSupport
       endpoint = build_endpoint_from_route(route, method, file, line, extra_params)
       next unless endpoint
 
-      attach_csharp_callees(endpoint, callee_block, file, callee_line, include_callee, skip_first_line: callee_skip_first)
+      if first = handlers.first?
+        endpoint.handler = Handler.new(name.to_s, first[0], first[1].line)
+        handlers.each do |handler_file, decl|
+          attach_csharp_callees(endpoint, decl.body, handler_file, decl.body_line, include_callee)
+        end
+        endpoint.mark_resolution("handler", Endpoint::RESOLUTION_HEURISTIC) if handlers.size > 1
+      else
+        attach_csharp_callees(endpoint, block, file, line, include_callee)
+        endpoint.mark_resolution("handler") if name
+        if lambda_line = lambda_handler_line(block, line)
+          endpoint.handler = Handler.new("closure", file, lambda_line)
+        end
+      end
+      endpoint.mark_resolution("prefix") if part.unread
+      endpoint.mark_resolution("params") if binding.unresolved?
       endpoints << endpoint
     end
     endpoints
   end
 
-  private def extract_route_and_methods(block : String, group_prefixes : Hash(String, String), chain_prefix : String = "") : Tuple(String?, Array(String))
+  private def versioned_route?(part : RoutePart, block : String) : Bool
+    inherited = part.versioned == true
+    return inherited unless block.includes?("ApiVersion")
+    lexer = Noir::CSharpLexer.new(block)
+    call = lexer.masked_source.match(MAP_CALL_RE) || return inherited
+    close = lexer.matching_delimiter(call.end - 1) || return inherited
+    metadata = version_metadata(lexer.masked_source[close + 1..])
+    metadata.nil? ? inherited : metadata
+  end
+
+  # The routes of the block's registration, one per combination of the
+  # loop variables in scope (see `loop_combinations`).
+  private def extract_route_and_methods(block : String, group_prefixes : Hash(String, RoutePart), chain_prefix : RoutePart,
+                                        file : String, line_index : Int32, column : Int32 = 0) : Tuple(Array(RoutePart), Array(String))
+    methods = [] of String
+    routes = loop_combinations(block, file, line_index, column).compact_map do |loop|
+      route, found = extract_bound_route(block, group_prefixes, chain_prefix, file, line_index, loop)
+      methods = found unless found.empty?
+      route
+    end
+    {routes.uniq, methods}
+  end
+
+  private def extract_bound_route(block : String, group_prefixes : Hash(String, RoutePart), chain_prefix : RoutePart,
+                                  file : String, line_index : Int32, loop : LoopContext?) : Tuple(RoutePart?, Array(String))
     if block.includes?("MapMethods")
-      route, methods = extract_map_methods_route(block, group_prefixes, chain_prefix)
+      route, methods = extract_map_methods_route(block, group_prefixes, chain_prefix, file, line_index, loop)
       return {route, methods}
     end
 
-    inline_prefix = extract_inline_group_prefix(block, group_prefixes, chain_prefix)
+    bound = loop.try(&.bound)
+    inline_prefix = extract_inline_group_prefix(block, group_prefixes, chain_prefix, file, line_index, loop)
     if match = block.match(MAP_VERB_ROUTE_RE)
+      template = match[3]?.try { |literal| RoutePart.new(literal) } || route_argument_value(block, file, line_index, bound) || return {nil, [] of String}
       receiver = match[1]?
-      route = apply_group_prefix(match[3], receiver, group_prefixes)
-      route = join_route_parts(inline_prefix, route) unless inline_prefix.empty?
+      route = apply_group_prefix(template, receiver, group_prefixes, file, loop)
+      route = prepend_route_part(inline_prefix, route)
       return {route, [match[2].upcase]}
     end
 
-    if match = block.match(/(?:\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?Map\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?@?"([^"]+)"/m)
+    if match = block.match(MAP_ANY_ROUTE_RE)
+      template = match[2]?.try { |literal| RoutePart.new(literal) } || route_argument_value(block, file, line_index, bound) || return {nil, [] of String}
       receiver = match[1]?
-      route = apply_group_prefix(match[2], receiver, group_prefixes)
-      route = join_route_parts(inline_prefix, route) unless inline_prefix.empty?
+      route = apply_group_prefix(template, receiver, group_prefixes, file, loop)
+      route = prepend_route_part(inline_prefix, route)
       return {route, ["ANY"]}
     end
 
     {nil, [] of String}
   end
 
-  private def extract_map_methods_route(block : String, group_prefixes : Hash(String, String), chain_prefix : String) : Tuple(String?, Array(String))
-    inline_prefix = extract_inline_group_prefix(block, group_prefixes, chain_prefix)
+  MAP_METHODS_HEAD_RE = /(?:\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?MapMethods\s*(?:<[^<>()]*>\s*)?\(/
+
+  private def extract_map_methods_route(block : String, group_prefixes : Hash(String, RoutePart), chain_prefix : RoutePart,
+                                        file : String, line_index : Int32, loop : LoopContext? = nil) : Tuple(RoutePart?, Array(String))
+    inline_prefix = extract_inline_group_prefix(block, group_prefixes, chain_prefix, file, line_index, loop)
 
     if match = block.match(MAP_METHODS_RE)
       receiver = match[1]?
-      route = apply_group_prefix(match[2], receiver, group_prefixes)
-      route = join_route_parts(inline_prefix, route) unless inline_prefix.empty?
+      route = apply_group_prefix(RoutePart.new(match[2]), receiver, group_prefixes, file, loop)
+      route = prepend_route_part(inline_prefix, route)
       methods = extract_http_methods(match[3])
       return {route, methods}
+    end
+
+    # A template that is not a plain literal: `MapMethods($"/x/{name}", …)`.
+    if loop && (match = block.match(MAP_METHODS_HEAD_RE)) && (template = route_argument_value(block, file, line_index, loop.bound))
+      route = apply_group_prefix(template, match[1]?, group_prefixes, file, loop)
+      return {prepend_route_part(inline_prefix, route), extract_http_methods(map_call_arguments(block)[1]? || "")}
     end
 
     {nil, [] of String}
@@ -317,21 +458,25 @@ module Analyzer::CSharp::MinimalApiSupport
     methods.uniq
   end
 
-  private def extract_inline_group_prefix(block : String, group_prefixes : Hash(String, String), chain_prefix : String = "") : String
+  private def extract_inline_group_prefix(block : String, group_prefixes : Hash(String, RoutePart), chain_prefix : RoutePart,
+                                          file : String, line_index : Int32, loop : LoopContext? = nil) : RoutePart
     map_index = block.index(MAP_ANY_PREFIX_RE)
-    return "" unless map_index
+    return RoutePart.new unless map_index
 
-    own_prefix = group_chain_prefix(block[0...map_index], group_prefixes)
-    return own_prefix if chain_prefix.empty?
-    return chain_prefix if own_prefix.empty?
+    own_prefix = group_chain_prefix(block[0...map_index], group_prefixes, file, line_index, loop)
+    return prepend_route_part(chain_prefix, own_prefix) if chain_prefix.text.empty?
+    return RoutePart.new(chain_prefix.text, chain_prefix.unread || own_prefix.unread, inherit_version(chain_prefix, own_prefix)) if own_prefix.text.empty?
     join_route_parts(chain_prefix, own_prefix)
   end
 
   # The joined `MapGroup("...")` prefixes in `prefix_source`, led by the
   # prefix of the receiver variable the chain starts from; "" when none.
-  private def group_chain_prefix(prefix_source : String, group_prefixes : Hash(String, String)) : String
-    parts = prefix_source.scan(/MapGroup\s*\(\s*@?"([^"]+)"/).map(&.[1]?.to_s)
-    return "" if parts.empty?
+  private def group_chain_prefix(prefix_source : String, group_prefixes : Hash(String, RoutePart),
+                                 file : String, line_index : Int32, loop : LoopContext? = nil) : RoutePart
+    parts = map_group_values(prefix_source, file, line_index, loop.try(&.bound))
+    unread = parts.any?(&.unread)
+    parts.reject! { |part| part.text.empty? && part.versioned.nil? }
+    return RoutePart.new("", unread) if parts.empty?
 
     # A chained `group.MapGroup("/sub").Map*(...)` registration carries the
     # accumulated prefix of the leading receiver variable (e.g. `admin` ->
@@ -340,53 +485,261 @@ module Analyzer::CSharp::MinimalApiSupport
     # full `/admin/sub/...` path instead of dropping to `/sub/...`.
     if head = prefix_source.match(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*MapGroup\s*\(/)
       if head_prefix = group_prefixes[head[1]]?
-        parts.unshift(head_prefix)
+        parts.unshift(loop.try { |ctx| loop_group_prefix(head[1], file, ctx.at, ctx, group_prefixes) } || head_prefix)
       end
     end
 
-    join_route_parts_array(parts)
+    joined = join_route_parts_array(parts)
+    joined.copy_with(unread: unread || joined.unread)
   end
 
-  private def extract_map_group_prefixes(content : String) : Hash(String, String)
-    prefixes = Hash(String, String).new
+  # `first_line` is the line index `content` starts at in `file`.
+  private def extract_map_group_prefixes(content : String, file : String, first_line : Int32) : Hash(String, RoutePart)
+    prefixes = Hash(String, RoutePart).new
+    line = first_line
     content.split(';').each do |statement|
+      statement_line = line
+      line += statement.count('\n')
+      if statement.includes?("ApiVersion") && (call = statement.match(/\A\s*(\w+)\s*\.\s*(?:Has(?:Deprecated)?ApiVersion|WithApiVersionSet|IsApiVersionNeutral)\s*\(/))
+        if group = prefixes[call[1]]?
+          prefixes[call[1]] = group.copy_with(versioned: version_metadata(Noir::CSharpLexer.new(statement).masked_source))
+        end
+      end
       next unless statement.includes?("=") && statement.includes?("MapGroup")
 
       left, right = statement.split("=", 2)
       variable = left.strip.split(/\s+/).last?
       next unless variable && variable.matches?(/^[A-Za-z_][A-Za-z0-9_]*$/)
 
-      parent_prefix = ""
+      parent_prefix = RoutePart.new
       if parent_match = right.match(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*MapGroup\s*\(/)
-        parent_prefix = prefixes[parent_match[1]]? || ""
+        parent_prefix = prefixes[parent_match[1]]? || RoutePart.new
       end
 
-      parts = right.scan(/MapGroup\s*\(\s*@?"([^"]+)"/).map(&.[1]?.to_s)
-      next if parts.empty?
+      parts = map_group_values(right, file, statement_line + left.count('\n'))
+      if parts.all? { |part| part.text.empty? && part.versioned.nil? }
+        # No literal was collected, so the old reader kept the prior text.
+        if parts.any?(&.unread)
+          prefixes[variable] = RoutePart.new(prefixes[variable]?.try(&.text) || "", true)
+        end
+        next
+      end
 
       prefixes[variable] = join_route_parts_array([parent_prefix] + parts)
     end
     prefixes
   end
 
-  private def apply_group_prefix(route : String, receiver : String?, group_prefixes : Hash(String, String)) : String
+  MAP_GROUP_CALL_RE      = /\bMapGroup\s*\(/
+  PLAIN_TEMPLATE_RE      = /\A@?"([^"]*)"\z/
+  LEADING_LITERAL_RE     = /\A@?"([^"]*)"/
+  NAMED_ARGUMENT_HEAD_RE = /\A[A-Za-z_]\w*\s*:(?!:)\s*/
+
+  # The non-empty template of each `MapGroup(...)` call in `text`, in order;
+  # `line_index` is the line `text` starts at in `file`.
+  private def map_group_values(text : String, file : String, line_index : Int32, bound : String? = nil) : Array(RoutePart)
+    values = [] of RoutePart
+    return values unless text.includes?("MapGroup")
+    lexer = Noir::CSharpLexer.new(text)
+    lexer.masked_source.scan(MAP_GROUP_CALL_RE) do |m|
+      open = m.end(0) - 1
+      close = lexer.matching_delimiter(open) || next
+      arg = split_csharp_parameters(text[open + 1...close]).first? || next
+      arg_line = line_index + text[0, open].count('\n')
+      value = @loop_aware ? bound_template_value(arg, file, arg_line, bound || "") : route_template_value(arg, file, arg_line)
+      part = value || RoutePart.new("", true)
+      values << part.copy_with(versioned: version_metadata(lexer.masked_source[close + 1..]))
+    end
+    values
+  end
+
+  # The first argument of the block's `Map*` call, evaluated.
+  # `bound` (see `loop_combinations`) is nil when loops are not followed.
+  private def route_argument_value(block : String, file : String, line_index : Int32, bound : String? = nil) : RoutePart?
+    arg = map_call_arguments(block).first? || return
+    bound ? bound_template_value(arg, file, line_index, bound) : route_template_value(arg, file, line_index)
+  end
+
+  # A route or group template argument: a plain literal as written, else the
+  # value `csharp_string_value` reads for it at line `line_index` of `file`
+  # (a const, a local, `Type.Member`, an interpolation), else the leading
+  # literal of an expression it cannot read (`"/a" + suffix`).
+  private def route_template_value(arg : String, file : String, line_index : Int32) : RoutePart?
+    arg = arg.strip.sub(NAMED_ARGUMENT_HEAD_RE, "")
+    if m = arg.match(PLAIN_TEMPLATE_RE)
+      return RoutePart.new(m[1])
+    end
+    before = csharp_code(file).code_lines[0, line_index].join('\n')
+    if value = csharp_string_value(arg, file, before)
+      return RoutePart.new(value)
+    end
+    arg.match(LEADING_LITERAL_RE).try { |leading| RoutePart.new(leading[1], true) }
+  end
+
+  # `route_template_value` with the loop values in `bound` in scope. An
+  # interpolation or concatenation whose identifier holes cannot be read
+  # keeps them as `{name}` placeholders, marked unread, instead of being
+  # dropped or cut to its leading literal.
+  private def bound_template_value(arg : String, file : String, line_index : Int32, bound : String) : RoutePart?
+    arg = arg.strip.sub(NAMED_ARGUMENT_HEAD_RE, "")
+    return route_template_value(arg, file, line_index) if arg.matches?(PLAIN_TEMPLATE_RE)
+    before = csharp_code(file).code_lines[0, line_index].join('\n') + bound
+    csharp_string_value(arg, file, before).try { |value| return RoutePart.new(value) }
+    if arg.matches?(Common::INTERPOLATED_PREFIX_RE) || concatenation_operands(arg)
+      placeholder_template(arg, file, before).try { |template| return RoutePart.new(template, true) }
+    end
+    arg.match(LEADING_LITERAL_RE).try { |leading| RoutePart.new(leading[1], true) }
+  end
+
+  UNREAD_OPERAND_RE = /\A(?:[A-Za-z_]\w*\s*\.\s*)*([A-Za-z_]\w*)\z/
+
+  # `expr` with each unreadable identifier or member-access hole or operand
+  # written `{name}`; nil when any other part (a call, an indexer, a format
+  # specifier) cannot be read.
+  private def placeholder_template(expr : String, file : String, before : String) : String?
+    expr = expr.strip
+    if value = csharp_string_value(expr, file, before)
+      return value
+    elsif m = expr.match(UNREAD_OPERAND_RE)
+      return "{#{m[1]}}"
+    elsif operands = concatenation_operands(expr)
+      return operands.join { |operand| placeholder_template(operand, file, before) || return }
+    end
+    return unless expr.matches?(Common::INTERPOLATED_PREFIX_RE)
+    # Each unreadable hole becomes the literal `{{name}}`, then all is read.
+    expr = expr.gsub(/(?<!\{)\{([^{}"]*)\}(?!\})/) do |hole, hole_match|
+      next hole if csharp_string_value(hole_match[1], file, before)
+      hole_match[1].strip.match(UNREAD_OPERAND_RE).try { |id| "{{#{id[1]}}}" } || hole
+    end
+    csharp_string_value(expr, file, before)
+  end
+
+  MAX_LOOP_COMBINATIONS = 64
+
+  # The `foreach` / `ForEach` scopes of `file` with the values of their
+  # collections (nil when the body may skip some).
+  private def loop_bindings(file : String) : Array(LoopBinding)
+    @loop_bindings[file] ||= Noir::CSharpIterationScopes.parse(csharp_code(file)).map do |scope|
+      values = string_collection_values(scope.collection, file, csharp_code(file).code_source[0, scope.start]) unless scope.filtered
+      LoopBinding.new(scope.name, values, scope.body)
+    end
+  end
+
+  # One `LoopContext` per combination of the loop values in scope at the
+  # block's `Map*` call; a collection that cannot be read (or a product over
+  # MAX_LOOP_COMBINATIONS) stays unread. `[nil]` when loops are not followed.
+  private def loop_combinations(block : String, file : String, line_index : Int32, column : Int32) : Array(LoopContext?)
+    return [nil] of LoopContext? unless @loop_aware
+    scopes = loop_bindings(file)
+    call = Noir::CSharpLexer.new(block).masked_source.match(MAP_CALL_RE).try(&.begin) || 0
+    position = scopes.empty? ? 0 : csharp_code(file).line_start(line_index) + column + call
+    active = scopes.select(&.body.includes?(position)).sort_by!(&.body.begin)
+    size = active.reduce(1) { |product, scope| product * (scope.values.try(&.size) || 1) }
+    combinations = [[] of Tuple(LoopBinding, String?)]
+    active.each do |scope|
+      values = (scope.values if size <= MAX_LOOP_COMBINATIONS) || [nil]
+      combinations = combinations.flat_map { |prefix| values.map { |value| prefix + [{scope, value.as(String?)}] } }
+    end
+    combinations.map { |values| LoopContext.new(values, position).as(LoopContext?) }
+  end
+
+  # The prefix of group `receiver` as last declared before `offset` in a loop
+  # of `loop`, read with its values (its parent's likewise); nil, so the scope's
+  # prefix applies, outside the loops or when the parent is declared again.
+  private def loop_group_prefix(receiver : String, file : String, offset : Int32, loop : LoopContext,
+                                group_prefixes : Hash(String, RoutePart)) : RoutePart?
+    code = csharp_code(file).code_source
+    decl = Noir::CSharpLocalValues.group_declaration(code[0, offset], receiver) || return
+    return unless loop.values.any?(&.[0].body.includes?(decl.begin))
+    parts = map_group_values(decl[1], file, code[0, decl.begin(1)].count('\n'), loop.bound(decl.begin))
+    return if parts.all? { |part| part.text.empty? && part.versioned.nil? }
+    name = Noir::CSharpLocalValues.group_parent(decl[1]) || return join_route_parts_array(parts)
+    parent = loop_group_prefix(name, file, decl.begin, loop, group_prefixes) || begin
+      last = Noir::CSharpLocalValues.group_declaration(code, name).try(&.begin)
+      return unless last == Noir::CSharpLocalValues.group_declaration(code[0, decl.begin], name).try(&.begin)
+      group_prefixes[name]? || RoutePart.new
+    end
+    join_route_parts_array([parent] + parts)
+  end
+
+  # The strings of collection `expr` at the end of `before`: an inline literal,
+  # a local assigned one and not named again before the loop, or a `static
+  # readonly` field (see below); nil unless every element reads as a string.
+  private def string_collection_values(expr : String, file : String, before : String) : Array(String)?
+    expr = expr.strip
+    if body = Noir::CSharpLocalValues.collection_body(expr)
+      values = split_csharp_parameters(body).reject(&.blank?).map { |element| csharp_string_value(element, file, before) || return }
+      values unless values.empty?
+    elsif expr.matches?(Common::IDENTIFIER_VALUE_RE)
+      start, params = enclosing_member(before)
+      return if params.try(&.matches?(/\b#{Regex.escape(expr)}\s*(?:=[^,]*)?(?:,|\z)/))
+      if m = Noir::CSharpLocalValues.last_declaration(before[start..], expr)
+        return if Noir::CSharpLocalValues.changed?(before[start + m.end..], expr)
+        return string_collection_values(m[1], file, before[0, start + m.begin])
+      end
+      static_collection_values(expr, [file])
+    elsif m = expr.match(Common::MEMBER_ACCESS_VALUE_RE)
+      type = m[1].split('.').last
+      static_collection_values(m[2], csharp_type_files[type]? || return, type)
+    end
+  end
+
+  # The values of the `static readonly` collection `name` declared in
+  # `files` (in the body of `type` when given), when the declarations agree
+  # and no scanned file names it except as a loop collection.
+  private def static_collection_values(name : String, files : Array(String), type : String? = nil) : Array(String)?
+    found = files.compact_map do |path|
+      lexer = csharp_code(path)
+      start, close = 0, lexer.code_source.size
+      if type
+        decl = lexer.masked_source.match(/\b(?:class|struct|record|interface)\s+#{Regex.escape(type)}\b[^{;]*\{/) || next
+        start, close = decl.end, lexer.matching_delimiter(decl.end - 1) || next
+      end
+      field = Noir::CSharpLocalValues.static_field(lexer.code_source[start...close], name) || next
+      {path, start...close, (start + field.begin)...(start + field.end), field[1]}
+    end
+    return if found.empty? || found.map(&.[3]).uniq!.size > 1
+    # `Type.name` anywhere; a bare `name` in its own type, or wherever a
+    # `using static` (or, with no type, anything) may reach it.
+    get_files_by_extension(".cs").each do |path|
+      code = csharp_code(path).code_source
+      next unless code.includes?(name)
+      own = found.find(&.[0].== path)
+      bare = own ? code[own[1].begin...own[2].begin] + code[own[2].end...own[1].end] : (code if !type || code.includes?("using static"))
+      return if type && Noir::CSharpLocalValues.changed?(code, name, type, scoped: false)
+      return if bare && Noir::CSharpLocalValues.changed?(bare, name, scoped: false)
+    end
+    string_collection_values(found[0][3], found[0][0], "")
+  end
+
+  private def apply_group_prefix(route : RoutePart, receiver : String?, group_prefixes : Hash(String, RoutePart),
+                                 file : String = "", loop : LoopContext? = nil) : RoutePart
     return route unless receiver
     prefix = group_prefixes[receiver]?
     return route unless prefix
+    prefix = loop_group_prefix(receiver, file, loop.at, loop, group_prefixes) || prefix if loop
+    prepend_route_part(prefix, route)
+  end
+
+  private def prepend_route_part(prefix : RoutePart, route : RoutePart) : RoutePart
+    return route.copy_with(unread: route.unread || prefix.unread, versioned: inherit_version(prefix, route)) if prefix.text.empty?
     join_route_parts(prefix, route)
   end
 
-  private def join_route_parts(*parts : String) : String
+  private def inherit_version(prefix : RoutePart, part : RoutePart) : Bool?
+    part.versioned.nil? ? prefix.versioned : part.versioned
+  end
+
+  private def join_route_parts(*parts : RoutePart) : RoutePart
     join_route_parts_array(parts.to_a)
   end
 
-  private def join_route_parts_array(parts : Array(String)) : String
+  private def join_route_parts_array(parts : Array(RoutePart)) : RoutePart
     clean_parts = parts.compact_map do |part|
-      clean = part.strip.gsub(/^\//, "").gsub(/\/$/, "")
+      clean = part.text.strip.gsub(/^\//, "").gsub(/\/$/, "")
       clean.empty? ? nil : clean
     end
-    return "/" if clean_parts.empty?
-    "/" + clean_parts.join("/")
+    RoutePart.new("/" + clean_parts.join("/"), parts.any?(&.unread), parts.reverse_each.find { |part| !part.versioned.nil? }.try(&.versioned))
   end
 
   # The registration statement starting at `start_column` of
@@ -435,22 +788,51 @@ module Analyzer::CSharp::MinimalApiSupport
     io.to_s
   end
 
-  private def extract_params_from_block(block : String) : Array(Param)
+  # `request.Headers[TokenHeader]` / `[FromHeader(Name = TokenHeader)]`: a
+  # key held in a string constant.
+  CONST_REFERENCE_RE = /(?:Request|request)\.(?:Query|Headers|Cookies|Form)\[\s*[A-Za-z_]|\[From\w+\s*\(\s*Name\s*=\s*[A-Za-z_]/
+  CONST_STRING_RE    = /\bconst\s+string\s+([A-Za-z_]\w*)\s*=\s*@?"([^"]*)"\s*;/
+
+  # The file's `const string Name = "value";` declarations.
+  private def string_consts(lines : Array(String)) : Hash(String, String)
+    consts = {} of String => String
+    lines.each do |line|
+      line.scan(CONST_STRING_RE) { |m| consts[m[1]] = m[2] } if line.includes?("const")
+    end
+    consts
+  end
+
+  # `[FromHeader(Name = TokenHeader)]` with the constant's value inlined.
+  private def inline_binding_name(param_def : String, consts : Hash(String, String)?) : String
+    return param_def unless consts
+    param_def.sub(/(\[From\w+\s*\(\s*Name\s*=\s*)([A-Za-z_]\w*)/) do |text, m|
+      (value = consts[m[2]]?) ? "#{m[1]}\"#{value}\"" : text
+    end
+  end
+
+  private def extract_params_from_block(block : String, consts : Hash(String, String)? = nil) : Array(Param)
     params = [] of Param
     {
-      /Request\.Query\["([^"]+)"\]/       => "query",
-      /Request\.Headers\["([^"]+)"\]/     => "header",
-      /Request\.Cookies\["([^"]+)"\]/     => "cookie",
-      /Request\.Form\["([^"]+)"\]/        => "form",
-      /GetProperty\s*\(\s*"([^"]+)"\s*\)/ => "json",
+      /(?:Request|request)\.Query\[\s*(?:"([^"]+)"|([A-Za-z_]\w*))\s*\]/   => "query",
+      /(?:Request|request)\.Headers\[\s*(?:"([^"]+)"|([A-Za-z_]\w*))\s*\]/ => "header",
+      /(?:Request|request)\.Cookies\[\s*(?:"([^"]+)"|([A-Za-z_]\w*))\s*\]/ => "cookie",
+      /(?:Request|request)\.Form\[\s*(?:"([^"]+)"|([A-Za-z_]\w*))\s*\]/    => "form",
+      /GetProperty\s*\(\s*"([^"]+)"\s*\)/                                  => "json",
     }.each do |regex, param_type|
       block.scan(regex) do |match|
-        key = match[1]? || match[0]
+        key = match[1]? || match[2]?.try { |name| consts.try(&.[name]?) }
         params << Param.new(key, "", param_type) if key && !key.empty?
       end
     end
 
-    params.uniq(&.name)
+    params.uniq { |param| {param.name, param.param_type} }
+  end
+
+  private def extract_json_body_reads(body : String, parameters : String, file : String, implicit_context : Bool = false) : Array(Param)
+    Noir::CSharpHandlerDeclarations.json_body_types(body, parameters, implicit_context).flat_map do |type|
+      lexer = csharp_code(file)
+      body_type_params_for_type(type, "json", file, lexer.code_lines, lexer.masked_lines) || [] of Param
+    end
   end
 
   private def extract_bind_params_from_file(block : String, lines : Array(String), masked_lines : Array(String)) : Array(Param)
@@ -466,25 +848,16 @@ module Analyzer::CSharp::MinimalApiSupport
       params.concat(extract_params_from_block(body))
     end
 
-    params.uniq(&.name)
-  end
-
-  private def extract_delegate_params(block : String, route : String, http_method : String,
-                                      lines : Array(String), masked_lines : Array(String)) : Array(Param)
-    lambda_params = extract_lambda_param_list(block)
-    return [] of Param if lambda_params.empty?
-
-    bound_handler_params(lambda_params, route, http_method, lines, masked_lines)
+    params.uniq { |param| {param.name, param.param_type} }
   end
 
   private def extract_lambda_param_list(block : String) : String
-    arrow_index = block.index("=>")
+    lexer = Noir::CSharpLexer.new(block)
+    arrow_index = lexer.masked_source.index("=>")
     return "" unless arrow_index
 
-    # Index over `Array(Char)` (O(1)) rather than `String#[](Int)`, which is
-    # O(n) per access on multi-byte source and turns these backward scans
-    # O(n^2) on a non-ASCII (CJK comment/string) inline lambda handler.
-    chars = block.chars
+    # Literal defaults may contain an arrow, a parenthesis or both.
+    chars = lexer.masked
 
     end_index = arrow_index - 1
     while end_index >= 0 && chars[end_index].ascii_whitespace?
@@ -516,55 +889,6 @@ module Analyzer::CSharp::MinimalApiSupport
     block[(start_index + 1)..end_index]
   end
 
-  private def delegate_param_to_noir_param(param_def : String, route_params : Array(String), http_method : String) : Param?
-    cleaned = param_def.strip
-    return if cleaned.empty?
-
-    explicit_name = Common.explicit_binding_name(cleaned)
-    param_type = Common.binding_attribute_type(cleaned)
-    cleaned = cleaned.gsub(/\[[^\]]+\]\s*/, "").strip
-    cleaned = cleaned.sub(/=.*/, "").strip
-    cleaned = cleaned.gsub(/\b(ref|out|in|params)\b/, "").strip
-    return if cleaned.empty?
-
-    name_match = cleaned.match(/([A-Za-z_][A-Za-z0-9_]*)\s*$/)
-    return unless name_match
-
-    name = explicit_name || name_match[1]
-    type_name = cleaned[0...(cleaned.size - name_match[1].size)].strip
-      .gsub(/\?$/, "")
-      .split(/\s+/).last? || ""
-    type_name = type_name.split(".").last
-
-    # A lambda parameter with no type annotation only compiles against the
-    # `RequestDelegate` overload — `endpoints.MapGet("/headers", async context
-    # => …)` — so the name is the HttpContext, never a bound request value.
-    # Every such registration used to contribute a phantom `query` param.
-    return if type_name.empty? && param_type.nil?
-
-    return if service_binding?(type_name, cleaned, param_type)
-
-    if route_params.includes?(name)
-      param_type = "path"
-    elsif param_type.nil?
-      param_type = default_delegate_param_type(type_name, http_method)
-    end
-
-    return if param_type == "service"
-    Param.new(name, "", param_type || "query")
-  end
-
-  private def service_binding?(type_name : String, full_definition : String, param_type : String?) : Bool
-    return true if param_type == "service"
-    return true if SERVICE_BINDING_TYPES.includes?(type_name)
-    return true if full_definition.includes?("HttpContext") || full_definition.includes?("HttpRequest") || full_definition.includes?("HttpResponse")
-    return true if type_name.starts_with?("ILogger")
-    # DbContexts, repositories, MediatR senders, mappers and other DI
-    # collaborators injected straight into the handler delegate are not
-    # request-bound values.
-    Common.csharp_service_type?(type_name)
-  end
-
   private def default_delegate_param_type(type_name : String, http_method : String) : String
     return "query" if SIMPLE_BINDING_TYPES.includes?(type_name)
     # `IFormFile` / `IFormFileCollection` / `IFormCollection` bind from the
@@ -580,14 +904,15 @@ module Analyzer::CSharp::MinimalApiSupport
   end
 
   private def build_endpoint_from_route(raw_route : String, http_method : String, file : String, line : Int32, extra_params : Array(Param) = [] of Param) : Endpoint?
-    return if raw_route.empty?
+    # `MapGet("", …)` maps the group prefix itself, or `/` outside a group.
+    raw_route = "/" if raw_route.empty?
 
-    route = normalize_route(raw_route)
-    params = build_path_params(route)
+    route = Noir::URLPath.normalize(raw_route.strip.gsub(/^\//, ""), collapse: true)
+    params = Noir::URLPath.template_names(route).map { |name| Param.new(name, "", "path") }
     extra_params.each do |param|
       params << param unless params.any? { |p| p.name == param.name && p.param_type == param.param_type }
     end
-    route = prune_optional_placeholders(route, params)
+    route = Noir::URLPath.bind_optional_slots(route, params.map(&.name))
 
     details = Details.new(PathInfo.new(file, line))
     endpoint = Endpoint.new(route, http_method, details)
@@ -595,84 +920,102 @@ module Analyzer::CSharp::MinimalApiSupport
     endpoint
   end
 
-  private def normalize_route(route : String) : String
-    normalized = route.strip
-    normalized = normalized.gsub(/^\//, "").gsub(/\/+/, "/")
-    normalized = "/" + normalized unless normalized.starts_with?("/")
-    normalized = "/" if normalized == "//" || normalized == "/"
-    normalized
+  # --- Method-group handler resolution -------------------------------------
+
+  alias BoundMethod = Tuple(String, Noir::CSharpHandlerDeclaration)
+
+  private def declarations(file : String)
+    @handler_declarations[file] ||= Noir::CSharpHandlerDeclarations.new(csharp_code(file))
   end
 
-  private def build_path_params(route : String) : Array(Param)
-    extract_route_placeholders(route).map do |name|
-      Param.new(name, "", "path")
-    end
-  end
-
-  private def prune_optional_placeholders(route : String, parameters : Array(Param)) : String
-    param_names = parameters.map(&.name)
-    result = route.dup
-
-    route.scan(/\{([^}]+)\}/) do |match|
-      raw = match[1]? || match[0]
-      next unless raw
-
-      optional = raw.ends_with?("?")
-      name = Common.route_placeholder_name(raw)
-
-      if optional && !param_names.includes?(name)
-        result = result.gsub("/{#{raw}}", "")
-        result = result.gsub("{#{raw}}/", "")
-        result = result.gsub("{#{raw}}", "")
-      elsif optional || raw.includes?('=')
-        # `{id?}` -> `{id}` and `{id=5}` -> `{id}`: a default value is part of
-        # the route *template*, never of the URL a client sends.
-        result = result.gsub("{#{raw}}", "{#{raw.split('=').first.rstrip('?')}}")
+  # A bare reference is a local function, a member of the enclosing
+  # (possibly partial) type, or a statically imported member.
+  private def resolve_handler_methods(name : String, file : String, line : Int32) : Array(BoundMethod)
+    parts = name.split('.')
+    method = parts.pop
+    if parts.empty?
+      if local = declarations(file).local(method, line)
+        return [{file, local}]
+      end
+      if owner = declarations(file).unit.type_at(line)
+        matches = type_methods(owner.name, method, file)
+        return matches unless matches.empty?
+      end
+      return csharp_code(file).masked_source.scan(/\busing\s+static\s+([\w.]+)\s*;/).flat_map do |m|
+        type_methods(m[1], method, file)
       end
     end
+    type_methods(parts.join('.'), method, file)
+  end
 
+  private def type_methods(type : String, method : String, file : String, binding_method : Bool = false) : Array(BoundMethod)
+    result = [] of BoundMethod
+    each_handler_type(type, file) do |candidate, decl|
+      decl.methods.each do |member|
+        next unless member.name == method
+        next if binding_method && !binding_method?(member)
+        if handler = declarations(candidate).method(member)
+          result << {candidate, handler}
+        end
+      end
+    end
     result
   end
 
-  private def extract_route_placeholders(route : String) : Array(String)
-    keys = [] of String
-    route.scan(/\{([^}]+)\}/) do |match|
-      raw = match[1]? || match[0]
-      next unless raw
-
-      keys << Common.route_placeholder_name(raw)
+  private def each_handler_type(type : String, file : String, &)
+    short = type.split('.').last
+    candidates = csharp_type_files[short]? || return
+    path, namespace = resolve_type_file(type, file) || return
+    root = Common.project_root_for(file, @csharp_project_roots) || configured_base_for(file)
+    candidates.each do |candidate|
+      next unless (Common.project_root_for(candidate, @csharp_project_roots) || configured_base_for(candidate)) == root
+      declarations(candidate).unit.types.each do |decl|
+        next unless decl.name == short && (namespace.nil? || decl.namespace == namespace)
+        next unless path == candidate || decl.partial?
+        full_name = "#{decl.namespace}.#{qualified_type(decl)}"
+        yield candidate, decl if full_name.ends_with?(".#{type}") || full_name == type
+      end
     end
-
-    keys.uniq
   end
 
-  # --- Method-group handler resolution -------------------------------------
-
-  # Resolves a `MapGet("/x", HandlerMethod)` style registration to the
-  # referenced method's signature + body. Returns
-  # `{signature, body, body_start_line, skip_first_line}` or nil when the
-  # handler is a lambda (already handled) or can't be found in this file.
-  private def resolve_handler_method(block : String, lines : Array(String), masked_lines : Array(String)) : Tuple(String, String, Int32, Bool)?
-    name = handler_method_name(block)
-    return unless name
-    locate_method_definition(name, lines, masked_lines)
+  private def binding_method?(member : Noir::CSharpDecl::Member) : Bool
+    return false unless member.public? && member.static?
+    first = member.params.first?.try(&.type.split('.').last)
+    if member.name == "BindAsync"
+      first == "HttpContext" && member.return_type.includes?("ValueTask")
+    else
+      first.in?("string", "String", "string?", "String?") && member.params.last?.try(&.modifiers.includes?("out")) == true && member.return_type.in?("bool", "Boolean", "System.Boolean")
+    end
   end
 
-  # Pulls the handler argument out of the `Map*(...)` call and returns its
-  # method name when it's a method group (a bare/qualified identifier), or
-  # nil for lambdas, string literals and inline expressions.
-  private def handler_method_name(block : String) : String?
-    args = map_call_arguments(block)
-    return if args.size < 2
+  private def qualified_type(decl : Noir::CSharpDecl::TypeDecl) : String
+    decl.outer.try { |outer| "#{qualified_type(outer)}.#{decl.name}" } || decl.name
+  end
 
-    handler = args.last.strip
+  # Pulls the handler argument out of the `Map*(...)` call and returns it
+  # as written (`GetItems`, `Handlers.GetItems`) when it's a method group (a
+  # bare/qualified identifier), or nil for lambdas, string literals and
+  # inline expressions.
+  private def handler_method_name(argument : String) : String?
+    handler = argument.strip.sub(NAMED_ARGUMENT_HEAD_RE, "")
     return if handler.empty?
     return if handler.includes?("=>")   # lambda
     return if handler.starts_with?('"') # string literal
-    return if handler.starts_with?("new")
+    return if handler.starts_with?("new ")
     return unless handler.matches?(/\A@?[A-Za-z_][A-Za-z0-9_]*(?:\s*\.\s*[A-Za-z_][A-Za-z0-9_]*)*\z/)
 
-    handler.gsub(/\s+/, "").lchop('@').split('.').last
+    handler.gsub(/\s+/, "").lchop('@')
+  end
+
+  # 1-based line where an inline lambda handler (the last `Map*` argument)
+  # starts, `line` being the block's first line; nil for any other handler.
+  private def lambda_handler_line(block : String, line : Int32) : Int32?
+    args = map_call_arguments(block)
+    return if args.size < 2
+    handler = args.last.strip
+    return unless handler.includes?("=>")
+    offset = block.rindex(handler) || return
+    line + block[0...offset].count('\n')
   end
 
   # Top-level argument list of the first `Map*` invocation in the block,
@@ -713,170 +1056,121 @@ module Analyzer::CSharp::MinimalApiSupport
     split_csharp_parameters(block[(open + 1)...close])
   end
 
-  # Finds a method declaration by name in the file and returns its
-  # signature, body block, body start line (1-based) and whether the
-  # callee scanner should skip the first body line. Skips the
-  # registration call itself and assignment/call sites.
-  private def locate_method_definition(name : String, lines : Array(String), masked_lines : Array(String)) : Tuple(String, String, Int32, Bool)?
-    decl = /(?:public|private|internal|protected|static|async)\b[^;={(]*\b#{Regex.escape(name)}\s*\(/
+  class HandlerInputs
+    getter params : Array(Param)
 
-    lines.each_with_index do |line, idx|
-      next unless line.includes?(name)
-      next unless line.matches?(decl)
-      # The `Map*("/x", Name)` line also references the handler — skip it.
-      next if line.matches?(MAP_CALL_RE)
-
-      sig, end_idx = build_signature(lines, masked_lines, idx)
-      block, body_idx, skip_first = extract_callable_body(lines, masked_lines, end_idx)
-      return if block.empty?
-      return {sig, block, body_idx + 1, skip_first}
+    def initialize(@params)
     end
 
-    nil
-  end
-
-  # Builds params from a resolved handler's signature, reusing the delegate
-  # binding rules and expanding `[AsParameters]` bundle types.
-  private def handler_signature_params(signature : String, route : String, http_method : String, lines : Array(String), masked_lines : Array(String)) : Array(Param)
-    list = extract_balanced_param_list(signature)
-    return [] of Param unless list
-
-    list = list.strip
-    return [] of Param if list.empty?
-
-    bound_handler_params(list, route, http_method, lines, masked_lines)
+    property? unresolved = false
   end
 
   # Params bound from a handler's parameter list — an inline lambda's or a
-  # method group's — expanding `[AsParameters]` bundle types.
-  private def bound_handler_params(list : String, route : String, http_method : String, lines : Array(String), masked_lines : Array(String)) : Array(Param)
-    route_params = extract_route_placeholders(route)
-    params = [] of Param
-    split_csharp_parameters(list).each do |pdef|
-      if pdef.includes?("[AsParameters]") || pdef.includes?("[AsParameters ")
-        params.concat(expand_as_parameters(pdef, lines, masked_lines, route_params, http_method))
-      elsif param = delegate_param_to_noir_param(pdef, route_params, http_method)
-        params << param
-      end
+  # method group's — expanding `[AsParameters]` bundle types and body DTOs
+  # (`CreateOrderRequest request` is the members a client sends, not a
+  # field called `request`).
+  private def bind_handler_params(binding : HandlerInputs, list : String, route : String, method : String, file : String)
+    route_params = Noir::URLPath.template_names(route)
+    split_csharp_parameters(list).each do |definition|
+      bind_argument(binding, definition, route_params, method, file)
     end
-    params.uniq(&.name)
   end
 
-  # `[AsParameters] SomeType arg` binds each public member of `SomeType`
-  # from the query/route/header — never the body. Expand to those members,
-  # dropping the DI-service members (a bundle like `CatalogServices` yields
-  # nothing, which is exactly right).
-  private def expand_as_parameters(param_def : String, lines : Array(String), masked_lines : Array(String), route_params : Array(String), http_method : String) : Array(Param)
-    cleaned = param_def.gsub(/\[[^\]]*\]\s*/, "").strip
-    type_token = cleaned.split(/\s+/).first?
-    return [] of Param unless type_token
+  BIND_ATTRIBUTE = /\[(?:(?:property|param)\s*:\s*)?(?:[\w.]+\.)?(AsParameters|From(?:Query|Route|Header|Body|Form|Services|KeyedServices))(?:Attribute)?\b/
 
-    base = type_token.gsub(/<.*>/, "").split('.').last
-    return [] of Param if base.empty?
-    return [] of Param if Common.csharp_service_type?(base)
-
-    params = [] of Param
-    as_parameters_member_defs(base, lines, masked_lines).each do |member|
-      param = as_parameters_member_to_param(member, route_params, http_method)
-      params << param if param
-    end
-    params.uniq(&.name)
+  private def expand_bundle(binding : HandlerInputs, type : String, file : String, route_params : Array(String), method : String)
+    expand_bundle(binding, type, file, route_params, method, Set(String).new, Set(String).new)
   end
 
-  # Returns the member definitions (primary-constructor params or public
-  # auto-properties) of a record/class/struct used with `[AsParameters]`.
-  private def as_parameters_member_defs(type_name : String, lines : Array(String), masked_lines : Array(String)) : Array(String)
-    # Hoisted out of the loop: an interpolated regex literal recompiles
-    # (PCRE2 JIT) on every evaluation, i.e. once per line.
-    type_decl_regex = /\b(?:record|class|struct)\s+#{Regex.escape(type_name)}\b/
-    def_idx = lines.index do |l|
-      l.includes?(type_name) && l.matches?(type_decl_regex)
-    end
-    return [] of String unless def_idx
-    defline = lines[def_idx]
-    name_pos = defline.index(/\b#{Regex.escape(type_name)}\b/)
-    paren = defline.index('(', name_pos || 0)
-    if name_pos && paren && paren > name_pos
-      return split_csharp_parameters(gather_balanced_parens(lines, masked_lines, def_idx, paren))
-    end
-
-    defs = [] of String
-    # Capture any binding attributes that precede the property (they may sit
-    # on their own line, e.g. `[FromHeader(Name = "X-Tenant")]`) so the
-    # member keeps its `header`/`query` classification and explicit name.
-    extract_method_block(lines, masked_lines, def_idx).scan(/((?:\[[^\]]*\]\s*)*)(?:public|internal)\s+([\w<>\[\]\?\.]+)\s+([A-Za-z_]\w*)\s*\{\s*get/) do |m|
-      attrs = m[1].gsub(/\s+/, " ").strip
-      defs << "#{attrs} #{m[2].strip} #{m[3]}".strip
-    end
-    defs
-  end
-
-  # Collects the text inside a parenthesised group that opens at `open_pos`
-  # on `lines[start_index]`, spanning subsequent lines until balanced.
-  private def gather_balanced_parens(lines : Array(String), masked : Array(String), start_index : Int32, open_pos : Int32) : String
-    io = String::Builder.new
-    depth = 0
-    i = start_index
-    started = false
-    while i < lines.size
-      # Index over `Array(Char)` (O(1)) rather than `String#[](Int)`, which is
-      # O(n) per access on multi-byte lines and made this O(n^2) on long
-      # CJK signatures — the very regression the lexer work targets.
-      line_chars = lines[i].chars
-      mline_chars = masked[i].chars
-      from = i == start_index ? open_pos : 0
-      (from...line_chars.size).each do |k|
-        # Count over the masked twin so a `(`/`)` inside a string default
-        # value (`prop = "f(x"`) can't unbalance the group; emit raw text.
-        masked_char = k < mline_chars.size ? mline_chars[k] : ' '
-        raw_char = line_chars[k]
-        if masked_char == '('
-          depth += 1
-          started = true
-          next if depth == 1
-        elsif masked_char == ')'
-          depth -= 1
-          return io.to_s if depth == 0
+  private def expand_bundle(binding : HandlerInputs, type : String, file : String, route_params : Array(String), method : String,
+                            seen : Set(String), hidden : Set(String))
+    return unless seen.add?(type)
+    found = false
+    bases = [] of Tuple(String, String)
+    each_handler_type(type, file) do |path, decl|
+      found = true
+      ctors = decl.constructors.select(&.public?)
+      ctor = decl.params || (ctors.first.params if ctors.size == 1)
+      if decl.kind == "record" && (positional = decl.params)
+        positional.each do |param|
+          bind_argument(binding, param.text, route_params, method, path, member: true) if hidden.add?(param.name)
         end
-        io << raw_char if started && depth >= 1
       end
-      io << ' '
-      break if started && depth <= 0
-      i += 1
+      decl.members.each do |prop|
+        next if prop.static?
+        next unless prop.kind == :property && prop.public? && hidden.add?(prop.name)
+        property_type = prop.header.rchop(prop.name).strip
+        prop.modifiers.each { |modifier| property_type = property_type.lchop(modifier).lstrip }
+        arg = ctor.try(&.find { |param| param.name.compare(prop.name, case_insensitive: true) == 0 && param.type == property_type })
+        next unless arg || prop.accessors.try(&.matches?(Common::PUBLIC_SETTER_RE))
+        attrs = (arg.try(&.attributes) || [] of Noir::CSharpDecl::Attribute) + prop.attributes
+        definition = attrs.join(" ") { |attr| "[#{attr.text}]" } + " #{property_type} #{prop.name}"
+        bind_argument(binding, definition, route_params, method, path, member: true)
+      end
+      if base = decl.bases.first?
+        bases << {base, path}
+      end
     end
-    io.to_s
+    binding.unresolved = true unless found
+    bases.each { |base, path| expand_bundle(binding, base, path, route_params, method, seen, hidden) }
   end
 
-  # Maps a single `[AsParameters]` member to a Param. Defaults to query
-  # (members bind from query/route/header, never the body) and honours an
-  # explicit `[FromHeader]`/`[FromQuery]`/`[FromRoute]` on the member.
-  private def as_parameters_member_to_param(member_def : String, route_params : Array(String), http_method : String) : Param?
-    explicit_name = Common.explicit_binding_name(member_def)
-    param_type = Common.binding_attribute_type(member_def)
-    cleaned = member_def.gsub(/\[[^\]]*\]\s*/, "").strip
-    cleaned = cleaned.sub(/=.*/, "").strip
-    cleaned = cleaned.gsub(/\b(ref|out|in|params)\b/, "").strip
-    return if cleaned.empty?
+  private def bind_argument(binding : HandlerInputs, definition : String, route_params : Array(String), method : String, file : String, member : Bool = false)
+    lexer = csharp_code(file)
+    definition = definition.gsub(BIND_ATTRIBUTE) { |_, match| "[#{match[1]}" }
+    if definition.matches?(CONST_REFERENCE_RE)
+      definition = inline_binding_name(definition, string_consts(lexer.code_lines))
+      binding.unresolved = true if definition.matches?(CONST_REFERENCE_RE)
+    end
+    cleaned = definition.gsub(Common::ATTRIBUTE_LIST_RE, "").sub(/=.*/m, "").strip
+    type = cleaned.sub(/\s*[A-Za-z_]\w*\z/, "").strip.rchop('?')
+    if definition.includes?("[AsParameters]")
+      if member
+        binding.unresolved = true
+      else
+        expand_bundle(binding, type, file, route_params, method)
+      end
+      return
+    end
 
-    name_match = cleaned.match(/([A-Za-z_][A-Za-z0-9_]*)\s*$/)
-    return unless name_match
+    name = Common.explicit_binding_name(definition) || Common.member_name(cleaned)
+    return if name.empty? || type.empty?
+    source = Common.binding_attribute_type(definition)
+    return if source == "service"
 
-    name = explicit_name || name_match[1]
-    type_name = cleaned[0...(cleaned.size - name_match[1].size)].strip
-      .gsub(/\?$/, "")
-      .split(/\s+/).last? || ""
-    type_name = type_name.split('.').last
-
-    return if service_binding?(type_name, cleaned, param_type)
-    return if param_type == "service"
-
-    param_type ||= if route_params.includes?(name)
-                     "path"
-                   elsif Common::SERVICE_FORM_INPUT_TYPES.includes?(type_name)
-                     "form"
-                   else
-                     "query"
-                   end
-    Param.new(name, "", param_type)
+    if source.nil?
+      key = Noir::CSharpDecl.simple_name(type)
+      slot = route_params.find { |part| part.compare(name, case_insensitive: true) == 0 }
+      # A custom binder takes precedence over inferred DI and body binding.
+      if csharp_type_files.has_key?(key)
+        binders = type_methods(type, "BindAsync", file, binding_method: true)
+        unless binders.empty?
+          opaque = false
+          binders.each do |path, decl|
+            keys = extract_params_from_block(decl.body, string_consts(csharp_code(path).code_lines))
+            binding.params.concat(keys)
+            opaque = true if keys.empty?
+          end
+          return unless opaque
+          # Preserve the normal binding candidate when the custom binder
+          # delegates the read or uses a key we cannot recover.
+          binding.unresolved = true
+        end
+        scalar = !type_methods(type, "TryParse", file, binding_method: true).empty?
+      end
+      unless scalar || SIMPLE_BINDING_TYPES.includes?(key)
+        return if @binding_config.services.includes?(type) || Common.csharp_service_type?(key) || SERVICE_BINDING_TYPES.includes?(key)
+      end
+      name = slot if slot
+      source = if slot
+                 "path"
+               elsif scalar
+                 "query"
+               else
+                 default_delegate_param_type(key, method)
+               end
+    end
+    members = body_type_params(definition, source, file, lexer.code_lines, lexer.masked_lines) if source.in?("json", "form")
+    members ? binding.params.concat(members) : (binding.params << Param.new(name, "", source))
   end
 end

@@ -39,6 +39,11 @@ class AccountRecoveryTagger < Tagger
     "verification_code", "recovery_code", "confirmation_token",
   }
 
+  # `password` next to one of these names a file or archive password
+  # (`/zip/password/download`), not a credential change.
+  FILE_CONTEXT_PATH_PARTS = Set{"zip", "download", "downloads", "file", "files", "archive", "export"}
+  FILE_PASSWORD_PARTS     = Set{"password", "passwd"}
+
   # Weaker, generic action words. Tag only when two *distinct* weak
   # tokens co-occur (e.g. `/verify-email`, `/change-email`,
   # `/account/recovery`), so a bare `/reset` or `/confirm` on an
@@ -50,20 +55,50 @@ class AccountRecoveryTagger < Tagger
     "account", "recover", "recovery",
   }
 
+  # Morphological pairs that mean the same thing so `/verification/verify` or
+  # `/recovery/recover` counts as one weak token rather than two.
+  WEAK_PATH_CANONICAL = {
+    "verification" => "verify",
+    "confirmation" => "confirm",
+    "recovery"     => "recover",
+  }
+
+  ACTION_VERBS   = Set{"change", "update"}
+  CHANGED_THINGS = Set{"email", "username", "phone"}
+
   private def check_endpoint(endpoint : Endpoint)
     param_names = endpoint.params.map { |param| normalize_param_name(param.name) }.to_set
-    url_segments = url_parts(endpoint.url)
+    has_param_strong = !(STRONG_PARAM_NAMES & param_names).empty?
 
-    has_strong = !(STRONG_PARAM_NAMES & param_names).empty? ||
-                 url_segments.any? { |part| STRONG_PATH_PARTS.includes?(part) } ||
-                 mfa_squished_segment?(endpoint.url)
+    is_static = static_asset_url?(endpoint.url)
+    has_path_match = false
 
-    weak_tokens = Set(String).new
-    url_segments.each do |part|
-      weak_tokens << part if WEAK_PATH_PARTS.includes?(part)
+    unless is_static
+      url_segments = url_parts(endpoint.url)
+
+      # Split camelCase too, so `/zipDownload/password` is file context.
+      file_context = url_parts(endpoint.url.gsub(/([a-z0-9])([A-Z])/, "\\1_\\2"))
+        .any? { |part| FILE_CONTEXT_PATH_PARTS.includes?(part) }
+
+      has_path_strong = url_segments.any? { |part| STRONG_PATH_PARTS.includes?(part) && !(file_context && FILE_PASSWORD_PARTS.includes?(part)) } ||
+                        mfa_squished_segment?(endpoint.url)
+
+      weak_tokens = Set(String).new
+      url_segments.each do |part|
+        weak_tokens << (WEAK_PATH_CANONICAL[part]? || part) if WEAK_PATH_PARTS.includes?(part)
+      end
+      # Beside `verification`, `change`/`update` are not evidence unless they
+      # name the thing being changed (`/verification/1/update_file`, but still
+      # `/verification/change-email`).
+      if weak_tokens.includes?("verify") &&
+         weak_tokens.none? { |t| CHANGED_THINGS.includes?(t) }
+        weak_tokens.subtract(ACTION_VERBS)
+      end
+
+      has_path_match = has_path_strong || weak_tokens.size >= 2
     end
 
-    check = has_strong || weak_tokens.size >= 2
+    check = has_param_strong || has_path_match
 
     if check
       tag = Tag.new(
@@ -81,8 +116,7 @@ class AccountRecoveryTagger < Tagger
   # after stripping in-segment punctuation, so `/twofactorsomething` does
   # not match.
   private def mfa_squished_segment?(url : String) : Bool
-    path = url.split("?", 2)[0].split("#", 2)[0]
-    path.downcase.split("/").any? do |segment|
+    Noir::URLPath.tag_path(url).split("/").any? do |segment|
       STRONG_SQUISHED_SEGMENTS.includes?(segment.gsub(/[^a-z0-9]/, ""))
     end
   end

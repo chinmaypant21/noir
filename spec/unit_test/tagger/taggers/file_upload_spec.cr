@@ -282,5 +282,148 @@ describe "FileUploadTagger" do
       endpoint.tags.size.should eq(1)
       endpoint.tags[0].name.should eq("file_upload")
     end
+
+    it "does not tag item or action routes under a /files collection from the URL word alone" do
+      tagger = FileUploadTagger.new(default_tagger_options)
+
+      rename = Endpoint.new("/files/:id", "PATCH", [Param.new("name", "", "json")])
+      cleanup = Endpoint.new("/files/purge", "POST")
+
+      tagger.perform([rename, cleanup])
+
+      rename.tags.size.should eq(0)
+      cleanup.tags.size.should eq(0)
+    end
+
+    it "still tags the /files collection and item routes with file evidence" do
+      tagger = FileUploadTagger.new(default_tagger_options)
+
+      create = Endpoint.new("/api/files", "POST")
+      replace = Endpoint.new("/files/:id", "PUT", [Param.new("data", "", "file")])
+
+      tagger.perform([create, replace])
+
+      create.tags.size.should eq(1)
+      replace.tags.size.should eq(1)
+    end
+
+    it "does not tag a download or export route from the URL word alone" do
+      tagger = FileUploadTagger.new(default_tagger_options)
+
+      download = Endpoint.new("/api/doc/download/:seq", "POST", [Param.new("reason", "", "json")])
+      export = Endpoint.new("/api/export/file", "POST")
+
+      tagger.perform([download, export])
+
+      download.tags.size.should eq(0)
+      export.tags.size.should eq(0)
+    end
+
+    it "still tags a download-named route that carries a real file param" do
+      tagger = FileUploadTagger.new(default_tagger_options)
+
+      endpoint = Endpoint.new("/api/upload/download-template", "POST", [Param.new("doc", "", "file")])
+
+      tagger.perform([endpoint])
+
+      endpoint.tags.size.should eq(1)
+    end
+
+    it "keeps explicit upload words and raw-body item uploads tagged" do
+      tagger = FileUploadTagger.new(default_tagger_options)
+
+      zip = Endpoint.new("/upload/zip", "POST")
+      archive = Endpoint.new("/import/export-archive", "POST")
+      put_item = Endpoint.new("/files/:name", "PUT")
+      compound = Endpoint.new("/user-files", "POST")
+      suffixed = Endpoint.new("/api/files.json", "POST")
+
+      tagger.perform([zip, archive, put_item, compound, suffixed])
+
+      [zip, archive, put_item, compound, suffixed].each(&.tags.size.should(eq(1)))
+    end
+
+    it "does not tag JSON reference fields named like files as uploads" do
+      tagger = FileUploadTagger.new(default_tagger_options)
+
+      # A JSON payload cannot carry a multipart file: `files` here is a
+      # list of stored-file references, `attachment` a message attachment
+      # object.
+      files = Endpoint.new("/api/orders/:id/report", "POST", [Param.new("files", "", "json")])
+      attachment = Endpoint.new("/api/orders/:id/messages", "POST", [Param.new("attachment", "", "json")])
+      documents = Endpoint.new("/api/orders/:id/reviews", "PUT", [Param.new("document_files", "", "json")])
+
+      tagger.perform([files, attachment, documents])
+
+      [files, attachment, documents].each(&.tags.size.should(eq(0)))
+    end
+
+    it "does not tag file-metadata names as uploads" do
+      tagger = FileUploadTagger.new(default_tagger_options)
+
+      json_name = Endpoint.new("/api/items", "POST", [Param.new("fileName", "", "json")])
+      download = Endpoint.new("/api/items/zip/password/download", "POST", [
+        Param.new("seq", "", "form"),
+        Param.new("fileName", "", "form"),
+      ])
+      content_type = Endpoint.new("/api/items", "PUT", [Param.new("contentType", "", "json")])
+
+      tagger.perform([json_name, download, content_type])
+
+      [json_name, download, content_type].each(&.tags.size.should(eq(0)))
+    end
+
+    it "still tags multipart file fields and a bare file param" do
+      tagger = FileUploadTagger.new(default_tagger_options)
+
+      form_files = Endpoint.new("/api/items", "POST", [Param.new("files", "", "form")])
+      form_attachment = Endpoint.new("/api/items", "POST", [Param.new("attachment", "", "form")])
+      video_part = Endpoint.new("/api/items/:id/videos/parts", "POST", [
+        Param.new("fileName", "", "form"),
+        Param.new("video", "", "form"),
+      ])
+      # Rails reports permitted params as json whenever the controller
+      # renders json, though they may arrive as multipart form data.
+      json_file = Endpoint.new("/items/:id", "PATCH", [Param.new("file", "", "json")])
+
+      tagger.perform([form_files, form_attachment, video_part, json_file])
+
+      [form_files, form_attachment, video_part, json_file].each(&.tags.size.should(eq(1)))
+    end
+
+    it "still tags file words on a body param" do
+      tagger = FileUploadTagger.new(default_tagger_options)
+
+      # NestJS `@UploadedFiles()`, tsoa `@UploadedFile('document')` and
+      # Scotty `files()` report the multipart part as `body`.
+      endpoints = [
+        Endpoint.new("/items/:id/gallery", "POST", [Param.new("files", "", "body")]),
+        Endpoint.new("/items/:id/manual", "POST", [Param.new("document", "", "body")]),
+        Endpoint.new("/items/:id/cover", "POST", [Param.new("cover_file", "", "body")]),
+      ]
+
+      tagger.perform(endpoints)
+
+      endpoints.each(&.tags.size.should(eq(1)))
+    end
+
+    it "keeps Rails json file words tagged" do
+      tagger = FileUploadTagger.new(default_tagger_options)
+
+      # Rails reports permitted params as json whenever the controller
+      # renders json, so `permit(attachments: [], files: [])` stays an upload
+      # there, while the same json field elsewhere is a reference.
+      rails = %w[attachments files document cover_file].map do |name|
+        details = Details.new(PathInfo.new("app/controllers/items_controller.rb", 1))
+        details.technology = "ruby_rails"
+        Endpoint.new("/items", "POST", [Param.new(name, "", "json")], details)
+      end
+      other = Endpoint.new("/items", "POST", [Param.new("attachments", "", "json")])
+
+      tagger.perform(rails + [other])
+
+      rails.each(&.tags.size.should(eq(1)))
+      other.tags.size.should eq(0)
+    end
   end
 end

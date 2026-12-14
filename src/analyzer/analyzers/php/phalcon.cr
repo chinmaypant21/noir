@@ -430,6 +430,11 @@ module Analyzer::Php
       m ? m[1] : nil
     end
 
+    private def normalize_phalcon_route_path(route : String) : String
+      normalized = Noir::URLPath.normalize(route, *Noir::URLPath::BRACE_THEN_COLON, collapse: true, trim: true)
+      normalize_php_interpolation(normalized)
+    end
+
     private def class_prefix_for_position(scopes : Array(PhalconClassScope), pos : Int32) : String
       scope = scopes.find { |s| pos >= s.body_start && pos < s.body_end }
       scope ? scope.path : ""
@@ -517,17 +522,6 @@ module Analyzer::Php
       names
     end
 
-    private def normalize_phalcon_route_path(route : String) : String
-      # `{id:[0-9]+}` -> `{id}`; legacy positional placeholders
-      # `/:controller/:action/:params` -> `/{controller}/{action}/{params}`.
-      normalized = route.gsub(/\{(\w+):[^}]+\}/) { |_| "{#{$~[1]}}" }
-      normalized = normalized.gsub(/:([A-Za-z_]\w*)/) { |_| "{#{$~[1]}}" }
-      normalized = "/" + normalized unless normalized.starts_with?("/")
-      normalized = normalized.gsub(/\/+/, "/")
-      normalized = normalized.chomp('/') if normalized.size > 1
-      normalize_php_interpolation(normalized)
-    end
-
     # Request/response accessors a Phalcon handler (Micro closure, MVC
     # controller action, or annotation-routed action) reads incoming data
     # through. `$this->request`/`$this->cookies` are available in every one
@@ -562,13 +556,6 @@ module Analyzer::Php
       end
 
       params
-    end
-
-    private def attach_handler_callees(endpoint : Endpoint, body : String?, file_path : String, start_line : Int32?)
-      return unless body && start_line
-
-      callees = Noir::PhpCalleeExtractor.callees_for_body(body, file_path, start_line)
-      attach_php_callees(endpoint, callees)
     end
 
     # Scans forward from `pos` for an immediate handler closure

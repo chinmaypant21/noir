@@ -1,6 +1,6 @@
 +++
 title = "OWASP Noir"
-description = "Hunt every endpoint in your code. Noir statically analyses source across 32 languages and 261 frameworks, exposing shadow APIs and mapping the attack surface."
+description = "Hunt every endpoint in your code. Noir statically analyses source across 32 languages and 277 frameworks, exposing shadow APIs and mapping the attack surface."
 template = "landing"
 +++
 
@@ -13,15 +13,19 @@ template = "landing"
   <div class="hero-sentinel" aria-hidden="true"></div>
   <div class="hero-media">
     <picture class="hero-plate hero-plate-dark">
-      <source type="image/webp" sizes="100vw"
-              srcset="./images/noir-wallpaper.webp 1168w, ./images/noir-wallpaper-2x.webp 2336w, ./images/noir-wallpaper-3x.webp 3504w">
+      <source type="image/webp"
+              sizes="(max-width: 767px) 100vw, (max-aspect-ratio: 1/1) 100vw, max(100vw, calc(100dvh * 1168 / 784))"
+              srcset="./images/noir-wallpaper.webp 1168w, ./images/noir-wallpaper-2x.webp 2336w,
+                      ./images/noir-wallpaper-3x.webp 3504w, ./images/noir-wallpaper-4k.webp 4096w">
       <img class="hero-art" src="./images/noir-wallpaper.jpg"
            alt="A deserted city street at night, shot in monochrome, with the OWASP Noir wordmark lit across it."
            width="1168" height="784" fetchpriority="high" decoding="async">
     </picture>
     <picture class="hero-plate hero-plate-light">
-      <source type="image/webp" sizes="100vw"
-              srcset="./images/noir-wallpaper-white.webp 1248w, ./images/noir-wallpaper-white-2x.webp 2496w, ./images/noir-wallpaper-white-3x.webp 3744w">
+      <source type="image/webp"
+              sizes="(max-width: 767px) 100vw, (max-aspect-ratio: 1/1) 100vw, max(100vw, calc(100dvh * 1248 / 832))"
+              srcset="./images/noir-wallpaper-white.webp 1248w, ./images/noir-wallpaper-white-2x.webp 2496w,
+                      ./images/noir-wallpaper-white-3x.webp 3744w, ./images/noir-wallpaper-white-4k.webp 4096w">
       <img class="hero-art" src="./images/noir-wallpaper-white.jpg"
            alt="The same deserted city street in daylight fog, with the OWASP Noir wordmark cast across it in shadow."
            width="1248" height="832" fetchpriority="high" decoding="async">
@@ -36,6 +40,10 @@ template = "landing"
         <a class="btn btn-primary" href="./get_started/overview/">
           Get Started
           <svg class="ic" aria-hidden="true"><use href="#i-arrow-right"/></svg>
+        </a>
+        <a class="btn btn-ghost" href="./playground/">
+          <svg class="ic" aria-hidden="true"><use href="#i-terminal-2"/></svg>
+          Playground
         </a>
         <a class="btn btn-ghost" href="https://github.com/owasp-noir/noir" target="_blank" rel="noopener noreferrer">
           <svg class="ic" aria-hidden="true"><use href="#i-brand-github"/></svg>
@@ -73,7 +81,7 @@ template = "landing"
     <article class="cell cell-a" data-reveal>
       <div class="cell-body">
         <h3>Endpoint extraction</h3>
-        <p>Static analysis pulls routes, methods, parameters, headers, and cookies out of the code. Shadow APIs and forgotten handlers surface in the same pass, not a separate mode.</p>
+        <p>Static analysis pulls routes, methods, parameters, headers, and cookies out of the code. Shadow APIs and forgotten handlers surface in the same pass.</p>
       </div>
       <div class="cell-shot">
         <img src="./images/landing/bento-endpoints.webp" alt="Noir output listing the HTTP methods, paths, headers, and idor tags it extracted from a codebase, beside the source tree it read." width="1420" height="564" loading="lazy" decoding="async">
@@ -94,7 +102,7 @@ template = "landing"
         <p>One binary, no plugins and no per-language setup. Frameworks the static rules miss can be handed to an LLM.</p>
         <div class="stat-row">
           <span><span class="stat-val">32</span><span class="stat-key">Languages</span></span>
-          <span><span class="stat-val">261</span><span class="stat-key">Frameworks</span></span>
+          <span><span class="stat-val">277</span><span class="stat-key">Frameworks</span></span>
         </div>
       </div>
     </article>
@@ -107,9 +115,20 @@ template = "landing"
     <article class="cell cell-e" data-reveal style="--reveal-delay: 140ms">
       <div class="cell-body">
         <h3>Semantic tags</h3>
-        <p>Seventeen taggers annotate endpoints with the properties that decide where you look first.</p>
+        <p>69 general taggers label endpoints and parameters.</p>
         <div class="tag-cloud">
-          <code>cors</code><code>jwt</code><code>oauth</code><code>graphql</code><code>pii</code><code>payment</code><code>file_upload</code><code>webhook</code><code>websocket</code><code>soap</code><code>crypto</code><code>debug</code><code>admin</code><code>account_recovery</code><code>api_docs</code><code>hunt</code><code>mcp</code>
+          <code>account_recovery</code><code>address</code><code>admin</code><code>api_docs</code><code>api_key</code><code>approval</code>
+          <code>audit</code><code>backup</code><code>bulk</code><code>cache</code><code>calendar</code><code>captcha</code>
+          <code>comment</code><code>consent</code><code>cors</code><code>cron</code><code>crypto</code><code>debug</code>
+          <code>device</code><code>export</code><code>feed</code><code>file</code><code>file_upload</code><code>gift</code>
+          <code>graphql</code><code>health</code><code>hunt</code><code>identity_verification</code><code>image</code><code>inventory</code>
+          <code>invite</code><code>jwt</code><code>legacy</code><code>llm</code><code>location</code><code>login</code>
+          <code>mcp</code><code>member</code><code>messaging</code><code>notification</code><code>oauth</code><code>order</code><code>payment</code>
+          <code>permission</code><code>pii</code><code>product</code><code>profile</code><code>promotion</code><code>proxy</code>
+          <code>reaction</code><code>redirect</code><code>report</code><code>reservation</code><code>rpc</code><code>search</code>
+          <code>session</code><code>settings</code><code>share</code><code>shipping</code><code>soap</code><code>stream</code>
+          <code>subscription</code><code>support</code><code>survey</code><code>sync</code><code>tenant</code><code>version</code>
+          <code>webhook</code><code>websocket</code>
         </div>
       </div>
     </article>
@@ -200,9 +219,9 @@ template = "landing"
     <div class="community-copy" data-reveal style="--reveal-delay: 90ms">
       <h2 class="section-title">Built in the open</h2>
       <p>Noir is an OWASP Foundation project, MIT licensed, and maintained by the people who use it. Framework support, scan rules, and output formats all arrive as contributions.</p>
-      <a class="btn btn-outline" href="https://github.com/owasp-noir/noir/blob/main/.github/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">
+      <a class="btn btn-outline" href="./contributing/">
         Read the contributing guide
-        <svg class="ic" aria-hidden="true"><use href="#i-arrow-up-right"/></svg>
+        <svg class="ic" aria-hidden="true"><use href="#i-arrow-right"/></svg>
       </a>
     </div>
   </div>

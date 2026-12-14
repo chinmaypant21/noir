@@ -6,7 +6,11 @@ sort_by = "weight"
 
 +++
 
-Output results as SARIF v2.1.0 (Static Analysis Results Interchange Format), the OASIS standard that GitHub Code Scanning, GitLab, and Azure DevOps can read. Each result carries a severity level and a file location, so a pipeline can gate on it.
+Output results as SARIF v2.1.0 (Static Analysis Results Interchange Format), the OASIS standard that GitHub Code Scanning, GitLab, and Azure DevOps can read.
+
+{% mascot(mood="alert") %}
+Each result carries a severity level and a file location, so a pipeline can gate on it.
+{% end %}
 
 ## Usage
 
@@ -35,7 +39,7 @@ A SARIF file has a `runs` array. Each run describes the tool (`driver` with name
       "tool": {
         "driver": {
           "name": "OWASP Noir",
-          "version": "1.4.0",
+          "version": "1.6.0",
           "informationUri": "https://github.com/owasp-noir/noir",
           "rules": [
             {
@@ -144,7 +148,7 @@ When endpoints carry callees (`--include callee`) or AI review context (`--ai-co
 
 ### Diff Mode
 
-With `--diff-path` or `--diff-ref`, `-f sarif` reports only the new attack surface, using the rules `diff-endpoint-added`, `diff-params-added` and `diff-auth-removed`. Removed routes have no line to annotate in the new tree, so they are left out. See [Diff](@/usage/more_features/diff/index.md).
+With `--diff-path` or `--diff-ref`, `-f sarif` reports only the new attack surface, using the rules `diff-endpoint-added`, `diff-params-added`, `diff-auth-removed`, `diff-access-widened` and `diff-access-unverified`. The two access rules are listed only when a result uses them. Removed routes have no line to annotate in the new tree, so they are left out. See [Diff](@/usage/more_features/diff/index.md).
 
 ## Integration Examples
 

@@ -216,6 +216,112 @@ describe "OpenAPI external $ref resolution" do
     end
   end
 
+  it "refuses a ref through a linked directory outside the scan base" do
+    with_temp_dir("noir_oas_linked_directory") do |dir|
+      project = File.join(dir, "project")
+      outside = File.join(dir, "outside")
+      Dir.mkdir_p(project)
+      Dir.mkdir_p(outside)
+      File.write(File.join(outside, "secret.yaml"), "get: {operationId: leak}\n")
+      File.write(File.join(project, "inside.yaml"), "get: {operationId: inside}\n")
+      entry = File.join(project, "openapi.yaml")
+      File.write(entry, <<-YAML)
+        openapi: 3.0.1
+        info: {title: Linked directory, version: '1'}
+        paths:
+          /inside:
+            $ref: './inside.yaml'
+          /leak:
+            $ref: './linked/secret.yaml'
+        YAML
+
+      linked = File.join(project, "linked")
+      {% if flag?(:windows) %}
+        Process.run("cmd.exe", ["/d", "/c", "mklink", "/J", linked.gsub('/', '\\'), outside.gsub('/', '\\')]).success?.should be_true
+      {% else %}
+        File.symlink(outside, linked)
+      {% end %}
+
+      begin
+        analyze_oas3(project, entry).map(&.url).should eq(["/inside"])
+        skip_messages.join("\n").should contain("outside the scan base")
+      ensure
+        {% if flag?(:windows) %}
+          Process.run("cmd.exe", ["/d", "/c", "rmdir", linked.gsub('/', '\\')])
+        {% end %}
+      end
+    end
+  end
+
+  it "follows a ref through a linked directory that stays inside the scan base" do
+    with_temp_dir("noir_oas_in_base_link") do |dir|
+      project = File.join(dir, "project")
+      real = File.join(project, "real")
+      Dir.mkdir_p(real)
+      File.write(File.join(real, "inside.yaml"), "get: {operationId: inside}\n")
+      entry = File.join(project, "openapi.yaml")
+      File.write(entry, <<-YAML)
+        openapi: 3.0.1
+        info: {title: In-base link, version: '1'}
+        paths:
+          /inside:
+            $ref: './linked/inside.yaml'
+        YAML
+
+      linked = File.join(project, "linked")
+      {% if flag?(:windows) %}
+        Process.run("cmd.exe", ["/d", "/c", "mklink", "/J", linked.gsub('/', '\\'), real.gsub('/', '\\')]).success?.should be_true
+      {% else %}
+        File.symlink(real, linked)
+      {% end %}
+
+      begin
+        analyze_oas3(project, entry).map(&.url).should eq(["/inside"])
+      ensure
+        {% if flag?(:windows) %}
+          Process.run("cmd.exe", ["/d", "/c", "rmdir", linked.gsub('/', '\\')])
+        {% end %}
+      end
+    end
+  end
+
+  it "refuses a link whose target name only extends the scan base" do
+    with_temp_dir("noir_oas_sibling_prefix") do |dir|
+      project = File.join(dir, "project")
+      sibling = File.join(dir, "project-secrets")
+      Dir.mkdir_p(project)
+      Dir.mkdir_p(sibling)
+      File.write(File.join(sibling, "secret.yaml"), "get: {operationId: leak}\n")
+      File.write(File.join(project, "inside.yaml"), "get: {operationId: inside}\n")
+      entry = File.join(project, "openapi.yaml")
+      File.write(entry, <<-YAML)
+        openapi: 3.0.1
+        info: {title: Sibling prefix, version: '1'}
+        paths:
+          /inside:
+            $ref: './inside.yaml'
+          /leak:
+            $ref: './linked/secret.yaml'
+        YAML
+
+      linked = File.join(project, "linked")
+      {% if flag?(:windows) %}
+        Process.run("cmd.exe", ["/d", "/c", "mklink", "/J", linked.gsub('/', '\\'), sibling.gsub('/', '\\')]).success?.should be_true
+      {% else %}
+        File.symlink(sibling, linked)
+      {% end %}
+
+      begin
+        analyze_oas3(project, entry).map(&.url).should eq(["/inside"])
+        skip_messages.join("\n").should contain("outside the scan base")
+      ensure
+        {% if flag?(:windows) %}
+          Process.run("cmd.exe", ["/d", "/c", "rmdir", linked.gsub('/', '\\')])
+        {% end %}
+      end
+    end
+  end
+
   it "does not fetch a remote ref" do
     with_temp_dir("noir_oas_remote") do |dir|
       File.write(File.join(dir, "inside.yaml"), <<-YAML)
@@ -336,6 +442,55 @@ describe "OpenAPI external $ref resolution" do
       endpoints.size.should eq(1)
       endpoints[0].url.should eq("/v1/pets")
       endpoints[0].params.map(&.name).should contain("fields")
+    end
+  end
+
+  # Not standard OAS (`$ref` belongs on the Path Item), but split specs
+  # write it and JSON Reference resolvers inline it.
+  it "reads an operation out of the file the operation itself refs" do
+    with_temp_dir("noir_oas_op_ref") do |dir|
+      Dir.mkdir_p(File.join(dir, "ops"))
+      File.write(File.join(dir, "ops", "list_items.yaml"), <<-YAML)
+        summary: List items
+        parameters:
+          - $ref: '../shared.yaml#/page'
+          - name: X-Request-Id
+            in: header
+            schema: {type: string}
+        YAML
+      File.write(File.join(dir, "shared.yaml"), <<-YAML)
+        page:
+          name: page
+          in: query
+          type: integer
+        YAML
+      entry = File.join(dir, "openapi.yaml")
+      File.write(entry, <<-YAML)
+        openapi: 3.0.3
+        info: {title: Items API, version: 1.0.0}
+        paths:
+          /items:
+            get:
+              $ref: './ops/list_items.yaml'
+        YAML
+
+      endpoints = analyze_oas3(dir, entry)
+      endpoints.map { |e| {e.method, e.url} }.should eq([{"GET", "/items"}])
+      endpoints[0].params.map { |p| {p.name, p.param_type} }.sort!.should eq([{"X-Request-Id", "header"}, {"page", "query"}])
+
+      swagger = File.join(dir, "swagger.yaml")
+      File.write(swagger, <<-YAML)
+        swagger: '2.0'
+        info: {title: Items API, version: '1'}
+        paths:
+          /items:
+            get:
+              $ref: './ops/list_items.yaml'
+        YAML
+
+      endpoints = analyze_oas2(dir, swagger)
+      endpoints.map { |e| {e.method, e.url} }.should eq([{"GET", "/items"}])
+      endpoints[0].params.map(&.name).sort!.should eq(["X-Request-Id", "page"])
     end
   end
 

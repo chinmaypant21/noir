@@ -43,6 +43,14 @@ describe Noir::CLI::ListCommand do
       parsed.errors.first.should contain("--nope")
     end
 
+    it "collects --tagger-rules paths (space and = forms) for taggers only" do
+      parsed = Noir::CLI::ListCommand.parse_argv(["taggers", "--tagger-rules", "a", "--tagger-rules=b"])
+      parsed.rule_paths.should eq(%w[a b])
+      parsed.errors.should be_empty
+      Noir::CLI::ListCommand.parse_argv(["techs", "--tagger-rules", "a"]).errors.should_not be_empty
+      Noir::CLI::ListCommand.parse_argv(["taggers", "--tagger-rules"]).errors.should_not be_empty
+    end
+
     it "records an error when -f is given without a value" do
       parsed = Noir::CLI::ListCommand.parse_argv(["techs", "-f"])
       parsed.errors.should_not be_empty
@@ -86,6 +94,10 @@ describe Noir::CLI::ListCommand do
       supported["websocket"].as_bool.should be_false
       supported["callee"].as_bool?.should_not be_nil
       supported["ai_context"]["guards"].as_bool?.should_not be_nil
+      doc["go_gin"]["view"].should eq("code")
+      doc["nginx"]["view"].should eq("gateway")
+      doc["go_gin"]["tier"].as_s.should eq("core")
+      doc["nginx"]["tier"].as_s.should eq("extended")
     end
 
     it "emits valid YAML" do
@@ -93,6 +105,7 @@ describe Noir::CLI::ListCommand do
       Noir::CLI::ListCommand.print_techs("yaml", io)
       doc = YAML.parse(io.to_s)
       doc["js_express"]["supported"]["callee"].as_bool.should be_true
+      doc["js_express"]["tier"].as_s.should eq("core")
     end
 
     it "renders nested params and lists in the text view, not Crystal inspect" do
@@ -102,6 +115,8 @@ describe Noir::CLI::ListCommand do
       out.should_not contain("=>")
       out.should_not contain("[\"")
       out.should contain("similar: asp, classic-asp")
+      out.should contain("   tier: core\n")
+      out.should contain("   tier: extended\n")
       out.should match(/^     params:\n       query: true$/m)
       out.should match(/^       guards: (true|false)$/m)
     end
@@ -116,6 +131,34 @@ describe Noir::CLI::ListCommand do
         tagger.as_h.has_key?("runner").should be_false
         tagger["id"].as_s.should_not be_empty
       end
+      doc.as_h.has_key?("custom_taggers").should be_false
+    end
+
+    it "adds custom rules, with their file and example check, when given" do
+      yaml = <<-YAML
+        key: team_internal
+        name: Internal Tagger
+        summary: Internal routes
+        order: 115
+        tag: { tagger: Internal, description: internal }
+        match: { path_segment: internal }
+        examples: { match: [{ url: /internal }, { url: /public }], no_match: [{ url: /api }] }
+        YAML
+      rules = [NoirTagRules.parse(yaml, "team.yml")]
+
+      io = IO::Memory.new
+      Noir::CLI::ListCommand.print_taggers("json", io, custom_rules: rules)
+      custom = JSON.parse(io.to_s)["custom_taggers"].as_a
+      custom.map(&.["id"].as_s).should eq(["team_internal"])
+      custom[0]["file"].as_s.should eq("team.yml")
+      custom[0]["example_failures"].as_a.map(&.as_s).should eq(["not tagged: GET /public (http)"])
+
+      io = IO::Memory.new
+      Noir::CLI::ListCommand.print_taggers("text", io, custom_rules: rules)
+      text = io.to_s
+      text.should contain("Custom tag rules (--tagger-rules):")
+      text.should contain("team_internal")
+      text.should contain("not tagged: GET /public (http)")
     end
   end
 

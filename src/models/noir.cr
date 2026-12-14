@@ -7,6 +7,7 @@ require "../output_builder/*"
 require "../optimizer/llm_optimizer.cr"
 require "../llm/cache.cr"
 require "../ai_context/augmentor.cr"
+require "../ai_context/service_graph"
 require "../mobile/linker.cr"
 require "./analyzer_failure.cr"
 require "./skipped_files.cr"
@@ -40,7 +41,9 @@ class NoirRunner
   # Routes `--exclude-codes` dropped from this scan's report. They are still
   # in the code, so the diff must not call the old side's copy "removed".
   @status_excluded = Set({String, String}).new
+  @skipped_probe_origins = Set(String).new
 
+  getter openapi_coverage : Noir::OpenAPICoverage?
   getter options, techs, endpoints, logger, passive_results
   setter endpoints, techs
 
@@ -164,7 +167,9 @@ class NoirRunner
     # parser layer relativises convention filters against them (see
     # `CodeLocator#base_relative`).
     CodeLocator.instance.scan_base_paths = base_paths
-    detected_techs = detect_techs base_paths, options, @passive_scans, @logger
+    coverage = @openapi_coverage = Noir::OpenAPICoverage.new
+    @tech_failures.clear
+    detected_techs = detect_techs base_paths, options, @passive_scans, @logger, coverage
     @techs = detected_techs[0]
     @passive_results = detected_techs[1]
 
@@ -197,7 +202,9 @@ class NoirRunner
 
   def analyze
     # Same as `detect`: one working-directory lookup for the whole phase.
-    Noir::PathScope.with_pinned_cwd { analyze_phase }
+    Noir::PathScope.with_pinned_cwd do
+      CodeLocator.instance.with_scan_files { analyze_phase }
+    end
   end
 
   private def analyze_phase
@@ -208,7 +215,11 @@ class NoirRunner
     # after. Same class of leak as the options-hash one
     # `apply_cfml_components_only!` documents.
     @tech_failures.clear
-    @endpoints = analysis_endpoints options, @techs, @logger, @tech_failures
+    @skipped_probe_origins.clear
+    excluded = NoirTechs.resolve_tech_list(options["exclude_techs"]?.to_s)
+    @techs = @techs - excluded unless excluded.empty?
+    @openapi_coverage.try(&.reset_documents)
+    @endpoints = analysis_endpoints options, @techs, @logger, @tech_failures, @openapi_coverage
 
     # Use the new optimizer module
     optimizer = any_to_bool(@options["ai_dry_run"]?) ? EndpointOptimizer.new(@logger, @options) : LLMEndpointOptimizer.new(@logger, @options)
@@ -220,7 +231,7 @@ class NoirRunner
 
     # Set status code
     if any_to_bool(@options["status_codes"]) || !@options["exclude_codes"].to_s.empty?
-      probed = StatusCodeProbe.new(@options, @logger).apply(@endpoints)
+      probed = StatusCodeProbe.new(@options, @logger, @skipped_probe_origins).apply(@endpoints)
       kept = probed.map { |endpoint| {endpoint.url, endpoint.method} }.to_set
       @endpoints.each do |endpoint|
         route = {endpoint.url, endpoint.method}
@@ -231,7 +242,7 @@ class NoirRunner
 
     # Taggers and the AI-context builder match route text; see
     # `with_route_paths`.
-    with_route_paths do
+    with_route_paths do |canonical_urls|
       # Run tagger
       if any_to_bool(@options["all_taggers"])
         @logger.success "Running all taggers."
@@ -242,24 +253,36 @@ class NoirRunner
           end
         end
       elsif !@options["use_taggers"].to_s.empty?
-        @logger.success "Running #{@options["use_taggers"]} taggers."
-        NoirTaggers.run_tagger @endpoints, @options, @options["use_taggers"].to_s
+        taggers = @options["use_taggers"].to_s
+        @logger.success "Running #{taggers} taggers."
+        if @options["format"].to_s == "access-matrix" && !NoirTaggers.auth_tagging?(taggers)
+          # Without a tagger that emits guard tags, every row would read as
+          # open to everyone, a denied route included.
+          @logger.info "Adding the auth taggers because -f access-matrix reads the guard tags."
+          taggers = ([taggers] + NoirTaggers::AUTH_ENTRIES.map(&.key)).join(",")
+        end
+        NoirTaggers.run_tagger @endpoints, @options, taggers
       elsif ai_context_enabled?
         @logger.success "Running AI-context taggers."
         NoirTaggers.run_tagger @endpoints, @options, "all"
-      elsif @options["format"].to_s == "only-tag"
-        # `-f only-tag` has nothing to print unless a tagger populated tags.
+      elsif (format = @options["format"].to_s).in?("only-tag", "access-matrix")
+        # These formats have nothing to print unless a tagger populated tags.
         # Without this, the format silently produced empty output unless the
         # user also passed -T/--use-taggers — an easy trap. Imply all taggers
         # when no explicit tagger option was given.
-        @logger.success "Running all taggers (implied by -f only-tag)."
+        @logger.success "Running all taggers (implied by -f #{format})."
         NoirTaggers.run_tagger @endpoints, @options, "all"
+      elsif @options["tagger_rules_path"]?.try(&.as_a?).try(&.present?)
+        # Custom rules run on their own; the branches above run them too.
+        @logger.success "Running custom tag rules."
+        NoirTaggers.run_tagger @endpoints, @options, ""
       end
 
       if ai_context_enabled?
         @logger.success "Building aggregated AI context."
         NoirAIContext.apply(@endpoints)
         apply_ai_context_feature_filter
+        NoirAIContext::ServiceGraph.apply(@endpoints, canonical_urls)
       end
     end
 
@@ -286,7 +309,7 @@ class NoirRunner
   # the block, then put the URL back.
   private def with_route_paths(&)
     target = @options["url"]?.to_s
-    return yield if target.empty?
+    return yield nil if target.empty?
 
     originals = @endpoints.map(&.url)
     @endpoints.each_with_index do |endpoint, idx|
@@ -301,7 +324,7 @@ class NoirRunner
     end
 
     begin
-      yield
+      yield originals
     ensure
       @endpoints.each_with_index do |endpoint, idx|
         next unless original = originals[idx]?
@@ -326,13 +349,13 @@ class NoirRunner
   def deliver
     unless @probe_via.empty?
       @logger.info "Probing endpoints through proxy #{Noir::Redact.url(@probe_via)}."
-      deliver = SendWithProxy.new(@options)
+      deliver = SendWithProxy.new(@options, @logger, @skipped_probe_origins)
       deliver.run(@endpoints)
     end
 
     if @probe != false
       @logger.info "Probing endpoints directly."
-      deliver = SendReq.new(@options)
+      deliver = SendReq.new(@options, @logger, @skipped_probe_origins)
       deliver.run(@endpoints)
     end
 
@@ -349,6 +372,15 @@ class NoirRunner
     end
   end
 
+  # The diff against the old side, unrendered: what `diff_report` prints and
+  # what `noir query` filters. A route the status-code probe dropped from
+  # this side is dropped from the old one too, or it would read as removed
+  # although the code still has it.
+  def diff(diff_app) : OutputBuilderDiff::Result
+    old_endpoints = diff_app.endpoints.reject { |endpoint| @status_excluded.includes?({endpoint.url, endpoint.method}) }
+    OutputBuilderDiff.new(@options).diff(@endpoints, old_endpoints)
+  end
+
   # Renders the diff in the requested format and returns it, so the caller
   # can apply `--fail-on` to the same result instead of computing it twice.
   def diff_report(diff_app) : OutputBuilderDiff::Result
@@ -356,8 +388,7 @@ class NoirRunner
     # Either scan dying makes the diff unreliable; SARIF says so through
     # `executionSuccessful`.
     builder.analyzer_failures = analyzer_failures + diff_app.analyzer_failures
-    old_endpoints = diff_app.endpoints.reject { |endpoint| @status_excluded.includes?({endpoint.url, endpoint.method}) }
-    result = builder.diff(@endpoints, old_endpoints)
+    result = diff(diff_app)
 
     case options["format"]
     when "yaml"
@@ -399,7 +430,7 @@ class NoirRunner
   # fourth place a format had to be listed.
   def report
     format = options["format"].to_s
-    return if Noir::OutputFormats.render(format, @options, @endpoints, @passive_results, analyzer_failures)
+    return if Noir::OutputFormats.render(format, @options, @endpoints, @passive_results, analyzer_failures, @openapi_coverage, @techs)
 
     # `CliValidation` rejects an unknown `-f` before a scan starts, so this
     # only catches a library caller that built the options hash itself:

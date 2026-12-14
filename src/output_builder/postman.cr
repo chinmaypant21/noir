@@ -41,8 +41,9 @@ class OutputBuilderPostman < OutputBuilder
         elsif part.starts_with?("{") && part.ends_with?("}")
           # Handle {name} / {name:constraint} - convert to Postman's :name so the
           # `variable` entry actually links to the URL placeholder. Same hyphen
-          # class as OAS (`{item-id}` / `{order-id:uuid}`).
-          match = part.match(/\A\{([A-Za-z_][A-Za-z0-9_-]*)(?::[^}]+)?\}\z/)
+          # class as OAS (`{item-id}` / `{order-id:uuid}`). A catch-all's stars
+          # (`{*slug}`, `{**path}`) only say how much of the path it takes.
+          match = part.match(/\A\{\*{0,2}([A-Za-z_][A-Za-z0-9_-]*)(?::[^}]+)?\}\z/)
           match ? ":#{match[1]}" : part
         elsif part.starts_with?("[") && part.ends_with?("]")
           # Bracket-style path params (`.NET` / Rails-ish `/users/[user-id]`),
@@ -97,17 +98,12 @@ class OutputBuilderPostman < OutputBuilder
       end
 
       body = if has_json_body
-               json_body = {} of String => String
-               endpoint.params.each do |param|
-                 json_body[param.name] = param.value if param.request_type == "json"
-               end
-
                # Add Content-Type header if not already present
                unless headers.any? { |h| h["key"].downcase == "content-type" }
                  headers << {"key" => "Content-Type", "value" => "application/json"}
                end
 
-               raw_body = {"mode" => "raw", "raw" => json_body.to_json, "options" => {"raw" => {"language" => "json"}}}
+               raw_body = {"mode" => "raw", "raw" => Noir::RequestBodyExample.json(endpoint.params), "options" => {"raw" => {"language" => "json"}}}
                if has_file_body
                  raw_body.merge({"formdata" => form_fields})
                elsif has_form_body
@@ -141,7 +137,7 @@ class OutputBuilderPostman < OutputBuilder
         # without it `demo.example.com/api/users/{id}` and
         # `demo.example.com.evil/api/users/{id}` are two entries in the
         # sidebar reading exactly the same.
-        item = {"name" => "#{method} #{item_label(uri, url_parts)}", "request" => request}
+        item = {"name" => "#{method} #{item_label(uri, url_parts)}#{project_suffix(endpoint)}", "request" => request}
         if description = noir_ai_context_description(endpoint) || noir_callees_description(endpoint)
           item["description"] = description
         end

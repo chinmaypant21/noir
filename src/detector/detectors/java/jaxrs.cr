@@ -8,7 +8,9 @@ module Detector::Java
     # Frameworks that ride on JAX-RS but ship their own detector.
     # Quarkus / Dropwizard / Helidon MP projects should report as that
     # specific framework, not as plain JAX-RS.
-    DERIVATIVE_MARKERS = ["io.quarkus", "io.dropwizard", "io.helidon.microprofile"]
+    # `io.dropwizard.metrics` is the standalone Metrics library (its own
+    # Maven groupId), which plain Jersey apps depend on without Dropwizard.
+    DERIVATIVE_MARKERS_RE = /io\.quarkus|io\.dropwizard(?!\.metrics)|io\.helidon\.microprofile/
 
     # `derivative_project?` answers a project-wide question — "does any
     # source file under this root pull in Quarkus/Dropwizard?" — whose
@@ -23,11 +25,25 @@ module Detector::Java
     @derivative_cache = {} of String => Bool
     @derivative_cache_mutex = Mutex.new
 
+    def requires_scan_files? : Bool
+      true
+    end
+
+    WS_RS_NON_CLIENT_RE = /(?:jakarta|javax)\.ws\.rs\.(?!client\b)/
+    WS_RS_CLIENT_RE     = /(?:jakarta|javax)\.ws\.rs\.client\b/
+    WS_RS_SERVER_RE     = /(?:@(?:Path|GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|ApplicationPath)\b|(?:jakarta|javax)\.ws\.rs\.(?:Path|GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|ApplicationPath|core\.Application)\b)/
+
     def detect(filename : String, file_contents : String) : Bool
-      return false unless filename.ends_with?(".java") || filename.ends_with?(".kt")
-      return false if DERIVATIVE_MARKERS.any? { |marker| file_contents.includes?(marker) }
-      return false if derivative_project?(filename)
-      file_contents.includes?("jakarta.ws.rs") || file_contents.includes?("javax.ws.rs")
+      ext = File.extname(filename).downcase
+      return false unless ext == ".java" || ext == ".kt"
+      return false unless file_contents.includes?("jakarta.ws.rs") || file_contents.includes?("javax.ws.rs")
+      return false unless content_matches?(file_contents, WS_RS_NON_CLIENT_RE)
+      if content_matches?(file_contents, WS_RS_CLIENT_RE) && !content_matches?(file_contents, WS_RS_SERVER_RE)
+        return false
+      end
+      return false if content_matches?(file_contents, DERIVATIVE_MARKERS_RE)
+
+      !derivative_project?(filename)
     end
 
     private def derivative_project?(filename : String) : Bool
@@ -47,19 +63,26 @@ module Detector::Java
     DERIVATIVE_MANIFEST_GLOBS = %w[pom.xml build.gradle build.gradle.kts]
 
     private def compute_derivative_project(root : String) : Bool
-      candidates = %w[src/main/java/**/*.java src/main/kotlin/**/*.kt].flat_map { |glob| glob_under(root, glob) }
-      candidates = %w[**/*.java **/*.kt].flat_map { |glob| glob_under(root, glob) } if candidates.empty?
-      candidates += DERIVATIVE_MANIFEST_GLOBS.map { |name| File.join(root, name) }
-
       locator = CodeLocator.instance
+      candidates = if locator.scan_files_active?
+                     files = locator.source_files_under(File.join(root, "src", "main", "java"), ".java") +
+                             locator.source_files_under(File.join(root, "src", "main", "kotlin"), ".kt")
+                     if files.empty?
+                       files = locator.source_files_under(root, ".java") + locator.source_files_under(root, ".kt")
+                     end
+                     files
+                   else
+                     files = %w[src/main/java/**/*.java src/main/kotlin/**/*.kt].flat_map { |glob| glob_under(root, glob) }
+                     files.empty? ? %w[**/*.java **/*.kt].flat_map { |glob| glob_under(root, glob) } : files
+                   end
+      candidates.concat(DERIVATIVE_MANIFEST_GLOBS.map { |name| File.join(root, name) })
+
       candidates.any? do |path|
         next false unless File.file?(path)
 
         begin
-          # The detector pass already read most of these files; reuse the
-          # cached content so the one-time sweep avoids a second disk read.
-          content = locator.content_for(path) || File.read(path)
-          DERIVATIVE_MARKERS.any? { |marker| content.includes?(marker) }
+          content = locator.read_source(path)
+          content ? content_matches?(content, DERIVATIVE_MARKERS_RE) : false
         rescue
           false
         end

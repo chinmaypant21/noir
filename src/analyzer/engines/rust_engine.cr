@@ -2,6 +2,9 @@ require "../../models/analyzer"
 require "./file_scan_engine"
 require "../../miniparsers/rust_callee_extractor"
 require "../../miniparsers/rust_callee_extractor_ts"
+require "../../miniparsers/rust_struct_fields"
+require "../../miniparsers/rust_use_imports"
+require "../../miniparsers/cargo_dependency"
 require "../../ext/tree_sitter/tree_sitter"
 
 module Analyzer::Rust
@@ -32,6 +35,17 @@ module Analyzer::Rust
       path_under_crate_roots?(path, crate_roots)
     end
 
+    # Rust analyzers with project-wide route indexes must use the same file
+    # gate as the per-file pass. Walking every registered `.rs` file here
+    # lets unrelated crates contribute routes and parses test/unsupported
+    # crates that the analyzer itself will discard. Cache the accepted set because
+    # several indexes may need it before the main file scan.
+    @accepted_rust_files : Array(String)?
+
+    protected def accepted_rust_files : Array(String)
+      @accepted_rust_files ||= scan_target_files.select { |path| scan_accepts?(path) }
+    end
+
     # The Cargo dependencies that identify this analyzer's framework. An
     # analyzer that declares them is only shown files inside a crate that
     # actually depends on one — without that, every Rust analyzer sees every
@@ -58,7 +72,6 @@ module Analyzer::Rust
       dependencies = crate_dependencies
       return [] of String if dependencies.empty?
 
-      patterns = dependencies.map { |name| cargo_dependency_re(name) }
       roots = [] of String
       all_files.each do |file|
         next unless File.basename(file) == "Cargo.toml"
@@ -67,19 +80,11 @@ module Analyzer::Rust
         rescue
           next
         end
-        next unless patterns.any? { |pattern| content.matches?(pattern) }
+        next unless dependencies.any? { |name| Noir::CargoDependency.declares?(content, name) }
         root = Noir::PathScope.normalize_root(File.dirname(file))
         roots << root unless roots.includes?(root)
       end
       roots
-    end
-
-    # `axum = "0.7"`, `axum = { path = "…" }`, `axum.workspace = true` and
-    # `[dependencies.axum]` all declare the dependency. Anchored on the key so
-    # `actix-web` does not match the `actix-web-lab` line above it.
-    private def cargo_dependency_re(name : String) : Regex
-      escaped = Regex.escape(name)
-      Regex.new("^\\s*(?:#{escaped}\\s*[=.]|\\[(?:[\\w.-]+\\.)?dependencies\\.#{escaped}\\])", Regex::Options::MULTILINE)
     end
 
     # The key that scopes a project-wide mount / prefix index for `path`: its
@@ -123,13 +128,55 @@ module Analyzer::Rust
 
     @cargo_manifest_dirs : Hash(String, Bool)?
 
+    # Directories of the manifests that declare a `[package]`: a virtual
+    # `[workspace]`-only manifest is not a crate, so it never owns a file.
+    private def cargo_package_dirs : Set(String)
+      @cargo_package_dirs ||= begin
+        dirs = Set(String).new
+        all_files.each do |file|
+          next unless File.basename(file) == "Cargo.toml"
+          content = read_file_content(file) rescue ""
+          dirs << Noir::PathScope.normalize_root(File.dirname(file)) if content.matches?(CARGO_PACKAGE_RE)
+        end
+        dirs
+      end
+    end
+
+    @cargo_package_dirs : Set(String)?
+
+    CARGO_PACKAGE_RE = /(?m)^\s*\[package\]/
+
     CARGO_WORKSPACE_RE = /(?m)^\s*\[workspace\]/
 
+    # A file belongs to the crate of its nearest `Cargo.toml`, so it is shown
+    # to the analyzer only when that crate depends on the framework. Counting
+    # every file under a dependent crate's directory read a workspace root's
+    # whole tree (`lib/**` of qdrant: 18 MB parsed for a 1 MB actix crate)
+    # because the root package lists the dependency.
     private def path_under_crate_roots?(path : String, roots : Array(String)) : Bool
       return true if roots.empty?
 
       expanded = Noir::PathScope.expand(path)
+      dir = File.dirname(expanded)
+      owner = (@crate_owner_memo[dir] ||= nearest_manifest_dir(dir))
+      return roots.includes?(owner) unless owner.empty?
+
       roots.any? { |root| Noir::PathScope.under_normalized_root?(expanded, root) }
+    end
+
+    @crate_owner_memo = Hash(String, String).new
+
+    # The closest ancestor (or `dir` itself) holding a scanned `Cargo.toml`;
+    # empty when there is none.
+    private def nearest_manifest_dir(dir : String) : String
+      manifests = cargo_package_dirs
+      current = dir
+      loop do
+        return current if manifests.includes?(current)
+        parent = File.dirname(current)
+        return "" if parent == current
+        current = parent
+      end
     end
 
     # Workspace test crates are named after the convention without being
@@ -158,16 +205,10 @@ module Analyzer::Rust
     # crate, so matching the absolute path let a directory *above* the
     # scan base decide the answer: the same tree cloned into
     # `~/work/tests/myapp` reported 0 endpoints instead of 220.
+    TEST_SOURCES = Noir::FileRole::Convention.new(:test, path: TEST_CRATE_DIR_RE, name: /(?:\Atests|_tests?)\.rs\z/)
+
     def self.test_path?(relative_path : String) : Bool
-      return true if relative_path.includes?("/tests/")
-      return true if relative_path.matches?(TEST_CRATE_DIR_RE)
-      # Cargo's `benches/` directory holds `cargo bench` harnesses
-      # (`Router::new().route(...)` scaffolding for throughput tests),
-      # never production endpoints — axum/tide park route-building
-      # benchmarks here. Exclude it like `tests/`.
-      return true if relative_path.includes?("/benches/")
-      base = File.basename(relative_path)
-      base == "tests.rs" || base.ends_with?("_test.rs") || base.ends_with?("_tests.rs")
+      Noir::FileRole.classify(relative_path, Noir::FileRole::CARGO_HARNESSES, TEST_SOURCES).test?
     end
 
     # Scan the source for `#[cfg(test)]` annotations, then capture
@@ -187,7 +228,9 @@ module Analyzer::Rust
     def self.collect_cfg_test_regions(source : String) : Array(Tuple(Int32, Int32))
       regions = [] of Tuple(Int32, Int32)
       bytes = source.to_slice
-      pattern = /\#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/
+      # `cfg(test)`, or `cfg(all(.., test, ..))` with `test` a direct operand
+      # of `all` (inside `not(..)` / `any(..)` it does not gate to tests).
+      pattern = /\#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\((?:[^()\]]|\([^()]*\))*?(?<![\w"])test(?![\w"])(?:[^()\]]|\([^()]*\))*\))\s*\)\s*\]/
       source.scan(pattern) do |match|
         # Byte offset: the scan below and tree-sitter's ranges are both in
         # bytes, and `begin` counts chars, so non-ASCII text above the
@@ -372,71 +415,6 @@ module Analyzer::Rust
       Noir::RustCalleeExtractor.attach_to(endpoint, callees)
     end
 
-    protected def extract_rust_function_body_with_end(lines : Array(String), start_index : Int32) : Tuple(String, Int32, Int32)?
-      return if start_index >= lines.size
-      return if Noir::RustCalleeExtractor.strip_comment(lines[start_index]).includes?(";")
-
-      body_lines = [] of String
-      body_start_line = start_index + 2
-      found_opening_brace = false
-      depth = 0
-      in_block_comment = false
-
-      (start_index...lines.size).each do |index|
-        raw_line = lines[index]
-        line, in_block_comment = Noir::RustCalleeExtractor.strip_comment_with_state(raw_line, in_block_comment)
-
-        unless found_opening_brace
-          return if index > start_index && line.strip.match(/^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+[A-Za-z_]\w*\b/)
-
-          brace_index = line.index('{')
-          next unless brace_index
-
-          found_opening_brace = true
-          depth = 1
-          tail = line[(brace_index + 1)..].strip
-          body_start_line = index + 1
-
-          if close_index = tail.index('}')
-            open_count = tail.count('{')
-            close_count = tail.count('}')
-            if depth + open_count - close_count <= 0
-              close_index = tail.rindex('}') || close_index
-              return {tail[0, close_index].strip, body_start_line, index}
-            end
-          end
-
-          if tail.empty?
-            body_start_line = index + 2
-          else
-            body_lines << tail
-            depth += tail.count('{') - tail.count('}')
-          end
-          next
-        end
-
-        stripped = line.strip
-        open_count = stripped.count('{')
-        close_count = stripped.count('}')
-
-        if close_count > 0 && depth + open_count - close_count <= 0
-          if close_index = line.index('}')
-            close_index = line.rindex('}') || close_index
-            before_close = line[0, close_index].strip
-            body_lines << before_close unless before_close.empty?
-          end
-          return {body_lines.join("\n"), body_start_line, index}
-        end
-
-        body_lines << raw_line
-        depth += open_count - close_count
-      end
-
-      return unless found_opening_brace
-
-      {body_lines.join("\n"), body_start_line, lines.size - 1}
-    end
-
     # ---- Shared tree-sitter walking helpers -----------------------------
     #
     # These were 47 byte-identical private copies across the ten Rust
@@ -453,6 +431,31 @@ module Analyzer::Rust
     # subclass, so the helpers here that call them (`each_routing_pair` →
     # `find_paired_function`, `build_function_index` → `walk`) still get
     # the adapter's behaviour.
+
+    # `:name` segments as path params. Adapters whose router spells
+    # params differently (`{name}`, `<name>`) override.
+    protected def extract_path_params(route : String, endpoint : Endpoint)
+      Noir::URLPath.add_params(endpoint, route, Noir::URLPath::COLON_WORD)
+    end
+
+    protected def ensure_leading_slash(route_path : String) : String
+      route_path.starts_with?("/") ? route_path : "/#{route_path}"
+    end
+
+    # First identifier / scoped-path argument of a call, used as the
+    # handler name. `get(create_user)` → `create_user`,
+    # `get(html::pages::login)` → `html::pages::login`.
+    protected def first_identifier_argument(call : LibTreeSitter::TSNode, source : String) : String?
+      args = Noir::TreeSitter.field(call, "arguments")
+      return unless args
+      Noir::TreeSitter.each_named_arg(args) do |child|
+        case Noir::TreeSitter.node_type(child)
+        when "identifier", "scoped_identifier"
+          return Noir::TreeSitter.node_text(child, source)
+        end
+      end
+      nil
+    end
 
     # Yield `node` and every named descendant, depth-first.
     protected def walk(node : LibTreeSitter::TSNode, &block : LibTreeSitter::TSNode ->)
@@ -548,6 +551,47 @@ module Analyzer::Rust
       nil
     end
 
+    # The `let` declaration of `name` nearest before `node` in the fn that
+    # encloses it, or nil.
+    protected def let_declaration_before(node : LibTreeSitter::TSNode, name : String, source : String) : LibTreeSitter::TSNode?
+      fn_node = node
+      while fn_node = Noir::TreeSitter.parent(fn_node)
+        break if Noir::TreeSitter.node_type(fn_node) == "function_item"
+      end
+      body = fn_node.try { |f| Noir::TreeSitter.field(f, "body") } || return
+      limit = LibTreeSitter.ts_node_start_byte(node)
+      found = nil.as(LibTreeSitter::TSNode?)
+      walk(body) do |d|
+        next unless Noir::TreeSitter.node_type(d) == "let_declaration" && LibTreeSitter.ts_node_start_byte(d) < limit
+        pattern = Noir::TreeSitter.field(d, "pattern")
+        found = d if pattern && Noir::TreeSitter.node_text(pattern, source).lchop("mut ").strip == name
+      end
+      found
+    end
+
+    # The initializer of `let_declaration_before`.
+    protected def let_initializer(node : LibTreeSitter::TSNode, name : String, source : String) : LibTreeSitter::TSNode?
+      let_declaration_before(node, name, source).try { |d| Noir::TreeSitter.field(d, "value") }
+    end
+
+    # The identifier a receiver chain starts from: `api.at("/x").get(h)` -> "api".
+    protected def base_identifier(node : LibTreeSitter::TSNode, source : String) : String?
+      cursor = node
+      256.times do
+        case Noir::TreeSitter.node_type(cursor)
+        when "identifier"
+          return Noir::TreeSitter.node_text(cursor, source)
+        when "field_expression", "call_expression"
+          inner = Noir::TreeSitter.field(cursor, Noir::TreeSitter.node_type(cursor) == "call_expression" ? "function" : "value")
+          return unless inner
+          cursor = inner
+        else
+          return
+        end
+      end
+      nil
+    end
+
     # The full text of a `string_literal`, concatenating every
     # `string_content` and `escape_sequence` child.
     #
@@ -581,6 +625,52 @@ module Analyzer::Rust
       string_content(node, source)
     end
 
+    # `string_literal_content` that also reads a path naming a `&str`
+    # constant (`API_PREFIX`, `consts::API_PREFIX`, an imported or renamed
+    # one) through `resolve_rust_item`, following `const A: &str = B;`.
+    # A constant it cannot pin down (a macro value, an associated const,
+    # one outside the scan, one a block or inline `mod` may shadow) is nil.
+    protected def resolve_rust_str(node : LibTreeSitter::TSNode, source : String, from_path : String) : String?
+      case Noir::TreeSitter.node_type(node)
+      when "string_literal"
+        string_content(node, source)
+      when "identifier", "scoped_identifier"
+        ref = Noir::TreeSitter.node_text(node, source).gsub(/\s+/, "")
+        return if rust_block_scoped?(node, ref.lchop("::").split("::").first, source)
+        rust_const_str(ref, from_path, 0)
+      end
+    end
+
+    RUST_CONST_ALIAS_MAX_DEPTH = 16
+
+    private def rust_const_str(ref : String, from_path : String, depth : Int32) : String?
+      return if depth > RUST_CONST_ALIAS_MAX_DEPTH
+      file, leaf = resolve_rust_item(ref, from_path, RustItemKind::Const) || return
+      value = rust_imports(file).consts[leaf]
+      value.alias ? rust_const_str(value.text, file, depth + 1) : value.text.presence
+    end
+
+    # Whether an enclosing block or inline `mod` may bind `head` differently
+    # from the file's top level (a local `const`, `static`, `use` or `mod`).
+    private def rust_block_scoped?(node : LibTreeSitter::TSNode, head : String, source : String) : Bool
+      word = /\b#{Regex.escape(head)}\b/
+      while parent = Noir::TreeSitter.parent(node)
+        case Noir::TreeSitter.node_type(parent)
+        when "mod_item"
+          return true
+        when "block"
+          Noir::TreeSitter.each_named_child(parent) do |item|
+            case Noir::TreeSitter.node_type(item)
+            when "const_item", "static_item", "use_declaration", "mod_item"
+              return true if Noir::TreeSitter.node_text(item, source).matches?(word)
+            end
+          end
+        end
+        node = parent
+      end
+      false
+    end
+
     # The first string literal anywhere under `node`, depth-first.
     #
     # Ten adapters carried their own copy of this walk. Eight read only the
@@ -597,6 +687,415 @@ module Analyzer::Rust
         result = string_content(child, source)
       end
       result
+    end
+
+    # The `Handler` for a resolved `function_item`: its name and the line of
+    # that name (the `fn` line, past any attributes or doc comments stacked
+    # above it). `Endpoint` is a struct, so callers assign the result.
+    protected def rust_handler(function : LibTreeSitter::TSNode, source : String, path : String) : Handler?
+      name = Noir::TreeSitter.field(function, "name") || return
+      Handler.new(Noir::TreeSitter.node_text(name, source), path, Noir::TreeSitter.node_start_row(name) + 1)
+    end
+
+    # The top-level `function_item` whose name sits on `line` (1-based), the
+    # definition `resolve_rust_fn` reports. Picking by line, not by name,
+    # keeps a same-named impl method or cfg twin from standing in for it.
+    protected def top_level_fn_at(root : LibTreeSitter::TSNode, line : Int32) : LibTreeSitter::TSNode?
+      Noir::TreeSitter.each_named_child(root) do |item|
+        next unless Noir::TreeSitter.node_type(item) == "function_item"
+        name_node = Noir::TreeSitter.field(item, "name") || next
+        return item if Noir::TreeSitter.node_start_row(name_node) + 1 == line
+      end
+      nil
+    end
+
+    # `rust_handler` for a builder-registered handler name looked up in the
+    # same file's `build_function_index`. Only an unqualified name is exact:
+    # `get(index)` can only mean a fn in scope, and a local fn of that name
+    # cannot coexist with an imported one, whereas `get(other::index)` names
+    # a different module's fn that merely shares the leaf.
+    protected def local_handler(name : String, function_index : Hash(String, LibTreeSitter::TSNode),
+                                source : String, path : String) : Handler?
+      return if name.includes?("::")
+      function = function_index[name]? || return
+      rust_handler(function, source, path)
+    end
+
+    STRUCT_DECL_RE = /\bstruct\s+([A-Za-z_]\w*)/
+
+    @struct_decl_files : Hash(String, Array(String))?
+    @struct_fields_by_file = {} of String => Hash(String, Noir::RustStructFields::Shape)
+    @struct_index_mutex = Mutex.new
+
+    # A struct's wire field names. `complete` is false when a
+    # `#[serde(flatten)]` field's type could not be read (an enum, a map
+    # catch-all, an external type): the body carries more than `names`.
+    record WireFields, names : Array(String), complete : Bool
+
+    # Wire fields of the named-field struct `name` (see
+    # `Noir::RustStructFields`), as seen from `from_path`. The definition in
+    # `from_path` wins; otherwise every same-crate definition must agree, so
+    # two unrelated `struct Data`s in one crate resolve to nothing rather
+    # than to the wrong one.
+    protected def rust_struct_fields(name : String, from_path : String) : WireFields?
+      struct_fields_named(name, from_path, 0)
+    end
+
+    private def struct_fields_named(name : String, from_path : String, depth : Int32) : WireFields?
+      files = @struct_index_mutex.synchronize { struct_decl_files[name]?.try(&.dup) } || return
+      return expanded_struct_fields(from_path, name, depth) if files.includes?(from_path)
+      scope = crate_scope_for(from_path)
+      found = files.select { |f| crate_scope_for(f) == scope && struct_fields_of_file(f).has_key?(name) }
+        .map { |f| expanded_struct_fields(f, name, depth) }.uniq!
+      found.size == 1 ? found.first : nil
+    end
+
+    # Fields of the struct `ref` names from `from_path`: through the file's
+    # imports, else (a bare name nothing imports, e.g. via a glob) a
+    # same-crate name with one definition. A type imported from outside the
+    # scan is unknown.
+    private def struct_ref_fields(ref : String, from_path : String, depth : Int32) : WireFields?
+      if found = resolve_rust_item(ref, from_path, RustItemKind::Struct)
+        return expanded_struct_fields(found[0], found[1], depth)
+      end
+      return if ref.includes?("::") || rust_imported?(ref, from_path)
+      struct_fields_named(ref, from_path, depth)
+    end
+
+    MAX_FLATTEN_DEPTH = 4
+    FLATTEN_TYPE_RE   = /\A(?:Option\s*<\s*)?((?:[A-Za-z_]\w*::)*[A-Za-z_]\w*)\s*(?:[<>]|\z)/
+
+    # `leaf`'s fields in `file`, each `#[serde(flatten)]` field replaced by
+    # its type's fields (the type resolved from `file`). A flattened type
+    # that is not a readable struct leaves the result incomplete, so the
+    # caller adds its placeholder instead of claiming the list is whole.
+    private def expanded_struct_fields(file : String, leaf : String, depth : Int32) : WireFields?
+      shape = struct_fields_of_file(file)[leaf]? || return
+      return WireFields.new(shape.fields, true) if shape.flattened.empty?
+      names = shape.fields.dup
+      complete = true
+      shape.flattened.each do |type|
+        inner = depth < MAX_FLATTEN_DEPTH ? type.match(FLATTEN_TYPE_RE).try { |m| struct_ref_fields(m[1], file, depth + 1) } : nil
+        complete = false unless inner && inner.complete
+        inner.try &.names.each { |field| names << field unless names.includes?(field) }
+      end
+      WireFields.new(names, complete)
+    end
+
+    # Extractor => {param location, name used when its type's fields are unknown}.
+    EXTRACTOR_KINDS = {"Query" => {"query", "query"}, "Json" => {"json", "body"}, "Form" => {"form", "form"}}
+
+    # The type an extractor decodes into, when it is a plain (possibly
+    # module-qualified, possibly generic) name: `Json<CreatePost>`,
+    # `web::Query<api::Params>`, `Json<Record<Data>>`, deserr's
+    # `AwebJson<T, E>` / `AwebQueryParameter<T, E>`. `Json<Vec<T>>` is a
+    # JSON array of `T`, so its params are `T`'s fields.
+    EXTRACTOR_TARGET_RES = EXTRACTOR_KINDS.keys.to_h do |kind|
+      name = kind == "Form" ? "(?:Multipart)?Form" : kind
+      {kind, /(?<!\w)(?:Aweb)?#{name}(?:Parameter)?\s*<\s*(?:(?:(?:std::)?vec::)?Vec\s*<\s*)?((?:[A-Za-z_]\w*::)*[A-Za-z_]\w*)\s*[<>,]/}
+    end
+
+    # Push the params a `kind` extractor parameter (its source `text`)
+    # reads: the wire field names of the type it decodes into, resolved from
+    # `path` (a field-less struct reads none), else the generic placeholder.
+    # `generics` are the handler fn's own type parameters: `Json<T>` under
+    # `fn h<T: DeserializeOwned>` names no struct.
+    protected def push_extractor_params(text : String, kind : String, endpoint : Endpoint, path : String?,
+                                        generics : Array(String) = [] of String)
+      location, placeholder = EXTRACTOR_KINDS[kind]
+      fields = path ? extractor_fields(text, kind, path, generics) : nil
+      fields.try &.names.each { |name| endpoint.push_param(Param.new(name, "", location)) }
+      endpoint.push_param(Param.new(placeholder, "", location)) unless fields && fields.complete
+    end
+
+    private def extractor_fields(text : String, kind : String, path : String, generics : Array(String)) : WireFields?
+      type = text.match(EXTRACTOR_TARGET_RES[kind]).try(&.[1]) || return
+      return if generics.includes?(type)
+      struct_ref_fields(type, path, 0)
+    end
+
+    # Names of a fn item's type parameters (`fn h<T: X, U>` => T, U).
+    protected def fn_type_param_names(function : LibTreeSitter::TSNode, source : String) : Array(String)
+      names = [] of String
+      params = Noir::TreeSitter.field(function, "type_parameters") || return names
+      Noir::TreeSitter.each_named_child(params) do |param|
+        node = Noir::TreeSitter.node_type(param) == "type_identifier" ? param : (Noir::TreeSitter.field(param, "left") || Noir::TreeSitter.field(param, "name"))
+        names << Noir::TreeSitter.node_text(node, source) if node
+      end
+      names
+    end
+
+    private def struct_decl_files : Hash(String, Array(String))
+      @struct_decl_files ||= begin
+        index = {} of String => Array(String)
+        get_files_by_extension(".rs").each do |file|
+          next if RustEngine.test_path?(base_relative_path(file))
+          read_file_content(file).scan(STRUCT_DECL_RE) do |m|
+            list = (index[m[1]] ||= [] of String)
+            list << file unless list.includes?(file)
+          end
+        end
+        index
+      end
+    end
+
+    # ---- Cross-file item resolution -------------------------------------
+    #
+    # A route names its handler the way the routing file sees it:
+    # `.to(create_post)` after `use my_api::post::create::create_post;`,
+    # `.to(handlers::get_post)`, `.to(crate::api::list)`. These resolve that
+    # name through the file's `use` imports, `crate` / `self` / `super`,
+    # child modules (`foo.rs` / `foo/mod.rs`) and the scan's workspace crates
+    # (`[package]` / `[lib]` name in `Cargo.toml`) to the file that defines
+    # it, following `pub use` re-exports. A name that does not resolve to a
+    # definition in a scanned file resolves to nil, never to a guess.
+
+    @rust_rs_files : Hash(String, String)?
+    @rust_crate_roots : Tuple(Hash(String, String), Set(String))?
+    @rust_imports_by_file = {} of String => Noir::RustUseImports::Imports
+    @rust_resolve_mutex = Mutex.new
+    @rust_resolve_memo = {} of String => Tuple(String, String)?
+
+    enum RustItemKind
+      Fn
+      Struct
+      Const
+    end
+
+    # `{file, fn name, line}` of the top-level fn `ref` names from `from_path`.
+    protected def resolve_rust_fn(ref : String, from_path : String) : Tuple(String, String, Int32)?
+      found = resolve_rust_item(ref, from_path, RustItemKind::Fn) || return
+      file, leaf = found
+      {file, leaf, rust_imports(file).fns[leaf]}
+    end
+
+    # Whether `from_path` brings `name` in with an explicit `use`. A type
+    # imported that way and still unresolved comes from outside the scan,
+    # so a same-named struct of the scan must not stand in for it.
+    protected def rust_imported?(name : String, from_path : String) : Bool
+      from = rust_rs_files[Noir::PathScope.expand(from_path)]? || return false
+      imports = rust_imports(from)
+      imports.names.has_key?(name) || imports.ambiguous.includes?(name)
+    end
+
+    private def struct_fields_of_file(file : String) : Hash(String, Noir::RustStructFields::Shape)
+      cached = @struct_index_mutex.synchronize { @struct_fields_by_file[file]? }
+      return cached if cached
+      fields = Noir::RustStructFields.parse(read_file_content(file))
+      @struct_index_mutex.synchronize { @struct_fields_by_file[file] ||= fields }
+    end
+
+    private def rust_defines?(kind : RustItemKind, file : String, leaf : String) : Bool
+      case kind
+      in .fn?     then rust_imports(file).fns.has_key?(leaf)
+      in .const?  then rust_imports(file).consts.has_key?(leaf)
+      in .struct? then struct_fields_of_file(file).has_key?(leaf)
+      end
+    end
+
+    # `{file, leaf}` of the item `ref` names from `from_path`, memoised per
+    # `(kind, file, ref)`.
+    private def resolve_rust_item(ref : String, from_path : String, kind : RustItemKind) : Tuple(String, String)?
+      from = rust_rs_files[Noir::PathScope.expand(from_path)]? || return
+      key = "#{kind}\0#{from}\0#{ref}"
+      memo = @rust_resolve_mutex.synchronize { @rust_resolve_memo.has_key?(key) ? {@rust_resolve_memo[key]} : nil }
+      return memo[0] if memo
+      found = resolve_rust_ref(ref, from, kind, Set(String).new)
+      @rust_resolve_mutex.synchronize { @rust_resolve_memo[key] = found }
+      found
+    end
+
+    # Bound on the `(file, name)` steps one resolution may take; a cyclic
+    # re-export graph (`pub use super::*` both ways) visits each step once.
+    RUST_RESOLVE_MAX_STEPS = 512
+
+    private def resolve_rust_ref(ref : String, from : String, kind : RustItemKind,
+                                 visited : Set(String)) : Tuple(String, String)?
+      return unless visit?(visited, "#{from}\0#{ref}")
+      parts = ref.gsub(/\s+/, "").lchop("::").split("::").reject(&.empty?).map(&.lchop("r#"))
+      return if parts.empty?
+      imports = rust_imports(from)
+      if parts.size == 1
+        leaf = parts[0]
+        return {from, leaf} if rust_defines?(kind, from, leaf)
+        if (full = imports.names[leaf]?) && full != leaf
+          return resolve_rust_path(full.split("::"), from, kind, visited)
+        end
+        imports.globs.each do |glob|
+          if found = resolve_rust_path(glob.split("::") + [leaf], from, kind, visited)
+            return found
+          end
+        end
+        return
+      end
+      if !RUST_PATH_ROOTS.includes?(parts[0]) && (full = imports.names[parts[0]]?)
+        parts = full.split("::") + parts[1..]
+      end
+      resolve_rust_path(parts, from, kind, visited)
+    end
+
+    private def visit?(visited : Set(String), key : String) : Bool
+      return false if visited.size >= RUST_RESOLVE_MAX_STEPS
+      visited.add?(key)
+    end
+
+    RUST_PATH_ROOTS = {"crate", "self", "super"}
+
+    private def resolve_rust_path(parts : Array(String), from : String, kind : RustItemKind,
+                                  visited : Set(String)) : Tuple(String, String)?
+      parts = parts.map(&.lchop("r#"))
+      return if parts.size < 2
+      rest = parts.dup
+      head = rest.shift
+      module_file = case head
+                    when "crate" then rust_crate_root_of(from)
+                    when "self"  then from
+                    when "super" then rust_parent_module(from)
+                    else              rust_child_module(from, head) || rust_crate_roots[0]["#{crate_scope_for(from)}\0#{head}"]?
+                    end
+      return unless module_file
+      while rest.first? == "super"
+        rest.shift
+        module_file = rust_parent_module(module_file) || return
+      end
+      leaf = rest.pop? || return
+      rest.each do |segment|
+        module_file = rust_child_module(module_file, segment) || return
+      end
+      return {module_file, leaf} if rust_defines?(kind, module_file, leaf)
+      return unless visit?(visited, "#{module_file}\0#{leaf}")
+
+      # `pub use x::leaf;` / `pub use x::*;` re-exports from that module.
+      imports = rust_imports(module_file)
+      if imports.pub_names.includes?(leaf) && (full = imports.names[leaf]?)
+        if found = resolve_rust_ref(full, module_file, kind, visited)
+          return found
+        end
+      end
+      imports.pub_globs.each do |glob|
+        if found = resolve_rust_ref("#{glob}::#{leaf}", module_file, kind, visited)
+          return found
+        end
+      end
+      nil
+    end
+
+    protected def rust_imports(file : String) : Noir::RustUseImports::Imports
+      cached = @rust_resolve_mutex.synchronize { @rust_imports_by_file[file]? }
+      return cached if cached
+      imports = Noir::RustUseImports.parse(read_file_content(file))
+      @rust_resolve_mutex.synchronize { @rust_imports_by_file[file] ||= imports }
+    end
+
+    # Expanded path => scanned path of every `.rs` file in the scan.
+    private def rust_rs_files : Hash(String, String)
+      @rust_resolve_mutex.synchronize do
+        @rust_rs_files ||= get_files_by_extension(".rs").to_h { |f| {Noir::PathScope.expand(f), f} }
+      end
+    end
+
+    # The directory a module file's child modules live in: `src/` for a crate
+    # root or `mod.rs`, `src/foo/` for `src/foo.rs`.
+    private def rust_module_dir(file : String) : String
+      expanded = Noir::PathScope.expand(file)
+      base = File.basename(expanded, ".rs")
+      dir = File.dirname(expanded)
+      return dir if base == "mod" || rust_crate_root?(expanded)
+      File.join(dir, base)
+    end
+
+    # `#[path = "…"] mod name;` decides the file when present (relative to
+    # the declaring file's directory); else `name.rs` / `name/mod.rs`.
+    private def rust_child_module(file : String, name : String) : String?
+      if path = rust_imports(file).mod_paths[name]?
+        return rust_rs_files[Noir::PathScope.expand(File.join(File.dirname(Noir::PathScope.expand(file)), path))]?
+      end
+      dir = rust_module_dir(file)
+      rust_rs_files[File.join(dir, "#{name}.rs")]? || rust_rs_files[File.join(dir, name, "mod.rs")]?
+    end
+
+    private def rust_parent_module(file : String) : String?
+      expanded = Noir::PathScope.expand(file)
+      return if rust_crate_root?(expanded)
+      dir = File.dirname(expanded)
+      dir = File.dirname(dir) if File.basename(expanded) == "mod.rs"
+      {File.join(dir, "mod.rs"), File.join(dir, "lib.rs"), File.join(dir, "main.rs"), "#{dir}.rs"}.each do |candidate|
+        next unless found = rust_rs_files[candidate]?
+        return found if rust_module_dir(found) == dir
+      end
+      nil
+    end
+
+    # `src/lib.rs`, `src/main.rs` or a manifest's `[lib] path`.
+    private def rust_crate_root?(expanded : String) : Bool
+      base = File.basename(expanded)
+      ((base == "lib.rs" || base == "main.rs") && File.basename(File.dirname(expanded)) == "src") ||
+        rust_crate_roots[1].includes?(expanded)
+    end
+
+    # The crate root `crate::` means in `file`: `main.rs` for `main.rs`
+    # itself and for modules only `main.rs` declares, else `lib.rs`, else
+    # `main.rs`.
+    private def rust_crate_root_of(file : String) : String?
+      expanded = Noir::PathScope.expand(file)
+      return rust_rs_files[expanded]? if File.basename(expanded) == "main.rs" && rust_crate_root?(expanded)
+      dir = File.dirname(expanded)
+      manifests = cargo_manifest_dirs
+      loop do
+        if manifests.has_key?(dir)
+          src = File.join(dir, "src")
+          lib_root = rust_rs_files[File.join(src, "lib.rs")]?
+          main_root = rust_rs_files[File.join(src, "main.rs")]?
+          if lib_root && main_root && expanded.starts_with?("#{src}/")
+            top = expanded[(src.size + 1)..].split('/').first.rchop(".rs")
+            return main_root if rust_imports(main_root).mods.includes?(top) && !rust_imports(lib_root).mods.includes?(top)
+          end
+          return lib_root || main_root
+        end
+        parent = File.dirname(dir)
+        return if parent == dir
+        dir = parent
+      end
+    end
+
+    CARGO_SECTION_RE = /^\s*\[([^\]]+)\]/
+    CARGO_KEY_RE     = /^\s*(name|path)\s*=\s*"([^"]+)"/
+
+    # `"<crate scope>\0<crate name>"` => crate root file for every scanned
+    # `Cargo.toml` (a crate is named by `[lib] name` and `[package] name`,
+    # `-` read as `_`), plus the set of those roots' expanded paths.
+    private def rust_crate_roots : Tuple(Hash(String, String), Set(String))
+      if cached = @rust_resolve_mutex.synchronize { @rust_crate_roots }
+        return cached
+      end
+      files = rust_rs_files
+      roots = {} of String => String
+      all_files.each do |manifest|
+        next unless File.basename(manifest) == "Cargo.toml"
+        content = read_file_content(manifest) rescue next
+        dir = Noir::PathScope.normalize_root(File.dirname(manifest))
+        section = ""
+        names = [] of String
+        lib_path = nil.as(String?)
+        content.each_line do |line|
+          if m = line.match(CARGO_SECTION_RE)
+            section = m[1].strip
+          elsif (m = line.match(CARGO_KEY_RE)) && (section == "package" || section == "lib")
+            if m[1] == "name"
+              names << m[2].gsub('-', '_')
+            elsif section == "lib"
+              lib_path = m[2]
+            end
+          end
+        end
+        root = lib_path.try { |p| files[Noir::PathScope.expand(File.join(dir, p))]? } ||
+               files[File.join(dir, "src", "lib.rs")]? || files[File.join(dir, "src", "main.rs")]?
+        next unless root
+        scope = crate_scope_for(manifest)
+        names.uniq.each { |name| roots["#{scope}\0#{name}"] ||= root }
+      end
+      result = {roots, roots.values.map { |f| Noir::PathScope.expand(f) }.to_set}
+      @rust_resolve_mutex.synchronize { @rust_crate_roots ||= result }
     end
 
     # Attach the 1-hop callees of `function`'s body to `endpoint`.
